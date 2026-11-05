@@ -1,0 +1,7 @@
+Vendored unchanged from UniXNU-sheng-ipados27 965460a9ac1715636c769634fd0d69f58b2bd0f9:
+  package/LegacyDisplayProbe.cpp  b7707ff61424378b707f7585c08d2fece02846b19a04e64d2b0bf42b3128e532
+  package/KeyStoreProbe.cpp       068ef978260969e3d67d743459802d72e5fad9e4a20c7c27828587a2dd9779d9
+  scripts/legacy-display-24A446.json (copied to scripts/) 3cc258a11b527975fd1901cdee9b667b9b671df502e6a58774c7a1df4dd33d6e
+The X910 display archive (scripts/build-x910-legacy-display-27.py) links only the GOP Legacy display, the GOP presenter and the
+keystore state service. sheng's board probes (Novatek touch, buttons, Wi-Fi, ADSP, battery, audio, backlight, cpufreq, GPU power,
+DPU timing, HID input) are NOT built: X910Display27Stubs.cpp gives them empty bodies until their X910 versions exist.

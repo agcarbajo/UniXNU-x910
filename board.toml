@@ -12,17 +12,19 @@ kit = "x910"
 # Peripherals are added after their X910 ABI and resources are qualified; these lists intentionally replace sheng's.
 # ShengUfs = the X910 fork (device drivers/ShengUfs), RamBlock = the X910 fork (device drivers/RamBlock, X910BigRam.h);
 # VerifiedRoot and VirtioMmioBlock come in as ShengUfs dependencies (headers/sources of the storage archive).
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState"]
 
 [kernel]
 # mount1: the full storage path. component:ShengUfs runs build-arm-driver.py ShengUfs, which on arm64e runs scripts/build-sheng-source-storage.py;
 # the device's X910 version of that script replaces upstream's in the tree (X910 ShengUfs fork in normal mode, RamBlock fork, SourceStorage,
 # owner root policies from $X910_ROOT_POLICY_DIR or the artifacts tree, linked into the kernel), force-loaded via CONFIG_XNU_EXTRA_LD_ARCHIVES. The read-only probe archive
 # (scripts/build-x910-ufs-probe.py, X910_UFS_PROBE_ONLY) stays available for the ufsprobe rounds but is no longer in the list.
+# display1: GopFramebuffer Legacy display on the GOP handoff + GOP presenter + keystore state (scripts/build-x910-legacy-display-27.py,
+# device display/), without sheng's board drivers.
 defconfig = "x910_ipados27_minimal_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
-archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "component:ShengUfs", "component:RamBlock", "build-fileset-release-reference.py --tree . --lto"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "component:ShengUfs", "component:RamBlock", "component:AppleKeyStoreState", "build-x910-legacy-display-27.py", "build-fileset-release-reference.py --tree . --lto"]
 
 [device_tree]
 source = "device:dts/x910.dts"

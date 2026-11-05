@@ -35,4 +35,5 @@ CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 # x910-data27.dbr (DBRDISK1, 16 GiB logical, skip-setup applied).
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="63A2481A-EEC9-4150-BEE2-31C9B5D0F4F1"
 CONFIG_XNU_NATIVE_ADRENO=n
-CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
+# display1: the owned Legacy display on the GOP framebuffer (build/native-legacy-display/libNativeLegacyDisplay.late.a).
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y

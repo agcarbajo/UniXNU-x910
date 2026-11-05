@@ -1,7 +1,9 @@
 {
  "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
  "description": "Remaining unresolved references of the 24A446 startup baseline. This bounds regressions, not runtime qualification.",
- "required_original_branches": [],
+ "required_original_branches": [
+  "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass"
+ ],
  "missing": {
   "com.apple.driver.AppleARMWatchdogTimer": {
    "0xfffffe00070446a8": 1
@@ -56,5 +58,5 @@
    "0xfffffe000b2a1798": 1
   }
  },
- "x910_note": "Minimal X910 kernel without GopFramebuffer/HID components: their two adapter branches cannot exist. Every missing/stubbed allowance is the upstream one."
+ "x910_note": "X910 kernel with the GopFramebuffer Legacy display (display1) and without HID components: the IOMobileFramebufferLegacy adapter branch is required, the IOHIDDevice one cannot exist. Every missing/stubbed allowance is the upstream one."
 }
