@@ -101,8 +101,16 @@ static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
     report(@"swipe %.3f %.3f -> %.3f %.3f %u ms (events %u)", x1, y1, x2, y2, ms, gTouchCount);
 }
 
+#include <sys/sysctl.h>
+// Runs only when the boot arguments carry x910-helper=1 (test rounds); the use menus ship the same addon without it.
+static bool enabledByBootArgs(void) {
+    char args[1024] = ""; size_t n = sizeof args;
+    if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) return false;
+    return strstr(args, "x910-helper=1") != NULL;
+}
 int main(void) {
     @autoreleasepool {
+        if (!enabledByBootArgs()) return 0;
         NSString *dir = @"/private/var/ngpu/etc/x910"; NSString *reportDir = @"/private/var/mobile/Library/Logs"; [[NSFileManager defaultManager] createDirectoryAtPath:reportDir withIntermediateDirectories:YES attributes:nil error:nil];
         [[NSFileManager defaultManager] createFileAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"] contents:nil attributes:nil];
         gReport = [NSFileHandle fileHandleForWritingAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"]];
