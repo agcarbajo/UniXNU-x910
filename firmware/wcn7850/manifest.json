@@ -1,0 +1,25 @@
+{
+  "files": {
+    "amss.bin": {
+      "sha256": "43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68",
+      "bytes": 6090816
+    },
+    "board-2.bin": {
+      "sha256": "1abee7132dbccb523cca44a8de4e8968aa7bf5a5fcc032c338f687f94ea5bf4e",
+      "bytes": 2253964
+    },
+    "board.bin": {
+      "sha256": "0ef5f6f3cb124f33c6de52371819ccd7c13763ceb86d476a178fd56e4cdc26a3",
+      "bytes": 88872
+    },
+    "m3.bin": {
+      "sha256": "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055",
+      "bytes": 299660
+    },
+    "regdb.bin": {
+      "sha256": "75cc107536d3bd03fa2e29f369a4e6d997d2cf090c50620424a9ab1a749c7546",
+      "bytes": 24278
+    }
+  },
+  "provenance": "X910: the owner's postmarketOS/Ubuntu port firmware-samsung-gts9uwifi (APKBUILD): linux-firmware amss.bin and m3.bin (same as sheng), official board-2.bin, the QRD board file as board.bin (board-2 has no board id 0xff entry), regdb.bin. Files live in .cache/firmware/x910-wifi (not in git)."
+}

@@ -1271,6 +1271,8 @@ static bool hostBringUp (const char **why)
       const uint32_t smr = read32 (s, 0x800 + 4 * i);
       if (!(smr & 0x80000000U)) continue;
       ++valid;
+      // X910 (dpu3): the whole stream map in the message buffer, read only, to see which other streams share the display's bank.
+      IOLog ("X910 SMMU group %u smr %08x s2cr %08x\n", i, smr, read32 (s, 0xc00 + 4 * i));
       const uint32_t mask = (smr >> 16) & 0x7fff;
       for (unsigned k = 0; k < 2; ++k) {
         volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];
