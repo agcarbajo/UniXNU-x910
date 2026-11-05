@@ -8,7 +8,6 @@
 #include <IOKit/IOLib.h>
 #include <stdint.h>
 extern "C" {
-void sheng_cpufreq_probe(void) {}
 void sheng_wifi_probe(void) {}
 void sheng_adsp_probe(void) {}
 void sheng_battery_probe(void) {}
