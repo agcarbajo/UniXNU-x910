@@ -51,6 +51,24 @@ void dpuThread(void *, wait_result_t) {
     auto rd = [&](uint32_t offset) {return mdp[offset / 4];};
     native_dpu_stats[0] = 1;
     native_dpu_stats[1] = rd(0);
+    // X910: `x910-dpu-autorefresh=<n>` (1..3). The X910 UEFI leaves the command-mode panel's interface 1 with tear check on and
+    // autorefresh every 2 TE pulses (0x80000002: the panel's TE runs at 120 Hz, the picture at 60). As msm's dpu_hw_intf
+    // setup_autorefresh: autorefresh off, 20 ms (the panel keeps its picture in its own RAM), then on every n pulses. [37] the value
+    // before, [38] after. The frame counts below then measure the new rate.
+    {
+        unsigned every = 0;
+        if (PE_parse_boot_argn("x910-dpu-autorefresh", &every, sizeof every) && every >= 1 && every <= 3) {
+            native_dpu_more[37] = rd(kIntf[0] + kAutorefresh);
+            if ((native_dpu_more[37] & 0x80000000U) && rd(kIntf[0] + kTearCheck)) {
+                mdp[(kIntf[0] + kAutorefresh) / 4] = 0;
+                __asm__ volatile("dsb sy" ::: "memory");
+                IOSleep(20);
+                mdp[(kIntf[0] + kAutorefresh) / 4] = 0x80000000U | every;
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
+            native_dpu_more[38] = rd(kIntf[0] + kAutorefresh);
+        }
+    }
     for (unsigned i = 0; i < 2; ++i) {
         const uint32_t b = kIntf[i];
         volatile uint32_t *s = &native_dpu_stats[2 + 8 * i];

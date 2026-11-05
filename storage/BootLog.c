@@ -1162,8 +1162,8 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         at = put(out, at, cap, row, sizeof row);
       }
       snprintf(row, sizeof row, "[dpu ctl0] top=%x start=%x fetch=%x intf flush=%x pipes=%x layers=%x master=%x | tear i1 %x/%x i2 %x/%x"
-               " | flush test %x->%x %dus end %x frames %u..%u", m[20], m[21], m[22], m[23], m[24], m[25], m[26], m[27], m[28], m[29], m[30],
-               m[31], m[32], (int)m[33], m[34], m[35], m[36]);
+               " | flush test %x->%x %dus end %x frames %u..%u | x910 autorefresh %x->%x", m[20], m[21], m[22], m[23], m[24], m[25], m[26], m[27],
+               m[28], m[29], m[30], m[31], m[32], (int)m[33], m[34], m[35], m[36], m[37], m[38]);
       at = put(out, at, cap, row, sizeof row);
     }
   }
