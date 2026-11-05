@@ -173,6 +173,7 @@ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t x910_battery_diag[16] __attribute__((weak_import));
 extern char native_ufs_dpu_streams[8][48] __attribute__((weak_import));
+extern volatile uint32_t x910_adsp_step[8] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile uint32_t native_swipe_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_touch_extent[4] __attribute__((weak_import));
@@ -1309,6 +1310,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                native_charger_stats[15]);
       at = put(out, at, cap, row, sizeof row);
     }
+  }
+  // X910 audio DSP load step (package/AdspProbe.cpp x910_adsp_step): step, PAS id, segment, offset, file bytes, memory bytes, copied, span.
+  if (&x910_adsp_step && x910_adsp_step[0]) {
+    char row[160];
+    snprintf(row, sizeof row, "[adsp-step] step=%u pas=%u seg=%u at=%x file=%x mem=%x done=%u span=%x", x910_adsp_step[0], x910_adsp_step[1],
+             x910_adsp_step[2], x910_adsp_step[3], x910_adsp_step[4], x910_adsp_step[5], x910_adsp_step[6], x910_adsp_step[7]);
+    at = put(out, at, cap, row, sizeof row);
   }
   // X910 battery (package/X910Battery.cpp, x910-battery): stage, GCC votes 0x52008/0x52010, S8/CORE/S_AHB CBCRs, S8 RCG, TLMM 206/207,
   // SE8 FW revision, M_CLK_CFG, SCL counters, IF_DISABLE, gauge and charger ids, charger status1|status2<<8|GENI error<<16.

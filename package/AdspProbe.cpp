@@ -314,6 +314,10 @@ int openImage(Image &image, const char *path) {
     return rc ? 1000 - rc : 0;
 }
 // init_image with the metadata in physically contiguous memory, then the memory setup of a relocatable image.
+// X910 (adsp3): where the load is, for the log's [adsp-step] row: [0] step (1 init image, 2 mem setup, 3 copying a segment, 4 copied,
+// 5 auth and reset), [1] PAS id, [2] segment index, [3] its offset in the carveout, [4] its file bytes, [5] its memory bytes, [6] segments
+// copied, [7] the span qcom_mdt_span reports.
+extern "C" {volatile uint32_t x910_adsp_step[8];}
 int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
     image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes,
@@ -323,7 +327,9 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (qcom_mdt_metadata(&image.mdt, fileRead, image.file, va, bytes)) return -5;
     cleanToPoc(va, bytes);
     const uint64_t phys = image.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    x910_adsp_step[0] = 1; x910_adsp_step[1] = pas; x910_adsp_step[7] = (uint32_t)qcom_mdt_span(&image.mdt); __asm__ volatile("dsb sy" ::: "memory");
     if (!scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pas, phys, 0))) return -1;
+    x910_adsp_step[0] = 2;
     if (image.mdt.relocatable &&
         !scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pas, base, qcom_mdt_span(&image.mdt))))
         return -2;
@@ -341,6 +347,8 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
         if (!s.load) continue;
         if (qcom_mdt_place(&image.mdt, i, base, size, &at)) {rc = -7; break;}
         uint8_t *to = const_cast<uint8_t *>(region.va) + at;
+        x910_adsp_step[0] = 3; x910_adsp_step[2] = i; x910_adsp_step[3] = (uint32_t)at; x910_adsp_step[4] = (uint32_t)s.file_size;
+        x910_adsp_step[5] = (uint32_t)s.memory_size; __asm__ volatile("dsb sy" ::: "memory");
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
             if (sheng_fw_read(image.file, s.file_offset + done, bounce, n)) {rc = -5; break;}
@@ -348,6 +356,7 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
             done += n;
         }
         if (!rc && s.memory_size > s.file_size) bzero(to + s.file_size, (size_t)(s.memory_size - s.file_size));
+        x910_adsp_step[0] = 4; x910_adsp_step[6] = x910_adsp_step[6] + 1;
     }
     __asm__ volatile("dsb sy" ::: "memory");
     if (bounce) IOFreeData(bounce, kChunk);
@@ -580,6 +589,7 @@ bool start() {
     }
     stage(StLoaded);
     const uint64_t began = mach_absolute_time();
+    x910_adsp_step[0] = 5; x910_adsp_step[1] = kPasAdsp; __asm__ volatile("dsb sy" ::: "memory");
     if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0))) {
         fail(StStarted, -3); shutdownDsp(true, false); vote(0, 0); release(dtb); release(adsp); return false;
     }
