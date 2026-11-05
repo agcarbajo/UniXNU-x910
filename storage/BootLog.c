@@ -171,6 +171,7 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t x910_battery_diag[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile uint32_t native_swipe_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_touch_extent[4] __attribute__((weak_import));
@@ -1297,6 +1298,16 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                native_charger_stats[15]);
       at = put(out, at, cap, row, sizeof row);
     }
+  }
+  // X910 battery (package/X910Battery.cpp, x910-battery): stage, GCC votes 0x52008/0x52010, S8/CORE/S_AHB CBCRs, S8 RCG, TLMM 206/207,
+  // SE8 FW revision, M_CLK_CFG, SCL counters, IF_DISABLE, gauge and charger ids, charger status1|status2<<8|GENI error<<16.
+  if (&x910_battery_diag && x910_battery_diag[0]) {
+    char row[240];
+    snprintf(row, sizeof row, "[x910-batt] st=%d vote=%x/%x cbcr=%x/%x/%x rcg=%x pins=%x/%x fw=%x clk=%x scl=%x ifdis=%x fg=%x chg=%x stat=%x",
+             x910_battery_diag[0], x910_battery_diag[1], x910_battery_diag[2], x910_battery_diag[3], x910_battery_diag[4], x910_battery_diag[5],
+             x910_battery_diag[6], x910_battery_diag[7], x910_battery_diag[8], x910_battery_diag[9], x910_battery_diag[10], x910_battery_diag[11],
+             x910_battery_diag[12], x910_battery_diag[13], x910_battery_diag[14], x910_battery_diag[15]);
+    at = put(out, at, cap, row, sizeof row);
   }
   // Speaker playback (AudioProbe.cpp): stage (70 done; negative: the failing step), last DSP status, DSP answers, buffer map handle,
   // buffers sent and returned, amplifiers identified / PLL locked / reporting errors (bit per amplifier), SMMU result, the two I2C engines,

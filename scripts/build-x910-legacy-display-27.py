@@ -558,6 +558,14 @@ for stem in ('MhiBoot', 'QcomRpmh'):
 wifi_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi'],
                                                              text=True).splitlines() if line.startswith('OBJ ')]
 input_objects += wifi_objects
+# X910 battery (x910-battery): package/X910Battery.cpp (SM5714 fuel gauge over GENI SE8 of the I2C master hub, as the owner's Ubuntu
+# port) with sheng's GeniI2c.c; its IOPMPowerSource class registers late, as WifiNet's. It defines sheng_battery_probe (the stub is gone).
+battery = ROOT / 'kits/x910/X910Battery.cpp'
+compile_cpp(battery, board_dir / 'X910Battery.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_X910Battery.cpp',
+     board_dir / 'X910Battery.o', board_dir / 'X910Battery.late.o'])
+compile_c(ROOT / 'kits/x910/GeniI2c.c', board_dir / 'GeniI2c.o')
+input_objects += [board_dir / 'X910Battery.late.o', board_dir / 'GeniI2c.o']
 print(f'WiFi: {len(wifi_objects)} objects')
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -569,7 +577,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source, stubs, gpu_power,
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
-           ROOT / 'scripts/hid-device-24A446.json', hid_source, hid_probe, buttons, touch, cpufreq, dpu, ROOT / 'kits/x910/SmmuBypass.h']
+           ROOT / 'scripts/hid-device-24A446.json', hid_source, hid_probe, buttons, touch, cpufreq, dpu, ROOT / 'kits/x910/SmmuBypass.h', battery]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
