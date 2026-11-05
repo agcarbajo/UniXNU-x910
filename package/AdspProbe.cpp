@@ -376,10 +376,26 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
             if (sheng_fw_read(image.file, s.file_offset + done, bounce, n)) {rc = -5; break;}
             x910_adsp_step[0] = 6; x910_adsp_step[5] = (uint32_t)done; __asm__ volatile("dsb sy" ::: "memory");
-            memcpy(to + done, bounce, n);
+            // X910 (adsp7): word stores only (adsp6: the kernel's memcpy into the carveout stalled the board at its first chunk, while a
+            // single word store there went through), with a marker every 64 KiB.
+            {
+                volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(to + done);
+                const uint32_t *src = reinterpret_cast<const uint32_t *>(bounce);
+                for (size_t k = 0; k < n / 4; ++k) {
+                    dst[k] = src[k];
+                    if ((k & 0x3fff) == 0x3fff) { x910_adsp_step[5] = (uint32_t)(done + 4 * k); __asm__ volatile("dsb sy" ::: "memory"); }
+                }
+                for (size_t k = n & ~size_t(3); k < n; ++k) (to + done)[k] = bounce[k];
+            }
             done += n;
         }
-        if (!rc && s.memory_size > s.file_size) bzero(to + s.file_size, (size_t)(s.memory_size - s.file_size));
+        if (!rc && s.memory_size > s.file_size) {
+            x910_adsp_step[0] = 8; __asm__ volatile("dsb sy" ::: "memory");
+            volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(to + s.file_size);
+            const size_t words = (size_t)(s.memory_size - s.file_size) / 4;
+            for (size_t k = 0; k < words; ++k) dst[k] = 0;
+            for (size_t k = words * 4; k < (size_t)(s.memory_size - s.file_size); ++k) (to + s.file_size)[k] = 0;
+        }
         x910_adsp_step[0] = 4; x910_adsp_step[6] = x910_adsp_step[6] + 1;
     }
     __asm__ volatile("dsb sy" ::: "memory");
