@@ -1,0 +1,14 @@
+X910 apps2: the owner addon may carry an app bundle (Geometry Dash: 6201 files, 171 MB), so the addon's file count limit rises from 4096
+to 32768; the loader's read limit rises with it (tools/build_darwinboot_arm64e.py, 512 MiB). Nothing else changes.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8381,7 +8381,7 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ 	}
+ 	memcpy(&count, addon + 8, 4);
+ 	memcpy(&total, addon + 16, 8);
+-	if (total != bytes || !count || count > 4096) {
++	if (total != bytes || !count || count > 32768) {
+ 		native_gpu_addon_error = EINVAL;
+ 		return;
+ 	}
