@@ -1863,7 +1863,8 @@ void boot_log_tick(unsigned now) {
   export_lock = IOLockAlloc();
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
   uint32_t diag = 0;
-  if (PE_parse_boot_argn("sheng-diag", &diag, sizeof diag) && diag == 1) boot_process_start();
+  // X910: sheng-diag=2 starts the same process capture (the [stacks] rows of BootUiTraceProbe) but keeps the normal slot text.
+  if (PE_parse_boot_argn("sheng-diag", &diag, sizeof diag) && (diag == 1 || diag == 2)) boot_process_start();
 #endif
   thread_t thread;
   if (kernel_thread_start_priority(writer, 0, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
