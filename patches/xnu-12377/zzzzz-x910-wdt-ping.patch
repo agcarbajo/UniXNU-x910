@@ -1,0 +1,56 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5bc65a1..fb84fa5 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -567,10 +567,51 @@ native_mobile_graphics_load_probe(void)
+ }
+ #endif
+ 
++/*
++ * X910: x910-wdt-ping=<seconds> keeps the Gunyah watchdog the loader armed (x910-loader-wdt) from biting while the
++ * kernel is still booting: a thread pings it (SMCCC 0x86000007, as the iOS 17 port's NativeUfs return thread and
++ * upstream sheng's BootReset.c do) every 10 s for that long, then stops. A later hang, a panic or the end of the
++ * period then lets the watchdog restart the tablet, which the loader's misc message sends to TWRP.
++ */
++static uint32_t x910_wdt_ping_seconds;
++volatile uint32_t x910_wdt_pings;
++static uint64_t
++x910_wdt_smc(uint64_t function)
++{
++	register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = 0, x2 __asm__("x2") = 0, x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory", "x4", "x5", "x6", "x7", "x8", "x9",
++	    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
++	return x0;
++}
++static void
++x910_wdt_ping_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (uint32_t waited = 0; waited < x910_wdt_ping_seconds; waited += 10) {
++		(void)x910_wdt_smc(0x86000007);
++		x910_wdt_pings++;
++		IOSleep(10000);
++	}
++}
++static void
++x910_wdt_ping_start(void)
++{
++	uint32_t seconds = 0;
++	thread_t thread;
++	if (!PE_parse_boot_argn("x910-wdt-ping", &seconds, sizeof(seconds)) || seconds < 10 || seconds > 1800) {
++		return;
++	}
++	x910_wdt_ping_seconds = seconds;
++	(void)x910_wdt_smc(0x86000007);
++	if (kernel_thread_start(x910_wdt_ping_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ void
+ bsd_init(void)
+ {
+ 	boot_progress_stage("bsd_init enter");
++	x910_wdt_ping_start();
+ 	struct uthread *ut;
+ 	vnode_t init_rootvnode = NULLVP;
+ 	struct proc_ro_data kernproc_ro_data = {
