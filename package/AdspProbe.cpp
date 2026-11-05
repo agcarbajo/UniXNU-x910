@@ -353,9 +353,14 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (after && pas == kPasAdsp) touchCarveout(base, 24);
     return 0;
 }
+// X910 (adsp6): the carveouts are mapped once, before any PAS call, as Linux maps its memory-region at probe (adsp5: the first new
+// mapping or access after PAS init of the main image stalled a CPU).
+Window gPremapped[2];
 int loadSegments(Image &image, uint64_t base, uint64_t size) {
     Window region = {};
-    if (!mapWindow(region, base, size, kIOMapWriteCombineCache)) return -12;
+    bool own = true;
+    for (Window &w : gPremapped) if (w.va && w.map && w.map->getPhysicalAddress() == base && w.map->getLength() >= size) {region = w; own = false;}
+    if (own && !mapWindow(region, base, size, kIOMapWriteCombineCache)) return -12;
     constexpr size_t kChunk = 256 * 1024;
     uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(kChunk));
     int rc = bounce ? 0 : -12;
@@ -370,6 +375,7 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
             if (sheng_fw_read(image.file, s.file_offset + done, bounce, n)) {rc = -5; break;}
+            x910_adsp_step[0] = 6; x910_adsp_step[5] = (uint32_t)done; __asm__ volatile("dsb sy" ::: "memory");
             memcpy(to + done, bounce, n);
             done += n;
         }
@@ -378,7 +384,7 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
     if (bounce) IOFreeData(bounce, kChunk);
-    unmap(region);
+    if (own) unmap(region);
     return rc;
 }
 
@@ -596,6 +602,9 @@ bool start() {
     if ((rc = vote(lcx, lmx))) {fail(StRails, rc); release(dtb); release(adsp); return false;}
     stage(StRails);
 
+    if (!mapWindow(gPremapped[0], kDtbBase, kDtbSize, kIOMapWriteCombineCache) ||
+        !mapWindow(gPremapped[1], kAdspBase, kAdspSize, kIOMapWriteCombineCache)) {fail(StDtb, -12); vote(0, 0); release(dtb); release(adsp); return false;}
+    x910_adsp_step[0] = 7; __asm__ volatile("dsb sy" ::: "memory");
     // The DSP's devicetree image first, as its own authenticated image, then the DSP image.
     if ((rc = authenticateHeader(dtb, kPasDtb, kDtbBase)) || (rc = loadSegments(dtb, kDtbBase, kDtbSize)) ||
         (rc = scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasDtb, 0, 0)) ? 0 : -3)) {
