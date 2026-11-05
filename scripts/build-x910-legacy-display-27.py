@@ -570,6 +570,9 @@ input_objects += [board_dir / 'X910Battery.late.o', board_dir / 'GeniI2c.o']
 # owner's Ubuntu DTS) and its GLINK/SMEM/SMP2P/QMP/QRTR/MDT/FAT objects; the firmware reader goes through the VFS (BSD flags), as sheng.
 compile_cpp(ROOT / 'kits/x910/AdspProbe.cpp', board_dir / 'AdspProbe.o')
 adsp_objects = [board_dir / 'AdspProbe.o']
+# dsi1: the DSI controller probe (x910-dsi=1, read-only), for the brightness service to come.
+compile_cpp(ROOT / 'kits/x910/DsiProbe.cpp', board_dir / 'DsiProbe.o')
+adsp_objects.append(board_dir / 'DsiProbe.o')
 for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp'):
     compile_c(ROOT / 'kits/x910' / (stem + '.c'), board_dir / (stem + '.o'))
     adsp_objects.append(board_dir / (stem + '.o'))
