@@ -465,7 +465,7 @@ extern "C" int native_ram_block_gpu_addon(const uint8_t **data,uint64_t *bytes) 
     memcpy(&size,static_cast<const uint8_t *>(range->getBytesNoCopy())+8,8);
   }
   map->release();
-  if(!size || size>(UINT64_C(64)<<20) || (physical&4095) || physical<gPhysBase || size>gPhysSize || physical-gPhysBase>gPhysSize-size)return 0;
+  if(!size || size>(UINT64_C(512)<<20) || (physical&4095) || physical<gPhysBase || size>gPhysSize || physical-gPhysBase>gPhysSize-size)return 0;
   *data=reinterpret_cast<const uint8_t *>(ml_static_ptovirt(physical));
   if(!*data)return 0;
   *bytes=size;
