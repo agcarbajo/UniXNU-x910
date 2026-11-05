@@ -18,3 +18,5 @@ CONFIG_XNU_OWNER_ROOT_AUDIT=n
 CONFIG_XNU_OWNER_ROOT_TRUST=n
 CONFIG_XNU_OWNER_CACHE_MOUNT=n
 CONFIG_XNU_OWNER_DATA_MOUNT=n
+# The prelinked 24A446 fileset needs chained fixups and split-segment records in the native kernel (as sheng).
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
