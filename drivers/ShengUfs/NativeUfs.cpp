@@ -391,6 +391,8 @@ static bool dpuTlbFlush (uintptr_t cb)
   for (unsigned spin = 0; spin < 100000; ++spin) if (!(read32 (cb, 0x7f4) & 1)) return true;
   return false;
 }
+struct DpuDeferred {uintptr_t smmu, cb; uint32_t bank, oldSctlr; bool pending;};
+static DpuDeferred gDpuDeferred;
 static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t oldSctlr)
 {
   (void) smmu;
@@ -1323,7 +1325,10 @@ static bool hostBringUp (const char **why)
     const uint32_t found = native_ufs_dpu_smmu[4], bank = found >> 16;
     if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&
         ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
-      dpuEnable (s, s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9]);
+      // X910 (dpu5): enabled after the root windows are published instead of here, in the middle of the UFS bring-up (dpu2: enabled
+      // here, the SystemOS volume never appeared; the display bank 3 holds only the display's 1c00/2, UFS is 0x60 on bank 8).
+      gDpuDeferred = {s, s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9], true};
+      native_ufs_dpu_state = 0x40000000U | bank;
     } else if (scanout) {
       native_ufs_dpu_state = 0xdead0001U;
     }
@@ -2314,6 +2319,10 @@ static void publishThread (void *, wait_result_t)
     void discard (unsigned index) { discardPendingWindow (index); }
   } operations;
   UfsRootPublicationResult result = ufsPublishRootWindows (operations, gPublicationPlan);
+  if (result.phase == UfsRootPhase::Complete && gDpuDeferred.pending) {
+    gDpuDeferred.pending = false;
+    dpuEnable (gDpuDeferred.smmu, gDpuDeferred.cb, gDpuDeferred.bank, gDpuDeferred.oldSctlr);
+  }
   if (result.phase != UfsRootPhase::Complete) {
     gRootDiagnostic.result = result.phase == UfsRootPhase::Start ? kIOReturnIOError : kIOReturnTimeout;
     const char *reason = result.phase == UfsRootPhase::Start ? "root window service start failed" :
