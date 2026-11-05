@@ -85,6 +85,9 @@ void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
 }
 uint32_t lutKHz(uint32_t row) {return (row >> 30) ? kXoKHz * (row & 0xff) : kGpllHalfKHz;}
 
+// X910: `x910-cpufreq-boost=1` also allows the turbo (boost) rows, as Linux cpufreq boost does on the owner's Ubuntu port (X3 3.36 GHz,
+// "Balanced"/"Performance" profiles); the hardware LMh and EPSS core-count limits still apply.
+bool gAllowTurbo;
 // Highest non-turbo LUT level (at or below the cap when one is set); the table ends at two equal frequencies.
 int pickLevel(uintptr_t va, bool turboMatters, uint32_t *khzOut, unsigned *rowsOut) {
     int best = -1; uint32_t bestKHz = 0, prev = 0; unsigned rows = 0;
@@ -94,7 +97,7 @@ int pickLevel(uintptr_t va, bool turboMatters, uint32_t *khzOut, unsigned *rowsO
         if (i > 0 && khz == prev) break;
         rows = i + 1;
         prev = khz;
-        if (turboMatters && ((row >> 16) & 7) == 1) continue;
+        if (turboMatters && !gAllowTurbo && ((row >> 16) & 7) == 1) continue;
         if (gCapKHz && khz > gCapKHz) continue;
         if (khz >= bestKHz) {best = (int)i; bestKHz = khz;}
     }
@@ -175,7 +178,7 @@ void buildLevels(unsigned d) {
         const uint32_t row = rd32(gDomain[d].va, kRegFreqLut + i * 4), khz = lutKHz(row);
         if (i > 0 && khz == prev) break;
         prev = khz;
-        if (((row >> 16) & 7) == 1 || (gCapKHz && khz > gCapKHz)) continue;
+        if ((!gAllowTurbo && ((row >> 16) & 7) == 1) || (gCapKHz && khz > gCapKHz)) continue;
         unsigned at = l.count;
         while (at > 0 && l.khz[at - 1] > khz) {l.khz[at] = l.khz[at - 1]; l.index[at] = l.index[at - 1]; --at;}
         l.khz[at] = khz; l.index[at] = (uint8_t)i; ++l.count;
@@ -321,6 +324,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 60;
     PE_parse_boot_argn("sheng-cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("sheng-cpufreq-cap", &capMHz, sizeof(capMHz));
+    {uint32_t boost = 0; PE_parse_boot_argn("x910-cpufreq-boost", &boost, sizeof(boost)); gAllowTurbo = boost == 1;}
     PE_parse_boot_argn("sheng-cpufreq-min", &minMHz, sizeof(minMHz));
     PE_parse_boot_argn("sheng-cpufreq-boost-ms", &boostMs, sizeof(boostMs));
     PE_parse_boot_argn("sheng-cpufreq-frame-ms", &frameMs, sizeof(frameMs));

@@ -1,3 +1,5 @@
 Vendored unchanged from UniXNU-sheng-ipados27 965460a package/ (sheng's board sources, same SM8550 SoC). The tree links this
 directory as kits/x910 (board.kit = "x910"). Only the pieces the X910 recipes name are built (GPU power: GpuPowerProbe.cpp,
 ShengGmuVotes.c, audit-adreno-platform.py); sheng's Novatek touch, SPI, ADSP/audio, battery, Wi-Fi and DPU objects are not.
+X910 changes (2026-11-05): WifiProbe/WifiNet/MhiBoot/QcomRpmh are built now (wifi1, unchanged). CpuFreqProbe.cpp: x910-cpufreq-boost=1 also
+allows the LUT turbo rows (X3 3.36 GHz), as cpufreq boost on the owner Ubuntu port; default off = sheng behaviour.
