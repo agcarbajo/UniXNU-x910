@@ -566,6 +566,16 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      board_dir / 'X910Battery.o', board_dir / 'X910Battery.late.o'])
 compile_c(ROOT / 'kits/x910/GeniI2c.c', board_dir / 'GeniI2c.o')
 input_objects += [board_dir / 'X910Battery.late.o', board_dir / 'GeniI2c.o']
+# audio1: the audio DSP (sheng-adsp; =1 surveys only), sheng's AdspProbe with the X910 ADSP/SLPI carveout (Samsung: 0x59b4000, the
+# owner's Ubuntu DTS) and its GLINK/SMEM/SMP2P/QMP/QRTR/MDT/FAT objects; the firmware reader goes through the VFS (BSD flags), as sheng.
+compile_cpp(ROOT / 'kits/x910/AdspProbe.cpp', board_dir / 'AdspProbe.o')
+adsp_objects = [board_dir / 'AdspProbe.o']
+for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp'):
+    compile_c(ROOT / 'kits/x910' / (stem + '.c'), board_dir / (stem + '.o'))
+    adsp_objects.append(board_dir / (stem + '.o'))
+compile_c(ROOT / 'kits/x910/AdspFirmware.c', board_dir / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json')
+adsp_objects.append(board_dir / 'AdspFirmware.o')
+input_objects += adsp_objects
 print(f'WiFi: {len(wifi_objects)} objects')
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 archive = OUT / 'libNativeLegacyDisplay.late.a'

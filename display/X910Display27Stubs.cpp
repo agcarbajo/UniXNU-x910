@@ -5,12 +5,12 @@
 //    nothing is started for them. touch1: native_touch_probe (X910TouchProbe.cpp, GT9916), native_hid_input_probe (sheng
 //    HidInputProbe.cpp) and sheng_buttons_probe (sheng ButtonProbe.cpp) are real now.
 //  wifi1: sheng_wifi_probe is sheng's WifiProbe.cpp now.
+//  audio1: sheng_adsp_probe is sheng's AdspProbe.cpp (X910 carveout).
 //  battery1: sheng_battery_probe is package/X910Battery.cpp (SM5714 over the I2C master hub).
 //  (GPU power and the Adreno fence/trace symbols now come from GpuPowerProbe and Adreno740: CONFIG_XNU_NATIVE_ADRENO=y.)
 #include <IOKit/IOLib.h>
 #include <stdint.h>
 extern "C" {
-void sheng_adsp_probe(void) {}
 void sheng_audio_probe(void) {}
 void sheng_backlight_probe(void) {}
 }
