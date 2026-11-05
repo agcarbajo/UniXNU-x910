@@ -18,6 +18,7 @@
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
 #include "DirectDisk.h"
+#include "X910BigRam.h"
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
@@ -29,6 +30,8 @@ volatile uint64_t native_ram_block_writes = 0;
 volatile uint64_t native_ram_block_failures = 0;
 volatile uint64_t native_ram_block_resident_bytes = 0;
 volatile uint32_t native_ram_block_sparse = 0;
+// X910 fork: 1 when a seed above 2 GiB runs from RAM (no read-write store this boot; see NativeRamBlock::start).
+volatile uint32_t native_ram_block_x910_ram_mode = 0;
 uint8_t native_ram_block_seed_sha256[32];
 // Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
 // without the provider keeps the volatile disk.
@@ -244,6 +247,22 @@ bool NativeRamBlock::start(IOService *provider)
     memory=nullptr;
   }else SHA256_Update(&context, memory, bytes);
   SHA256_Final(seedHash, &context);
+  }
+  // X910 fork: a seed above 2 GiB has no volatile mode upstream (its writes wait for the read-write store, sheng-data-persist=2). Without
+  // that store (persistence off or sheng-data-persist=1, read-only proving) the X910 runs it from RAM instead: the seed's nonzero pages,
+  // already imported above and already hashed (seedIdentity, so the store identity of a later persist=2 boot is the same), move into a
+  // sparse page table (8 bytes per 4 KiB page: 32 MiB for 16 GiB) and every write lands in RAM, exactly as the < 2 GiB sparse path.
+  if(isBig && (!&native_ufs_store_mode || native_ufs_store_mode()!=2) && logical<=kX910BigRamMaxBytes){
+    uint8_t **table=static_cast<uint8_t **>(IOMallocZero((logical/4096)*sizeof(uint8_t *)));
+    if(table){
+      if(x910BigToSparse(big,table,logical)){
+        sparse.pages=table;sparse.resident=big.resident;sparse.bytes=logical;
+        IOFree(big.index,(big.capacity?big.capacity:1)*sizeof(uint64_t));
+        IOFree(big.page,(big.capacity?big.capacity:1)*sizeof(uint8_t *));
+        big={};isBig=false;
+        native_ram_block_x910_ram_mode=1;
+      }else IOFree(table,(logical/4096)*sizeof(uint8_t *));
+    }
   }
   memcpy(native_ram_block_seed_sha256,seedHash,32);
   native_ram_block_bytes = logical;

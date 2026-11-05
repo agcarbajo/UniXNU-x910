@@ -1,0 +1,5 @@
+X910 fork of RamBlock, base 4be2d7eb05ef5a98126c91e0302c149140c0e3e1 (the components.toml revision; UniXNU-ipados27/drivers/RamBlock).
+X910 change: X910BigRam.h + NativeRamBlock::start: a packed Data seed above 2 GiB (x910-data27.dbr, 16 GiB logical) runs from RAM
+(sparse page table) when no read-write store is open (sheng-data-persist=0 or 1). Upstream would serve it read-only until the
+persist=2 store opens. With sheng-data-persist=2 the upstream direct (store-backed) path is unchanged.
+Host test: Test/x910-big-ram.cpp [seed.dbr] (clang++ -std=c++17 -fsanitize=address,undefined).
