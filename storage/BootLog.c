@@ -136,6 +136,7 @@ extern int native_ufs_extra_fault(uint32_t *) __attribute__((weak_import));
 extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
 extern volatile uint64_t nw_wifi_where[4] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_stats[20] __attribute__((weak_import));
+extern volatile uint32_t native_dsi_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_touch_jitter[3] __attribute__((weak_import));
 extern volatile uint32_t native_touch_hold[14] __attribute__((weak_import));
 extern char native_lookup_log[160][112] __attribute__((weak_import));
@@ -1172,6 +1173,15 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                m[28], m[29], m[30], m[31], m[32], (int)m[33], m[34], m[35], m[36], m[37], m[38]);
       at = put(out, at, cap, row, sizeof row);
     }
+  }
+  // X910 DSI controller registers (DsiProbe.cpp, x910-dsi=1): version, then CTRL STATUS0 FIFO CMD_DMA_CTRL CMD_CFG1 DMA_BASE DMA_LEN
+  // STREAM0 TRIG_CTRL LANE_CTRL EOT ERR_MASK0 INTR_CTRL CLK_CTRL CLK_STATUS MDP_CTRL2, then INTR_CTRL and STATUS0 a second later.
+  if (&native_dsi_stats && native_dsi_stats[0]) {
+    char row[220];
+    const volatile uint32_t *d = native_dsi_stats;
+    snprintf(row, sizeof row, "[dsi] st=%d hw=%x ctrl=%x st0=%x fifo=%x dma=%x cfg1=%x base=%x len=%x s0=%x trig=%x lane=%x eot=%x errm=%x intr=%x clk=%x clkst=%x mdp2=%x | intr=%x st0=%x",
+             (int)d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
+    at = put(out, at, cap, row, sizeof row);
   }
   // The compositor's swapped surfaces (NativeLegacyDisplay.cpp): distinct, swaps, then per surface allocation KiB, physical segments, largest KiB.
   if (log_display_on && &native_legacy_surfaces && native_legacy_surfaces[0]) {
