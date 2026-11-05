@@ -1,0 +1,33 @@
+X910 apps1: a second read-only union view over /Applications from the addon's apps/ directory (Data: /private/var/ngpu/apps), with
+boot-arg x910-apps=1, mounted after the Wi-Fi executables and before native_ls_store_drop, which makes lsd register whatever the union
+shows at every boot (owner-staged-apps shows the OS's staged system apps the same way). The owner's own apps (ad hoc signed, their
+CDHashes in the owner trust module, as the Wi-Fi service) then appear on the Home Screen without installd. Nothing of Apple's is changed.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8179,6 +8179,8 @@ volatile int native_gpu_addon2_stage = 0;
+ volatile int native_gpu_addon2_status = -1;
+ volatile int native_gpu_addon3_stage = 0;
+ volatile int native_gpu_addon3_status = -1;
++volatile int native_gpu_addon6_stage = 0;
++volatile int native_gpu_addon6_status = -1;
+ static void
+ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
+     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
+@@ -8692,6 +8694,16 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
+ 	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
+ 	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
++	/* X910 apps1: the owner's apps (addon apps/, in Data) as one more union layer over /Applications; lsd registers them when its
++	 * database is rebuilt below (native_ls_store_drop). Boot-arg x910-apps=1. */
++	uint32_t owner_apps = 0;
++	if (PE_parse_boot_argn("x910-apps", &owner_apps, sizeof(owner_apps)) && owner_apps == 1) {
++		static const char apps_source[] = "/private/var/ngpu/apps", apps_point[] = "/Applications";
++		native_gpu_addon_mount(p, scratch, 0x600, apps_source, sizeof(apps_source), apps_point, sizeof(apps_point),
++		    "/Applications/Preferences.app/Info.plist", "/Applications/GeometryJump.app/Info.plist", &native_gpu_addon6_stage,
++		    &native_gpu_addon6_status);
++		printf("x910: owner apps union mount stage %d status %d\n", native_gpu_addon6_stage, native_gpu_addon6_status);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

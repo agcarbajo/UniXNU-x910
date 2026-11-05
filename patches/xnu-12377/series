@@ -8,3 +8,5 @@ zzzzz-x910-wdt-ping.patch
 # wifi1: sheng-wifi-launchd-cache.patch with the X910 context (same added lines), and sheng-wifi-association-event.patch verbatim.
 zzzzzz-x910-wifi-launchd-cache.patch
 zzzzzzz-sheng-wifi-association-event.patch
+# apps1: the owner apps union over /Applications (x910-apps=1).
+zzzzzzzz-x910-apps-union.patch

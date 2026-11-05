@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// x910-helper: an unattended test driver for iPadOS 27 on the X910, run by launchd (org.unixnu.x910.helper, user mobile) from the
+// owner addon (/usr/libexec through the wifi-bin union). It reads /private/var/ngpu/etc/x910/helper.txt, one command per line:
+//   sleep <s>                 wait
+//   open-app <bundle id>      LSApplicationWorkspace openApplicationWithBundleID: (as a Home Screen tap would)
+//   open-url <url>            LSApplicationWorkspace openURL: (Safari for http/https)
+//   tap <x> <y>               a finger down/up at normalized screen coordinates (0..1, landscape as shown)
+//   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
+//   log <text>                a line in the report
+// Touches are dispatched into the HID event system (IOHIDEventSystemClient of the admin type: entitlement
+// com.apple.private.hid.client.admin) as display-integrated digitizer events, the way the on-screen touch tester apps do; backboardd
+// treats them as the touch screen's. The report goes to /private/var/ngpu/etc/x910/helper.out (Data), each line prefixed X910HELPER,
+// so it can be found in the Data page store from TWRP without mounting anything.
+#import <Foundation/Foundation.h>
+#include <dlfcn.h>
+#include <mach/mach_time.h>
+#include <unistd.h>
+
+typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
+typedef struct __IOHIDEvent *IOHIDEventRef;
+static IOHIDEventSystemClientRef (*pClientCreateWithType)(CFAllocatorRef, int, CFDictionaryRef);
+static IOHIDEventRef (*pCreateDigitizerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, float,
+                                              float, float, Boolean, Boolean, uint32_t);
+static IOHIDEventRef (*pCreateFingerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, float, float, float, float, float, Boolean,
+                                           Boolean, uint32_t);
+static void (*pAppendEvent)(IOHIDEventRef, IOHIDEventRef, uint32_t);
+static void (*pSetIntegerValue)(IOHIDEventRef, uint32_t, int);
+static void (*pSetSenderID)(IOHIDEventRef, uint64_t);
+static void (*pDispatchEvent)(IOHIDEventSystemClientRef, IOHIDEventRef);
+
+static NSFileHandle *gReport;
+static void report(NSString *format, ...) {
+    va_list args; va_start(args, format);
+    NSString *text = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSString *line = [NSString stringWithFormat:@"X910HELPER %.1f %@\n", [[NSDate date] timeIntervalSince1970], text];
+    [gReport writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    [gReport synchronizeFile];
+}
+
+static id workspace(void) {
+    dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
+    dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
+    Class cls = NSClassFromString(@"LSApplicationWorkspace");
+    if (!cls) { report(@"LSApplicationWorkspace missing"); return nil; }
+    return [cls performSelector:@selector(defaultWorkspace)];
+}
+
+static bool loadHid(void) {
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    if (!h) { report(@"IOKit missing: %s", dlerror()); return false; }
+    pClientCreateWithType = dlsym(h, "IOHIDEventSystemClientCreateWithType");
+    pCreateDigitizerEvent = dlsym(h, "IOHIDEventCreateDigitizerEvent");
+    pCreateFingerEvent = dlsym(h, "IOHIDEventCreateDigitizerFingerEvent");
+    pAppendEvent = dlsym(h, "IOHIDEventAppendEvent");
+    pSetIntegerValue = dlsym(h, "IOHIDEventSetIntegerValue");
+    pSetSenderID = dlsym(h, "IOHIDEventSetSenderID");
+    pDispatchEvent = dlsym(h, "IOHIDEventSystemClientDispatchEvent");
+    if (!pClientCreateWithType || !pCreateDigitizerEvent || !pCreateFingerEvent || !pAppendEvent || !pSetIntegerValue || !pDispatchEvent) {
+        report(@"HID symbols missing %p %p %p %p %p %p", pClientCreateWithType, pCreateDigitizerEvent, pCreateFingerEvent, pAppendEvent,
+               pSetIntegerValue, pDispatchEvent);
+        return false;
+    }
+    return true;
+}
+
+static IOHIDEventSystemClientRef gClient;
+static uint32_t gTouchCount;
+// One finger: eventMask bits range 1, touch 2, position 4; the parent's IsDisplayIntegrated field (digitizer type 11 << 16 | 0x19).
+static void finger(float x, float y, bool down, bool moving) {
+    if (!gClient) {
+        gClient = pClientCreateWithType(kCFAllocatorDefault, 0 /* admin */, NULL);
+        report(@"HID client %p", gClient);
+        if (!gClient) return;
+    }
+    const uint64_t now = mach_absolute_time();
+    const uint32_t mask = (moving ? 4 : 0) | (down ? 3 : 2);
+    IOHIDEventRef parent = pCreateDigitizerEvent(kCFAllocatorDefault, now, 3 /* hand */, 0, 0, mask, 0, x, y, 0, 0, 0, down, down, 0);
+    IOHIDEventRef child = pCreateFingerEvent(kCFAllocatorDefault, now, 1, 2, mask, x, y, 0, 0, 0, down, down, 0);
+    if (!parent || !child) { report(@"event creation failed"); return; }
+    pSetIntegerValue(parent, (11u << 16) | 0x19, 1);
+    if (pSetSenderID) pSetSenderID(parent, 0x8000000817319375ULL);
+    pAppendEvent(parent, child, 0);
+    pDispatchEvent(gClient, parent);
+    CFRelease(child); CFRelease(parent);
+    ++gTouchCount;
+}
+static void tap(float x, float y) {
+    finger(x, y, true, false); usleep(60000); finger(x, y, false, false);
+    report(@"tap %.3f %.3f (events %u)", x, y, gTouchCount);
+}
+static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
+    const unsigned steps = ms / 6 + 1;
+    finger(x1, y1, true, false);
+    for (unsigned i = 1; i <= steps; ++i) {
+        const float t = (float)i / steps;
+        finger(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, true, true);
+        usleep(ms * 1000 / steps);
+    }
+    finger(x2, y2, false, false);
+    report(@"swipe %.3f %.3f -> %.3f %.3f %u ms (events %u)", x1, y1, x2, y2, ms, gTouchCount);
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSString *dir = @"/private/var/ngpu/etc/x910";
+        [[NSFileManager defaultManager] createFileAtPath:[dir stringByAppendingPathComponent:@"helper.out"] contents:nil attributes:nil];
+        gReport = [NSFileHandle fileHandleForWritingAtPath:[dir stringByAppendingPathComponent:@"helper.out"]];
+        [gReport seekToEndOfFile];
+        report(@"start uid %d pid %d", getuid(), getpid());
+        NSString *script = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"helper.txt"] encoding:NSUTF8StringEncoding error:nil];
+        if (!script) { report(@"no script"); return 0; }
+        bool hid = false;
+        for (NSString *raw in [script componentsSeparatedByString:@"\n"]) {
+            NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (!line.length || [line hasPrefix:@"#"]) continue;
+            NSArray<NSString *> *w = [line componentsSeparatedByString:@" "];
+            NSString *cmd = w[0];
+            if ([cmd isEqualToString:@"sleep"] && w.count > 1) { sleep((unsigned)[w[1] intValue]); }
+            else if ([cmd isEqualToString:@"log"]) { report(@"%@", [line substringFromIndex:4]); }
+            else if ([cmd isEqualToString:@"open-app"] && w.count > 1) {
+                id ws = workspace();
+                BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openApplicationWithBundleID:) withObject:w[1]] : NO;
+                report(@"open-app %@ -> %d", w[1], ok);
+            } else if ([cmd isEqualToString:@"open-url"] && w.count > 1) {
+                id ws = workspace();
+                NSURL *url = [NSURL URLWithString:w[1]];
+                BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openURL:) withObject:url] : NO;
+                report(@"open-url %@ -> %d", w[1], ok);
+            } else if ([cmd isEqualToString:@"tap"] && w.count > 2) {
+                if (!hid) hid = loadHid();
+                if (hid) tap([w[1] floatValue], [w[2] floatValue]);
+            } else if ([cmd isEqualToString:@"swipe"] && w.count > 5) {
+                if (!hid) hid = loadHid();
+                if (hid) swipe([w[1] floatValue], [w[2] floatValue], [w[3] floatValue], [w[4] floatValue], (unsigned)[w[5] intValue]);
+            } else report(@"unknown: %@", line);
+        }
+        report(@"end");
+    }
+    return 0;
+}
