@@ -1,0 +1,40 @@
+schema_version = 2
+
+[board]
+name = "x910"
+soc = "SM8550"
+soc_source = "sm8550"
+os_profile = "ipados-27.0.1-24A446"
+description = "Galaxy Tab S9 Ultra SM-X910 source-only arm64e bring-up"
+kit = "x910"
+
+[components]
+# Initial source-only diagnostic. Peripherals are added after their X910 ABI
+# and resources are qualified; these lists intentionally replace sheng's.
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
+
+[kernel]
+defconfig = "x910_ipados27_minimal_defconfig"
+config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-fileset-release-reference.py --tree . --lto"]
+
+[device_tree]
+source = "device:dts/x910.dts"
+include_dirs = ["soc:dts"]
+
+[payload]
+volume = "X910TEST27"
+size_mib = 192
+loader = "firmware"
+title = "X910 iPadOS 27 source bring-up"
+kernel_args = ["-v", "debug=0x14e", "kt_fixed_zones=120"]
+
+[payload.adt]
+unique_chip_id = "required"
+
+[package]
+unixnu = "../UniXNU-ipados27"
+
+[package.defconfig]
+"ipados-27.0.1-24A446" = "x910_ipados27_minimal_defconfig"

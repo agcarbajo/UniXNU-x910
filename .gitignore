@@ -1,0 +1,8 @@
+/local.toml
+/out/
+/reports/generated/
+*.dmg
+*.aea
+*.im4p
+*.dbr
+kernelcache*

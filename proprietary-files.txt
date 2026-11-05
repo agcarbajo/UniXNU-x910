@@ -1,0 +1,3 @@
+# No binaries are carried in this repository.
+# Apple inputs: iPad17,3 / j820ap / iPadOS 27.0.1 24A446, profile-pinned.
+# Samsung Wi-Fi/GPU firmware: reuse verified local inputs only after ABI work.
