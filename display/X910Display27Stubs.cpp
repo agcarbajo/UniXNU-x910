@@ -13,5 +13,4 @@ void sheng_adsp_probe(void) {}
 void sheng_battery_probe(void) {}
 void sheng_audio_probe(void) {}
 void sheng_backlight_probe(void) {}
-void sheng_dpu_probe(void) {}
 }

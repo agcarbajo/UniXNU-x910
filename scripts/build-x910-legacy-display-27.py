@@ -529,13 +529,16 @@ compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
 # CPU frequency (sheng-cpufreq=<n>): sheng's CpuFreqProbe, unchanged (SoC-level, as on the X910 iPadOS 17).
 cpufreq = ROOT / 'kits/x910/CpuFreqProbe.cpp'
 compile_cpp(cpufreq, board_dir / 'CpuFreqProbe.o')
+# Display controller probe (sheng-dpu=1/2 read-only, 3 rewrites the same address): sheng's DisplayTimingProbe, unchanged (SM8550 MDSS/DPU).
+dpu = ROOT / 'kits/x910/DisplayTimingProbe.cpp'
+compile_cpp(dpu, board_dir / 'DisplayTimingProbe.o')
 buttons = ROOT / 'kits/x910/ButtonProbe.cpp'
 compile_cpp(buttons, board_dir / 'ButtonProbe.o')
 # The X910 GT9916 contact source: defines native_touch_probe, native_touch_set_sink and the native_touch_* seqlock NativeHidInput reads.
 touch = VENDORED / 'X910TouchProbe.cpp'
 compile_cpp(touch, board_dir / 'X910TouchProbe.o', ('-I', str(ROOT / 'kits/x910')))   # SmmuBypass.h
 input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o', board_dir / 'ButtonProbe.o',
-                 board_dir / 'X910TouchProbe.o', board_dir / 'CpuFreqProbe.o']
+                 board_dir / 'X910TouchProbe.o', board_dir / 'CpuFreqProbe.o', board_dir / 'DisplayTimingProbe.o']
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -546,13 +549,13 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source, stubs, gpu_power,
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
-           ROOT / 'scripts/hid-device-24A446.json', hid_source, hid_probe, buttons, touch, cpufreq, ROOT / 'kits/x910/SmmuBypass.h']
+           ROOT / 'scripts/hid-device-24A446.json', hid_source, hid_probe, buttons, touch, cpufreq, dpu, ROOT / 'kits/x910/SmmuBypass.h']
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
     inherited_native_entries=native, original_bindings='fixed-collection-addresses', original_instructions_modified=False,
-    x910_board_drivers='GpuPowerProbe, CpuFreqProbe, ButtonProbe, HidInputProbe, NativeHidInput (sheng, unchanged); X910TouchProbe (GT9916); '
+    x910_board_drivers='GpuPowerProbe, CpuFreqProbe, DisplayTimingProbe, ButtonProbe, HidInputProbe, NativeHidInput (sheng, unchanged); X910TouchProbe (GT9916); '
                        'the rest stubbed (display/X910Display27Stubs.cpp)',
     hid_bindings={n: hex(v) for n, v in hid_bindings.items()}, hid_vtables=hid_vtables), indent=2) + '\n')
 print(f'Built the X910 owned Legacy backend on the iPadOS 27 class: {len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')
