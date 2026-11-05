@@ -189,7 +189,8 @@ void batteryThread(void *parameter, wait_result_t) {
     Window gcc = {}, pins = {}, se = {};
     if (!mapWindow(gcc, kGcc, 0x80000) || !mapWindow(pins, kTlmmPins, 0x2000)) {x910_battery_diag[0] = -1; unmap(gcc); unmap(pins); return;}
     auto g = [&](uint32_t offset) {return gcc.va[offset / 4];};
-    auto clocksOn = [&]() {return !(g(kS8Cbcr) & kClkOff) && !(g(kCoreCbcr) & kClkOff) && !(g(kAhbCbcr) & kClkOff);};
+    // S_AHB has hardware clock gating (hwcg bit 1, gcc-sm8550.c): idle, it reads CLK_OFF although voted, as Linux skips its halt check.
+    auto clocksOn = [&]() {return !(g(kS8Cbcr) & kClkOff) && !(g(kCoreCbcr) & kClkOff) && (!(g(kAhbCbcr) & kClkOff) || (g(kAhbCbcr) & 2u));};
     auto record = [&]() {
         x910_battery_diag[1] = int32_t(g(kVote0)); x910_battery_diag[2] = int32_t(g(kVote2));
         x910_battery_diag[3] = int32_t(g(kS8Cbcr)); x910_battery_diag[4] = int32_t(g(kCoreCbcr)); x910_battery_diag[5] = int32_t(g(kAhbCbcr));

@@ -360,6 +360,9 @@ static void zero32 (void *start, size_t length)
 // is physical pass-through, not a page-table or Adreno 4 KiB qualification.
 extern "C" volatile uint32_t native_ufs_extra_stream;
 extern "C" char boot_progress_ext[8][48] __attribute__((weak_import));   // X910 (dpu3): the UFS log's [ext] rows
+// X910 (dpu5): the same stream map in rows of its own (storage/BootLog.c [dpu streams]); [ext] rows are reused by other probes.
+extern "C" char native_ufs_dpu_streams[8][48];
+extern "C" char native_ufs_dpu_streams[8][48] = {};
 extern "C" uint8_t *native_ufs_extra_va;
 extern "C" volatile uint32_t native_ufs_extra_uncached;
 extern "C" volatile uint32_t native_ufs_extra_iova, native_ufs_extra_bytes;
@@ -1290,7 +1293,7 @@ static bool hostBringUp (const char **why)
     // X910 (dpu3): the stream map into the UFS log's [ext] rows (read only), to see which streams share the display's bank (3 on
     // i562/X910) and the storage's (8 on the X910). X0: streams of the display bank, X1: of the storage bank, X2..X7: every valid
     // group as stream/mask>bank, in group order, as far as the rows go.
-    if (&boot_progress_ext) {
+    {
       const unsigned dpuBank = native_ufs_dpu_smmu[4] != 0xffffffffU ? native_ufs_dpu_smmu[4] >> 16 : 3;
       char rows[8][48];
       bzero (rows, sizeof (rows));
@@ -1309,7 +1312,8 @@ static bool hostBringUp (const char **why)
         if (row < 8 && at[row] + n >= 47) ++row;
         if (row < 8) { memcpy (rows[row] + at[row], item, n); at[row] += n; }
       }
-      for (unsigned r = 0; r < 8; ++r) memcpy (boot_progress_ext[r], rows[r], 48);
+      if (&boot_progress_ext) for (unsigned r = 0; r < 8; ++r) memcpy (boot_progress_ext[r], rows[r], 48);
+      for (unsigned r = 0; r < 8; ++r) memcpy (native_ufs_dpu_streams[r], rows[r], 48);
     }
     // sheng-dpu-scanout=1 or more: stage 1 for the display's bank (i562: bank 3, CBAR type 1, SCTLR 0xe0 = translation off, so the display
     // fetched physical addresses; its pipe address registers are 32-bit and every kernel allocation is above 4 GiB). The table keeps

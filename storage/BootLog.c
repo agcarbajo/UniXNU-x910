@@ -172,6 +172,7 @@ extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t x910_battery_diag[16] __attribute__((weak_import));
+extern char native_ufs_dpu_streams[8][48] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile uint32_t native_swipe_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_touch_extent[4] __attribute__((weak_import));
@@ -1205,6 +1206,16 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   }
   // The display streams in the apps SMMU as the boot loader left them (NativeUfs, sheng-dpu=2): per stream group|bank, SMR, S2CR, CBAR,
   // CBA2R, SCTLR, TTBR0, TCR, FSR.
+  // X910 (dpu5): the SMMU stream map NativeUfs read (row 0: streams of the display bank, 1: of the storage bank 8, 2..7: every valid
+  // group as stream/mask>bank, b = bypass, f = fault).
+  if (log_display_on && &native_ufs_dpu_streams && native_ufs_dpu_streams[0][0]) {
+    for (unsigned r = 0; r < 8; ++r) {
+      if (!native_ufs_dpu_streams[r][0]) continue;
+      char row[64];
+      snprintf(row, sizeof row, "[dpu streams] %u %.47s", r, native_ufs_dpu_streams[r]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
   if (log_display_on && &native_ufs_dpu_smmu && native_ufs_dpu_smmu[0]) {
     char row[300];
     const volatile uint32_t *u = native_ufs_dpu_smmu;
