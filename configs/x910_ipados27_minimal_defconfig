@@ -1,4 +1,6 @@
-# Source-only compile/entry candidate, not a root-capable operating system.
+# X910 iPadOS 27 storage kernel (mount1): minimal SoC kernel plus the full source storage path of sheng's 27 defconfig, without
+# Adreno, display, touch or Wi-Fi. Root = the iOS 27 OS volume of the root27 manifest in ipadosroot (owner-verified UFS windows);
+# Data = the packed x910-data27 seed in RAM (RamBlock X910 fork), the UFS store only proved read-only with sheng-data-persist=1.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
 CONFIG_XNU_SOURCE_CORECRYPTO14=y
@@ -8,16 +10,29 @@ CONFIG_XNU_ARMCPU=y
 CONFIG_XNU_NATIVE_ARCH_TIMER=y
 CONFIG_XNU_NATIVE_PAN=y
 CONFIG_XNU_DT_PANIC_REGION=y
-# X910 ShengUfs fork, probe-only build (scripts/build-x910-ufs-probe.py): native-ufs-probe=10 read-only layout report.
-CONFIG_XNU_NATIVE_UFS=y
-CONFIG_XNU_NATIVE_RAM_BLOCK=n
-CONFIG_XNU_NATIVE_VIRTIO_BLOCK=n
-CONFIG_XNU_NATIVE_ADRENO=n
-CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
-CONFIG_XNU_SOURCE_STORAGE=n
-CONFIG_XNU_OWNER_ROOT_AUDIT=n
-CONFIG_XNU_OWNER_ROOT_TRUST=n
-CONFIG_XNU_OWNER_CACHE_MOUNT=n
-CONFIG_XNU_OWNER_DATA_MOUNT=n
+CONFIG_XNU_ARMVIRT_PLATFORM=n
 # The prelinked 24A446 fileset needs chained fixups and split-segment records in the native kernel (as sheng).
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+# scripts/build-sheng-source-storage.py (X910 version): the X910 ShengUfs fork (normal mode), RamBlock fork, SourceStorage and the owner policies,
+# registered late below the original IOStorageFamily by SourceStorage (patches/xnu-12377/source-storage-runtime.patch). No static
+# NativeUfs personality: CONFIG_XNU_NATIVE_UFS stays off (it would force-load the same objects a second time).
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a"
+CONFIG_XNU_NATIVE_UFS=n
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK=n
+# The kernel carries only the 544-byte signed policy headers; their hash tables are objects in the 27 root slot of ipadosroot.
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+# Owner-verified UFS windows from the source storage archive authorize the mounted root.
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+# SystemOS cryptex, boot manifest and the writable Data volume from the Data seed's RAM disk (as sheng's 27 defconfig).
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+# x910-data27.dbr (DBRDISK1, 16 GiB logical, skip-setup applied).
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="63A2481A-EEC9-4150-BEE2-31C9B5D0F4F1"
+CONFIG_XNU_NATIVE_ADRENO=n
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n

@@ -1,5 +1,7 @@
 # X910: SoC/Darwin 26 bring-up patches reused from sheng (same SM8550 + Gunyah); sheng storage/audio/wifi/trace patches excluded.
 zzye-sheng-cpu-idle.patch
 zzyf-sheng-amp.patch
+# Source storage runtime (sheng, verbatim): bsd_init starts SourceStorage (IOStorageFamily, policies, NativeUfs, RamBlock) after vfsinit.
+source-storage-runtime.patch
 zzzz-x910-ipados27-bringup.patch
 zzzzz-x910-wdt-ping.patch
