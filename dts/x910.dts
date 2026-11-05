@@ -13,6 +13,9 @@
         status = "disabled";
     };
 };
+// UFS host (ufshc@1d84000, "qcom,sm8550-ufshc"), exported as ADT arm-io/ufshc as on sheng. The X910 ShengUfs fork
+// works from the platform expert personality and fixed SM8550 addresses; this nub only matches its observation personality.
+&ufs { status = "okay"; };
 &cpu0 { unixnu,cluster-type = "E"; };
 &cpu1 { unixnu,cluster-type = "E"; };
 &cpu2 { unixnu,cluster-type = "E"; };

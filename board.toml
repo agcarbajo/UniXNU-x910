@@ -14,10 +14,12 @@ kit = "x910"
 include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
 
 [kernel]
+# build-x910-ufs-probe.py: the X910 ShengUfs fork (drivers/ShengUfs) as a read-only probe archive (X910_UFS_PROBE_ONLY),
+# linked by CONFIG_XNU_NATIVE_UFS=y. The ShengUfs component stays unselected (it would build the source-storage runtime).
 defconfig = "x910_ipados27_minimal_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/ipados.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
-archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-fileset-release-reference.py --tree . --lto"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py", "build-x910-ufs-probe.py", "build-fileset-release-reference.py --tree . --lto"]
 
 [device_tree]
 source = "device:dts/x910.dts"
