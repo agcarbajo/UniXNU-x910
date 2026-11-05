@@ -103,9 +103,9 @@ static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
 
 int main(void) {
     @autoreleasepool {
-        NSString *dir = @"/private/var/ngpu/etc/x910";
-        [[NSFileManager defaultManager] createFileAtPath:[dir stringByAppendingPathComponent:@"helper.out"] contents:nil attributes:nil];
-        gReport = [NSFileHandle fileHandleForWritingAtPath:[dir stringByAppendingPathComponent:@"helper.out"]];
+        NSString *dir = @"/private/var/ngpu/etc/x910"; NSString *reportDir = @"/private/var/mobile/Library/Logs"; [[NSFileManager defaultManager] createDirectoryAtPath:reportDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [[NSFileManager defaultManager] createFileAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"] contents:nil attributes:nil];
+        gReport = [NSFileHandle fileHandleForWritingAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"]];
         [gReport seekToEndOfFile];
         report(@"start uid %d pid %d", getuid(), getpid());
         NSString *script = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"helper.txt"] encoding:NSUTF8StringEncoding error:nil];
