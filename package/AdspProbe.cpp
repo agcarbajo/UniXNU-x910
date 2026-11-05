@@ -641,6 +641,28 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
+    // X910 (adsp4): x910-adsp-poke=1 reads the first word of the ADSP carveout, 2 also writes that value back, 3 does the same at the DTB
+    // carveout first; before any SCM call, to see whether the carveout is reachable from the kernel at all (adsp3: the board reset at the
+    // first write into 0x9ea00000 after PAS init). x910_adsp_step: 10 reading, 11 read done ([3] the value), 12 writing, 13 written.
+    unsigned poke = 0;
+    if (PE_parse_boot_argn("x910-adsp-poke", &poke, sizeof poke) && poke) {
+        IOSleep(10000);
+        for (unsigned pass = poke >= 3 ? 0 : 1; pass < 2; ++pass) {
+            Window region = {};
+            const uint64_t base = pass ? kAdspBase : kDtbBase;
+            if (!mapWindow(region, base, 0x1000, kIOMapWriteCombineCache)) break;
+            volatile uint32_t *w = const_cast<volatile uint32_t *>(reinterpret_cast<volatile const uint32_t *>(region.va));
+            x910_adsp_step[1] = (uint32_t)(base >> 12); x910_adsp_step[0] = 10; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(2000);
+            const uint32_t value = w[0];
+            x910_adsp_step[3] = value; x910_adsp_step[0] = 11; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(2000);
+            if (poke >= 2) {
+                x910_adsp_step[0] = 12; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(2000);
+                w[0] = value; __asm__ volatile("dsb sy" ::: "memory");
+                x910_adsp_step[0] = 13; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(2000);
+            }
+            unmap(region);
+        }
+    }
     if (mode < 2 || !start() || !startGlink()) return;
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
