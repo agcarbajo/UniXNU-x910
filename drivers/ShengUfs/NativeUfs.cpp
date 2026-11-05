@@ -359,6 +359,7 @@ static void zero32 (void *start, size_t length)
 // for inputs above 32 bits even with SCTLR.M=0. Storage DMA path only; this
 // is physical pass-through, not a page-table or Adreno 4 KiB qualification.
 extern "C" volatile uint32_t native_ufs_extra_stream;
+extern "C" char boot_progress_ext[8][48] __attribute__((weak_import));   // X910 (dpu3): the UFS log's [ext] rows
 extern "C" uint8_t *native_ufs_extra_va;
 extern "C" volatile uint32_t native_ufs_extra_uncached;
 extern "C" volatile uint32_t native_ufs_extra_iova, native_ufs_extra_bytes;
@@ -1271,8 +1272,6 @@ static bool hostBringUp (const char **why)
       const uint32_t smr = read32 (s, 0x800 + 4 * i);
       if (!(smr & 0x80000000U)) continue;
       ++valid;
-      // X910 (dpu3): the whole stream map in the message buffer, read only, to see which other streams share the display's bank.
-      IOLog ("X910 SMMU group %u smr %08x s2cr %08x\n", i, smr, read32 (s, 0xc00 + 4 * i));
       const uint32_t mask = (smr >> 16) & 0x7fff;
       for (unsigned k = 0; k < 2; ++k) {
         volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];
@@ -1288,6 +1287,30 @@ static bool hostBringUp (const char **why)
       }
     }
     native_ufs_dpu_smmu[0] = 0x80000000U | groups | (valid << 8) | (banks << 16);
+    // X910 (dpu3): the stream map into the UFS log's [ext] rows (read only), to see which streams share the display's bank (3 on
+    // i562/X910) and the storage's (8 on the X910). X0: streams of the display bank, X1: of the storage bank, X2..X7: every valid
+    // group as stream/mask>bank, in group order, as far as the rows go.
+    if (&boot_progress_ext) {
+      const unsigned dpuBank = native_ufs_dpu_smmu[4] != 0xffffffffU ? native_ufs_dpu_smmu[4] >> 16 : 3;
+      char rows[8][48];
+      bzero (rows, sizeof (rows));
+      unsigned at[8] = { 0 };
+      at[0] = static_cast<unsigned> (snprintf (rows[0], 48, "b%u:", dpuBank));
+      at[1] = static_cast<unsigned> (snprintf (rows[1], 48, "b8:"));
+      unsigned row = 2;
+      for (unsigned i = 0; i < groups; ++i) {
+        const uint32_t smr = read32 (s, 0x800 + 4 * i);
+        if (!(smr & 0x80000000U)) continue;
+        const uint32_t bank = read32 (s, 0xc00 + 4 * i) & 255, type = (read32 (s, 0xc00 + 4 * i) >> 16) & 3;
+        char item[16];
+        const int n = snprintf (item, sizeof (item), "%x/%x>%u%s ", smr & 0x7fff, (smr >> 16) & 0x7fff, bank, type == 1 ? "b" : type == 2 ? "f" : "");
+        for (unsigned r = 0; r < 2; ++r)
+          if (bank == (r ? 8U : dpuBank) && type == 0 && at[r] + n < 47) { memcpy (rows[r] + at[r], item, n); at[r] += n; }
+        if (row < 8 && at[row] + n >= 47) ++row;
+        if (row < 8) { memcpy (rows[row] + at[row], item, n); at[row] += n; }
+      }
+      for (unsigned r = 0; r < 8; ++r) memcpy (boot_progress_ext[r], rows[r], 48);
+    }
     // sheng-dpu-scanout=1 or more: stage 1 for the display's bank (i562: bank 3, CBAR type 1, SCTLR 0xe0 = translation off, so the display
     // fetched physical addresses; its pipe address registers are 32-bit and every kernel allocation is above 4 GiB). The table keeps
     // 0x80000000..0xffffffff as it was (two 1 GiB identity blocks, so the boot loader's scanout at 0xb8000000 carries on unchanged) and adds
