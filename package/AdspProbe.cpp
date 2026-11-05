@@ -318,6 +318,20 @@ int openImage(Image &image, const char *path) {
 // 5 auth and reset), [1] PAS id, [2] segment index, [3] its offset in the carveout, [4] its file bytes, [5] its memory bytes, [6] segments
 // copied, [7] the span qcom_mdt_span reports.
 extern "C" {volatile uint32_t x910_adsp_step[8];}
+// X910 (adsp5): x910-adsp-after=1 reads and writes back the first word of the carveout right after PAS init image (markers 20..23) and
+// after mem setup (24..27), for the main image only, to find which call makes the carveout unreachable (adsp3: reset at the first write).
+void touchCarveout(uint64_t base, uint32_t first) {
+    Window region = {};
+    if (!mapWindow(region, base, 0x1000, kIOMapWriteCombineCache)) return;
+    volatile uint32_t *w = const_cast<volatile uint32_t *>(reinterpret_cast<volatile const uint32_t *>(region.va));
+    x910_adsp_step[0] = first; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(1500);
+    const uint32_t value = w[0];
+    x910_adsp_step[3] = value; x910_adsp_step[0] = first + 1; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(1500);
+    x910_adsp_step[0] = first + 2; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(1500);
+    w[0] = value; __asm__ volatile("dsb sy" ::: "memory");
+    x910_adsp_step[0] = first + 3; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(1500);
+    unmap(region);
+}
 int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
     image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes,
@@ -330,9 +344,13 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     x910_adsp_step[0] = 1; x910_adsp_step[1] = pas; x910_adsp_step[7] = (uint32_t)qcom_mdt_span(&image.mdt); __asm__ volatile("dsb sy" ::: "memory");
     if (!scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pas, phys, 0))) return -1;
     x910_adsp_step[0] = 2;
+    unsigned after = 0;
+    PE_parse_boot_argn("x910-adsp-after", &after, sizeof after);
+    if (after && pas == kPasAdsp) touchCarveout(base, 20);
     if (image.mdt.relocatable &&
         !scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pas, base, qcom_mdt_span(&image.mdt))))
         return -2;
+    if (after && pas == kPasAdsp) touchCarveout(base, 24);
     return 0;
 }
 int loadSegments(Image &image, uint64_t base, uint64_t size) {
