@@ -7,3 +7,5 @@
 *.dbr
 kernelcache*
 /.cache/
+/drivers/Ath12kWifi/deps
+/drivers/Ath12kWifi/out/

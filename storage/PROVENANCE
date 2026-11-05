@@ -9,3 +9,4 @@ X910WeakDefaults.c      X910 only: absence defaults for weak imports that sheng'
   BootLog.c               X910: weak import boot_progress_panic_text renamed x910_boot_panic_text (nothing defines it but the weak
                           default), so the entry probe's panic screen is built without the message copy and fits the padding.
 BootLog.c (X910 change): sheng-diag=2 also starts boot_process_start() while the writer keeps the normal slot text (diag==1 only switches it).
+WifiFirmware.c (X910 change, wifi1): also reads board.bin (QRD fallback; board-2.bin has no board id 0xff entry) and regdb.bin, as the owner's Linux port installs them.

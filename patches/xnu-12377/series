@@ -5,3 +5,6 @@ zzyf-sheng-amp.patch
 source-storage-runtime.patch
 zzzz-x910-ipados27-bringup.patch
 zzzzz-x910-wdt-ping.patch
+# wifi1: sheng-wifi-launchd-cache.patch with the X910 context (same added lines), and sheng-wifi-association-event.patch verbatim.
+zzzzzz-x910-wifi-launchd-cache.patch
+zzzzzzz-sheng-wifi-association-event.patch

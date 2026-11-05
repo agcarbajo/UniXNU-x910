@@ -16,8 +16,11 @@ extern volatile int native_gpu_addon_stage;
  * Successful ownership is transferred to its boot-lifetime firmware cache. */
 int sheng_wifi_firmware_read(const char *name, uint8_t **data, size_t *size) {
   *data = NULL; *size = 0;
+  /* X910: board-2.bin has no entry for this board (board id 0xff), so ath12k falls back to board.bin (the QRD board file of the
+   * owner's Linux port); regdb.bin is the regulatory database the same port installs. */
   if (strcmp(name, "amss.bin") && strcmp(name, "amss2.bin") &&
-      strcmp(name, "m3.bin") && strcmp(name, "board-2.bin")) return ENOENT;
+      strcmp(name, "m3.bin") && strcmp(name, "board-2.bin") &&
+      strcmp(name, "board.bin") && strcmp(name, "regdb.bin")) return ENOENT;
   if (native_gpu_addon_stage < 1) return EAGAIN;
   char path[160]; snprintf(path, sizeof(path), "%s/%s", SHENG_WIFI_FIRMWARE_ROOT, name);
   vfs_context_t ctx = vfs_context_kernel(); vnode_t vp = NULL;

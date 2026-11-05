@@ -1,0 +1,2 @@
+Ath12kWifi vendored unchanged from UniXNU-sheng-ipados27/drivers/Ath12kWifi at 28de7b91d7a880682b777e0e3564245a99dbc3f5 (git archive).
+deps/ is a local symlink to the sheng checkout's fetched, lock-verified sources (tools/source-lock.json); out/ is generated.

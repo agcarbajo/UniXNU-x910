@@ -4,11 +4,11 @@
 //    before publishing the display. The X910 versions (WCN7850 Wi-Fi, SM5714 battery, ...) replace these one by one; until then
 //    nothing is started for them. touch1: native_touch_probe (X910TouchProbe.cpp, GT9916), native_hid_input_probe (sheng
 //    HidInputProbe.cpp) and sheng_buttons_probe (sheng ButtonProbe.cpp) are real now.
+//  wifi1: sheng_wifi_probe is sheng's WifiProbe.cpp now.
 //  (GPU power and the Adreno fence/trace symbols now come from GpuPowerProbe and Adreno740: CONFIG_XNU_NATIVE_ADRENO=y.)
 #include <IOKit/IOLib.h>
 #include <stdint.h>
 extern "C" {
-void sheng_wifi_probe(void) {}
 void sheng_adsp_probe(void) {}
 void sheng_battery_probe(void) {}
 void sheng_audio_probe(void) {}

@@ -539,6 +539,26 @@ touch = VENDORED / 'X910TouchProbe.cpp'
 compile_cpp(touch, board_dir / 'X910TouchProbe.o', ('-I', str(ROOT / 'kits/x910')))   # SmmuBypass.h
 input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o', board_dir / 'ButtonProbe.o',
                  board_dir / 'X910TouchProbe.o', board_dir / 'CpuFreqProbe.o', board_dir / 'DisplayTimingProbe.o']
+# wifi1: WiFi (sheng-wifi=5), sheng's recipe unchanged: WifiProbe (WCN7850 power, PCIe0, MSI, the 128 MiB DMA window of the X910
+# ShengUfs fork), WifiNet (en0/Apple80211, late classes), MhiBoot, QcomRpmh and the mainline ath12k/mac80211/cfg80211 objects of
+# Ath12kWifi (vendored, drivers/Ath12kWifi). The X910 WCN7850 path is sheng's (PCIe0, WLAN_EN GPIO 80, PERST# 94, WAKE# 96: the
+# owner's Ubuntu port DTS sm8550-samsung-gts9uwifi.dts). Firmware comes from the Data addon (storage/WifiFirmware.c).
+WIFI = Path(os.environ.get('ATH12K_WIFI_DIR') or DEVICE / 'drivers/Ath12kWifi')
+require((WIFI / 'include/nw_abi.h').exists(), 'Ath12kWifi module directory')
+wifi_probe = ROOT / 'kits/x910/WifiProbe.cpp'
+compile_cpp(wifi_probe, board_dir / 'WifiProbe.o', ('-I', str(WIFI / 'include')))
+wifi_net = ROOT / 'kits/x910/WifiNet.cpp'
+compile_cpp(wifi_net, board_dir / 'WifiNet.o', ('-I', str(WIFI / 'include')))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
+     board_dir / 'WifiNet.o', board_dir / 'WifiNet.late.o'])
+wifi_objects = [board_dir / 'WifiProbe.o', board_dir / 'WifiNet.late.o']
+for stem in ('MhiBoot', 'QcomRpmh'):
+    compile_c(ROOT / 'kits/x910' / (stem + '.c'), board_dir / (stem + '.o'))
+    wifi_objects.append(board_dir / (stem + '.o'))
+wifi_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi'],
+                                                             text=True).splitlines() if line.startswith('OBJ ')]
+input_objects += wifi_objects
+print(f'WiFi: {len(wifi_objects)} objects')
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
