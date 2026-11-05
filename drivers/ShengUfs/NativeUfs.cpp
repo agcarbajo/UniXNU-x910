@@ -2318,11 +2318,13 @@ static void publishThread (void *, wait_result_t)
     }
     void discard (unsigned index) { discardPendingWindow (index); }
   } operations;
-  UfsRootPublicationResult result = ufsPublishRootWindows (operations, gPublicationPlan);
-  if (result.phase == UfsRootPhase::Complete && gDpuDeferred.pending) {
+  // X910 (dpu6): the display bank is enabled here, after the UFS bring-up and before the first root window is published: the display
+  // driver starts while SystemOS is being published and checks the bank once (dpu5: enabled after publication, flips 0).
+  if (gDpuDeferred.pending) {
     gDpuDeferred.pending = false;
     dpuEnable (gDpuDeferred.smmu, gDpuDeferred.cb, gDpuDeferred.bank, gDpuDeferred.oldSctlr);
   }
+  UfsRootPublicationResult result = ufsPublishRootWindows (operations, gPublicationPlan);
   if (result.phase != UfsRootPhase::Complete) {
     gRootDiagnostic.result = result.phase == UfsRootPhase::Start ? kIOReturnIOError : kIOReturnTimeout;
     const char *reason = result.phase == UfsRootPhase::Start ? "root window service start failed" :
