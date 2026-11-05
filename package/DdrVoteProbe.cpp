@@ -55,10 +55,18 @@ void ddrThread(void *, wait_result_t) {
     const unsigned tcs = 0;
     r[kRscTcs / 4] = 7u;
     __asm__ volatile("dsb sy" ::: "memory");
+    // ddr2: ddr1 (all three commands at once, 0x3fff) stalled the board at ~90 s. x910-ddr-step=1 stops here (database and TCS state
+    // only), 2 votes MC0 alone, 3 MC0 and SH0, 4 (default) adds ACV.
+    unsigned step = 4;
+    PE_parse_boot_argn("x910-ddr-step", &step, sizeof step);
+    native_ddr_stats[5] = r[(kRscTcs + layout.status + tcs * layout.tcs_stride) / 4];
+    native_ddr_stats[7] = r[(kRscTcs + layout.irq_status) / 4];
+    if (step < 2) {native_ddr_stats[0] = 10; return;}
     const uint32_t addresses[3] = {mc0.address, sh0.address, acv.address};
     const uint32_t values[3] = {bcmVote(gVote, gVote), bcmVote(gVote, gVote), bcmVote(0, 8)};
+    const unsigned count = step >= 4 ? 3 : step == 3 ? 2 : 1;
     QcomRpmhWrite writes[16];
-    const unsigned n = qcom_rpmh_active_request(&layout, tcs, addresses, values, 3, writes, 16);
+    const unsigned n = qcom_rpmh_active_request(&layout, tcs, addresses, values, count, writes, 16);
     for (unsigned i = 0; i < n; ++i) r[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
     __asm__ volatile("dsb sy" ::: "memory");
     native_ddr_stats[0] = 3;
