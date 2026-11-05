@@ -38,3 +38,7 @@ unixnu = "../UniXNU-ipados27"
 
 [package.defconfig]
 "ipados-27.0.1-24A446" = "x910_ipados27_minimal_defconfig"
+
+[kernel.prelink]
+# Upstream policy minus the display/HID adapter branches this minimal kernel does not build (policies/prelink-regression-minimal.json).
+regression_policy = "/Users/agcar/x910-build/27/UniXNU-x910-ipados27/policies/prelink-regression-minimal.json"
