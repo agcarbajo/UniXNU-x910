@@ -1,26 +1,5 @@
-diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 87ca424..2156540 100644
---- a/bsd/kern/bsd_init.c
-+++ b/bsd/kern/bsd_init.c
-@@ -800,6 +800,16 @@ bsd_init(void)
- 		native_source_storage_start();
- #if DEVELOPMENT || DEBUG
- 	native_apfs_load_probe();
-+	{
-+		/* With sheng-log=1, let the UFS log writer start first, so a failure in the display path below is logged. */
-+		extern volatile uint32_t boot_log_rounds __attribute__((weak_import));
-+		int log = 0;
-+		if (&boot_log_rounds && PE_parse_boot_argn("sheng-log", &log, sizeof(log)) && log == 1) {
-+			for (int waited = 0; waited < 300 && !boot_log_rounds; waited++) {
-+				IOSleep(100);
-+			}
-+		}
-+	}
- 	native_mobile_graphics_load_probe();
- 	native_iogpu_load_probe();
- #if defined(XNU_ADRENO_FIRMWARE_PROBE) && XNU_ADRENO_FIRMWARE_PROBE
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index a4f494d..52c1448 100644
+index 0a1186e..43b0755 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -4332,6 +4332,42 @@ spawn_posix_cred_adopt(proc_t p,
@@ -80,16 +59,7 @@ index a4f494d..52c1448 100644
  				goto bad;
  			}
  
-@@ -8141,6 +8182,8 @@ volatile int native_gpu_addon3_stage = 0;
- volatile int native_gpu_addon3_status = -1;
- volatile int native_gpu_addon4_stage = 0;
- volatile int native_gpu_addon4_status = -1;
-+volatile int native_gpu_addon5_stage = 0;
-+volatile int native_gpu_addon5_status = -1;
- static void
- native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
-     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
-@@ -8495,34 +8538,28 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
+@@ -8493,34 +8534,28 @@ native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
  }
  /* LaunchServices' database of this Data store was built while /System/Cryptexes/OS led nowhere, so it never registered what lies behind
   * it (WebKit's extensions among them) and lsd does not register system content again on a later boot of the same OS build. Its files
@@ -136,7 +106,7 @@ index a4f494d..52c1448 100644
  		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
  		uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
  		int entries = 0;
-@@ -8533,14 +8570,15 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -8531,14 +8566,15 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		if (!used) {
  			break;
  		}
@@ -156,7 +126,7 @@ index a4f494d..52c1448 100644
  			}
  			at += entry->d_reclen;
  		}
-@@ -8552,22 +8590,68 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -8550,22 +8586,68 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		kfree_data(buffer, 4096);
  	}
  	vnode_put(vp);
@@ -238,7 +208,7 @@ index a4f494d..52c1448 100644
  }
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
-@@ -8580,7 +8664,7 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8578,7 +8660,7 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
  	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
  	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
@@ -247,35 +217,7 @@ index a4f494d..52c1448 100644
  	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
  	    &native_gpu_addon_status);
  	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
-@@ -8590,12 +8674,22 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
- 	 * The overlay carries the animation's documents and the PNG images; the sealed assets directory stays visible below it. */
- 	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",
- 	    wallpaper_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
--	    "7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca";
-+	    "7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca";
-+	/* iPadOS 27 (24A446): the same wallpaper 7570, its 1032w-1376h variant, whose background layer the overlay replaces with PNG images. */
- 	native_gpu_addon_mount(p, scratch, 0x800, wallpaper_source, sizeof(wallpaper_source), wallpaper_point, sizeof(wallpaper_point),
--	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
--	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/assets/J120.HEIC",
--	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
--	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
-+	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
-+	    "7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca/assets/Background Light.HEIC",
-+	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
-+	    "7570.iPadOS_17_Background-1032w-1376h@2x~ipad.ca/Background-Light.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
-+	/* The same wallpaper's floating layer (13 HEIC images of coloured shapes), with PNG images likewise. */
-+	static const char floating_source[] = "/private/var/ngpu/wallpaper-floating",
-+	    floating_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
-+	    "7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca";
-+	native_gpu_addon_mount(p, scratch, 0xe00, floating_source, sizeof(floating_source), floating_point, sizeof(floating_point),
-+	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
-+	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Red Light.HEIC",
-+	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
-+	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
- 	/* The board's audio server plug-in next to the system's (the audio server loads every driver bundle in this directory). */
- 	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
- 	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
-@@ -8913,6 +9007,26 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8906,6 +8988,26 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -302,7 +244,7 @@ index a4f494d..52c1448 100644
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8956,6 +9070,8 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8949,6 +9051,8 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	    (error = copyout("/private/var", request.path, 13)) ||
  	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
  	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
@@ -311,7 +253,7 @@ index a4f494d..52c1448 100644
  	native_owner_data_stage = 2;
  	error = mount(p, &request, &result);
  	if (error) goto done;
-@@ -9140,6 +9256,14 @@ load_init_program(proc_t p)
+@@ -9133,6 +9237,14 @@ load_init_program(proc_t p)
  	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
  	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
@@ -1333,7 +1275,7 @@ index fd3e49e..64bcd3f 100644
  iokit_lookup_ident_port(ipc_port_t port)
  {
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 29d7dbe..af797d0 100644
+index 29d7dbe..2fd580d 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
 @@ -94,6 +94,9 @@
@@ -1361,7 +1303,7 @@ index 29d7dbe..af797d0 100644
  
  bool panic_on_exception_triage = false;
  
-@@ -957,9 +964,115 @@ exception_triage(
+@@ -957,9 +968,115 @@ exception_triage(
  		/* Note this may consume control flow if it decides the exception is unrecoverable. */
  		maybe_unrecoverable_exception_triage(exception, code);
  	}

@@ -1,4 +1,4 @@
 # X910: SoC/Darwin 26 bring-up patches reused from sheng (same SM8550 + Gunyah); sheng storage/audio/wifi/trace patches excluded.
 zzye-sheng-cpu-idle.patch
 zzyf-sheng-amp.patch
-zzzz-sheng-ipados27-bringup.patch
+zzzz-x910-ipados27-bringup.patch
