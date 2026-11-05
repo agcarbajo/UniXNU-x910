@@ -130,6 +130,27 @@ int main(void) {
                 id ws = workspace();
                 BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openApplicationWithBundleID:) withObject:w[1]] : NO;
                 report(@"open-app %@ -> %d", w[1], ok);
+            } else if ([cmd isEqualToString:@"open-fbs"] && w.count > 1) {
+                // FrontBoard's own launch request (entitlement com.apple.frontboard.launchapplications), as SpringBoard's clients use it.
+                dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
+                Class svc = NSClassFromString(@"FBSSystemService");
+                id service = svc ? [svc performSelector:@selector(sharedService)] : nil;
+                if (!service) { report(@"FBSSystemService missing"); continue; }
+                __block NSString *outcome = @"pending";
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                void (^result)(NSError *) = ^(NSError *error) { outcome = error ? [error description] : @"ok"; dispatch_semaphore_signal(done); };
+                NSDictionary *options = @{@"__UnlockDevice": @YES, @"__PromptUnlockDevice": @YES};
+                SEL sel = NSSelectorFromString(@"openApplication:options:withResult:");
+                if ([service respondsToSelector:sel]) {
+                    NSMethodSignature *sig = [service methodSignatureForSelector:sel];
+                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                    [inv setTarget:service]; [inv setSelector:sel];
+                    NSString *bundle = w[1]; id block = [result copy];
+                    [inv setArgument:&bundle atIndex:2]; [inv setArgument:&options atIndex:3]; [inv setArgument:&block atIndex:4];
+                    [inv invoke];
+                    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+                } else outcome = @"no openApplication:options:withResult:";
+                report(@"open-fbs %@ -> %@", w[1], outcome);
             } else if ([cmd isEqualToString:@"open-url"] && w.count > 1) {
                 id ws = workspace();
                 NSURL *url = [NSURL URLWithString:w[1]];
