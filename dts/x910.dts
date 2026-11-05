@@ -5,12 +5,13 @@
 / {
     model = "Samsung Galaxy Tab S9 Ultra Wi-Fi";
     compatible = "samsung,gts9uwifi", "qcom,sm8550";
+    // wifid starts only when launchd sees /arm-io/wlan (sheng dts/sheng.dts); WifiProbe owns the PCIe resources.
     // No physical RAM range is invented here. Native kernel compilation does
     // not consume it; payload generation must wait for the reviewed UEFI map.
     wlan {
         compatible = "qcom,wcn7850";
         unixnu,adt-name = "wlan";
-        status = "disabled";
+        status = "okay";
     };
 };
 // UFS host (ufshc@1d84000, "qcom,sm8550-ufshc"), exported as ADT arm-io/ufshc as on sheng. The X910 ShengUfs fork
