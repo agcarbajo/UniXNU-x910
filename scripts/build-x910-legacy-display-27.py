@@ -4,18 +4,25 @@ IOMobileFramebufferLegacy of the iPadOS 27 (24A446) fileset, exactly as sheng do
 service. Differences, all X910:
   * The probe sources are the vendored copies in device display/ (LegacyDisplayProbe.cpp, KeyStoreProbe.cpp, unchanged; PROVENANCE);
     they are copied into build/native-legacy-display/src so the kernel link's source-hash check reads them inside the tree.
-  * Of sheng's board drivers only GpuPowerProbe is built (GPU power/GMU/Metal publication, same SoC); the others (Novatek SPI touch,
-    buttons, Wi-Fi, ADSP/audio, battery, backlight, cpufreq, DPU timing) and HID get empty probe entries (display/X910Display27Stubs.cpp).
+  * Of sheng's board drivers GpuPowerProbe (GPU power/GMU/Metal publication, same SoC) and ButtonProbe (PMIC power/volume keys, same
+    wiring) are built; the others (Novatek SPI touch, Wi-Fi, ADSP/audio, battery, backlight, cpufreq, DPU timing) get empty probe
+    entries (display/X910Display27Stubs.cpp).
+  * touch1: sheng's iPadOS 27 HID input (NativeHidInput through the public IOHIDFamily source API, bound to the original IOHIDDevice
+    of this fileset with hid-device-24A446.json exactly as sheng's recipe does, and HidInputProbe) with the X910 GT9916 touch
+    (display/X910TouchProbe.cpp: the iPadOS 17 I2C4/GPI sequences) as its contact source instead of sheng's Novatek SPI touch.
 The class ABI (vtable targets and diversities, instance size, field offsets, original bindings) comes from the reviewed fixture
 legacy-display-24A446.json; no original instruction or vtable is changed.
 """
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
+import kernel_target
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
 if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27':
     raise SystemExit('This Legacy display builder only supports arm64e iPadOS 27 (24A446).')
@@ -271,7 +278,7 @@ DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parent
 require((DEVICE / 'display/LegacyDisplayProbe.cpp').exists(), 'UNIXNU_DEVICE must name the X910 device tree (display/)')
 VENDORED = OUT / 'src'
 VENDORED.mkdir(exist_ok=True)
-for stem in ('LegacyDisplayProbe.cpp', 'KeyStoreProbe.cpp', 'X910Display27Stubs.cpp'):
+for stem in ('LegacyDisplayProbe.cpp', 'KeyStoreProbe.cpp', 'X910Display27Stubs.cpp', 'X910TouchProbe.cpp', 'NativeHidInput.cpp'):
     (VENDORED / stem).write_bytes((DEVICE / 'display' / stem).read_bytes())
 source = VENDORED / 'LegacyDisplayProbe.cpp'
 
@@ -397,18 +404,152 @@ gpu_power = ROOT / 'kits/x910/GpuPowerProbe.cpp'
 compile_cpp(gpu_power, board_dir / 'GpuPowerProbe.o',
             tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4', 'kits/Sm8550Platform', 'kits/x910')
                   for x in ('-I', str(ROOT / d))))
+# touch1: keyboard, buttons and touch. sheng's recipe gets NativeHidInput.o from scripts/build-sheng-source-drivers.py, which also builds
+# sheng's Novatek SPI touch, its firmware blob and its UFS driver; X910 compiles only NativeHidInput, with the same headers and flags
+# (helpers of that script and of prepare-storage-headers.py, as the X910 storage builder does).
+
+
+def helper(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+source_drivers = helper('x910_source_drivers', ROOT / 'scripts/build-sheng-source-drivers.py')
+storage_headers = helper('x910_storage_headers', ROOT / 'scripts/prepare-storage-headers.py')
+HID_OUT = OUT / 'hid'
+shutil.rmtree(HID_OUT, ignore_errors=True)
+HID_OUT.mkdir(parents=True)
+hid_family = ROOT / 'refer/IOHIDFamily'
+# The pins of profiles/os/ipados-27.0.1-24A446/profile.toml (IOHIDFamily-2238.120.5, IOStorageFamily-337.100.1).
+storage_headers.pinned_source(hid_family, 'e31e90a24c27ad6cbe981650d12a1a4124065b03')
+header_report = storage_headers.prepare(ROOT / 'refer/IOStorageFamily', '7edb88fbae296fb7c8ce2f64e115e116e566d51c', HID_OUT / 'headers')
+hid_include = HID_OUT / 'headers/include'
+for source_dir, relative in ((hid_family / 'IOHIDFamily', 'IOKit/hid'), (hid_family / 'IOHIDSystem/IOKit/hidsystem', 'IOKit/hidsystem')):
+    destination = hid_include / relative
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source_dir.glob('*.h')):
+        shutil.copyfile(path, destination / path.name)
+hid_sdk_kernel = Path(header_report['sdk']) / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
+hid_source = VENDORED / 'NativeHidInput.cpp'
+hid_object = HID_OUT / 'NativeHidInput.o'
+hid_command = source_drivers.compile_command(r, hid_source, hid_object, ['-I', str(hid_include), '-idirafter', str(hid_sdk_kernel)],
+                                             ['-I', str(ROOT / '.cache/xnu-work/osfmk'), '-DNATIVE_HID_SOURCE_API=1'])
+(HID_OUT / 'NativeHidInput.command.json').write_text(json.dumps(hid_command, indent=2) + '\n')
+hid_result = subprocess.run(hid_command, cwd=r['directory'], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+(HID_OUT / 'NativeHidInput.log').write_text(hid_result.stdout)
+require(not hid_result.returncode, 'NativeHidInput.cpp: compile failed\n' + hid_result.stdout[-5000:])
+kernel_target.check_object(hid_object.read_bytes(), 'NativeHidInput.cpp')
+# From here to input_objects: sheng's build-gop-legacy-display-27.py (965460a) lines 387-470, unchanged but for the object path.
+hid_abi = json.loads(Path(__file__).resolve().with_name('hid-device-24A446.json').read_text())
+require(hid_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'HID fixture of the same 24A446 kernelcache')
+hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
+hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == slots[214][0]}
+
+
+def object_symbols(data):
+    commands = macho(data)['commands']
+    st = next(p for c, p, _ in commands if c == 2)
+    sy, count, strings, _ = struct.unpack_from('<4I', data, st + 8)
+    found = []
+    for i in range(count):
+        ix, kind, _, _, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
+        found.append((data[strings + ix:data.index(b'\0', strings + ix)].decode(), va, kind))
+    return found
+
+
+def object_vtable(data, found, name, count):
+    """[(symbol, signed word)] of the first count entries of vtable name (authenticated pointer relocations)."""
+    va = next(v for n, v, _ in found if n == name)
+    entries = {}
+    for segment in macho(data)['segments']:
+        for sec in segment['sections']:
+            if sec['va'] <= va < sec['va'] + sec['size']:
+                ro, rc = struct.unpack_from('<2I', data, sec['command_offset'] + 56)
+                for i in range(rc):
+                    offset, bits = struct.unpack_from('<2I', data, ro + i * 8)
+                    if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                        entries[sec['va'] + offset] = (found[bits & 0xffffff][0],
+                                                       struct.unpack_from('<Q', data, sec['fileoff'] + offset)[0])
+    return [entries.get(va + 16 + i * 8) for i in range(count)]
+
+
+hid_raw = hid_object.read_bytes()
+hid_found = object_symbols(hid_raw)
+hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
+by_diversity = {}
+for i, (_, d) in enumerate(hid_slots):
+    by_diversity.setdefault(d, []).append(i)
+hid_vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+# An original method in an owned vtable is bound to the original entry of that slot (a base-class override signs with the
+# discriminator of the introducing IOService declaration, so its own name does not identify the slot); any other import by
+# the slot whose discriminator its name has.
+slot_of = {}
+for vt_name in hid_vtables:
+    for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
+        if entry and '11IOHIDDevice' in entry[0]:
+            require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot in every owned vtable')
+for name in sorted({n for n, _, k in hid_found if k == 1 and ('11IOHIDDevice' in n)} - set(hid_bindings)):
+    if name in slot_of:
+        slot = slot_of[name]
+    else:
+        matches = by_diversity.get(discriminator(name[1:]), [])
+        require(len(matches) == 1, f'{name}: one original IOHIDDevice slot with its discriminator')
+        slot = matches[0]
+    require(slot not in hid_pure, f'{name}: not an abstract original slot')
+    hid_bindings[name] = hid_slots[slot][0] + slide
+for vt_name in hid_vtables:
+    entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
+    require(all(entries), f'{vt_name}: at least the {len(hid_slots)} IOHIDDevice entries')
+    for i, (name, word) in enumerate(entries):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_slots[i][1],
+                f'{vt_name} slot {i} ({name}) signed with the original diversity {hid_slots[i][1]:#x}')
+        if '11IOHIDDevice' in name:
+            require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) is the original entry')
+HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+hid_text, hid_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(hid_bindings.items()):
+    if name in HID_DATA:
+        hid_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        hid_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        hid_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(OUT / 'hid-bindings.S').write_text(hid_text)
+(OUT / 'hid-addresses.S').write_text(hid_addresses)
+for stem in ('hid-bindings', 'hid-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / (stem + '.S'), '-o', OUT / (stem + '.o')])
+hid_late = OUT / 'NativeHidInput.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+     hid_object, hid_late])
+hid_probe = ROOT / 'kits/x910/HidInputProbe.cpp'
+compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
+# sheng's PMIC buttons, unchanged (the 17 X910 ran the same file; here its own sheng-buttons=1 gate is kept). It defines the
+# native_buttons_set_sink that NativeHidInput imports weakly: a static kernel link cannot leave that import undefined.
+buttons = ROOT / 'kits/x910/ButtonProbe.cpp'
+compile_cpp(buttons, board_dir / 'ButtonProbe.o')
+# The X910 GT9916 contact source: defines native_touch_probe, native_touch_set_sink and the native_touch_* seqlock NativeHidInput reads.
+touch = VENDORED / 'X910TouchProbe.cpp'
+compile_cpp(touch, board_dir / 'X910TouchProbe.o', ('-I', str(ROOT / 'kits/x910')))   # SmmuBypass.h
+input_objects = [hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o', board_dir / 'ButtonProbe.o',
+                 board_dir / 'X910TouchProbe.o']
+print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o',
-     OUT / 'LegacyDisplaySupport27.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late, OUT / 'X910Display27Stubs.o', board_dir / 'GpuPowerProbe.o'])
+     OUT / 'LegacyDisplaySupport27.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late, OUT / 'X910Display27Stubs.o', board_dir / 'GpuPowerProbe.o',
+     *input_objects])
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source, stubs, gpu_power,
-           ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp']
+           ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+           ROOT / 'scripts/hid-device-24A446.json', hid_source, hid_probe, buttons, touch, ROOT / 'kits/x910/SmmuBypass.h']
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
     inherited_native_entries=native, original_bindings='fixed-collection-addresses', original_instructions_modified=False,
-    x910_board_drivers='GpuPowerProbe (sheng, unchanged); the rest stubbed (display/X910Display27Stubs.cpp)'), indent=2) + '\n')
+    x910_board_drivers='GpuPowerProbe, ButtonProbe, HidInputProbe, NativeHidInput (sheng, unchanged); X910TouchProbe (GT9916); '
+                       'the rest stubbed (display/X910Display27Stubs.cpp)',
+    hid_bindings={n: hex(v) for n, v in hid_bindings.items()}, hid_vtables=hid_vtables), indent=2) + '\n')
 print(f'Built the X910 owned Legacy backend on the iPadOS 27 class: {len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')

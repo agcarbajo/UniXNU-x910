@@ -5,3 +5,9 @@ Vendored unchanged from UniXNU-sheng-ipados27 965460a9ac1715636c769634fd0d69f58b
 The X910 display archive (scripts/build-x910-legacy-display-27.py) links only the GOP Legacy display, the GOP presenter and the
 keystore state service. sheng's board probes (Novatek touch, buttons, Wi-Fi, ADSP, battery, audio, backlight, cpufreq, GPU power,
 DPU timing, HID input) are NOT built: X910Display27Stubs.cpp gives them empty bodies until their X910 versions exist.
+touch1, vendored unchanged from UniXNU-sheng-ipados27 965460a9ac1715636c769634fd0d69f58b2bd0f9:
+  drivers/ShengHidInput/NativeHidInput.cpp (as display/NativeHidInput.cpp)  ea357ccfe634b078cc47a7c0180cd10f01fef099701654eb64dc87afd9f76ac2
+  scripts/hid-device-24A446.json (copied to scripts/)                         see scripts/hid-device-24A446.json (kernelcache 38e6d9fa...)
+  HidInputProbe.cpp, ButtonProbe.cpp and SmmuBypass.h are linked from the vendored sheng package (package/ = tree kits/x910).
+display/X910TouchProbe.cpp is X910's own: the GT9916 touch of the iPadOS 17 CI (ci/X910LegacyDisplayProbe.cpp 424-1248, worktree
+02a9782f), hardware sequences unchanged, with the iPadOS 27 HID sink and page-row reporting.
