@@ -573,6 +573,9 @@ adsp_objects = [board_dir / 'AdspProbe.o']
 # dsi1: the DSI controller probe (x910-dsi=1, read-only), for the brightness service to come.
 compile_cpp(ROOT / 'kits/x910/DsiProbe.cpp', board_dir / 'DsiProbe.o')
 adsp_objects.append(board_dir / 'DsiProbe.o')
+# ddr1: the DDR/LLCC bandwidth vote (x910-ddr-vote=N) through the apps RSC, with QcomRpmh (already among the WiFi objects).
+compile_cpp(ROOT / 'kits/x910/DdrVoteProbe.cpp', board_dir / 'DdrVoteProbe.o')
+adsp_objects.append(board_dir / 'DdrVoteProbe.o')
 for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp'):
     compile_c(ROOT / 'kits/x910' / (stem + '.c'), board_dir / (stem + '.o'))
     adsp_objects.append(board_dir / (stem + '.o'))

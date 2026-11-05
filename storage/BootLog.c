@@ -137,6 +137,7 @@ extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} 
 extern volatile uint64_t nw_wifi_where[4] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_dsi_stats[20] __attribute__((weak_import));
+extern volatile uint32_t native_ddr_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_touch_jitter[3] __attribute__((weak_import));
 extern volatile uint32_t native_touch_hold[14] __attribute__((weak_import));
 extern char native_lookup_log[160][112] __attribute__((weak_import));
@@ -1181,6 +1182,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     const volatile uint32_t *d = native_dsi_stats;
     snprintf(row, sizeof row, "[dsi] st=%d hw=%x ctrl=%x st0=%x fifo=%x dma=%x cfg1=%x base=%x len=%x s0=%x trig=%x lane=%x eot=%x errm=%x intr=%x clk=%x clkst=%x mdp2=%x | intr=%x st0=%x",
              (int)d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // X910 DDR bandwidth vote (DdrVoteProbe.cpp, x910-ddr-vote=N): stage, MC0/SH0/ACV addresses, vote, TCS status, DRV id, IRQ status.
+  if (&native_ddr_stats && native_ddr_stats[0]) {
+    char row[160];
+    const volatile uint32_t *d = native_ddr_stats;
+    snprintf(row, sizeof row, "[ddr] st=%d mc0=%x sh0=%x acv=%x vote=%u tcs=%x drv=%x irq=%x", (int)d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
     at = put(out, at, cap, row, sizeof row);
   }
   // The compositor's swapped surfaces (NativeLegacyDisplay.cpp): distinct, swaps, then per surface allocation KiB, physical segments, largest KiB.
