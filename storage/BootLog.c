@@ -1184,6 +1184,15 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              (int)d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
     at = put(out, at, cap, row, sizeof row);
   }
+  // X910 identity as user space sees it (ident1): hw.product (PEGetProductName -> root model), hw.target, hw.model. MobileGestalt's
+  // DeviceClass comes from the hw.product prefix (iPad -> 3); SpringBoardHome's icon grid depends on it.
+  {
+    char product[64] = "", target[64] = "", model[64] = "", row[220];
+    extern boolean_t PEGetProductName(char *, int), PEGetTargetName(char *, int), PEGetModelName(char *, int);
+    PEGetProductName(product, sizeof product); PEGetTargetName(target, sizeof target); PEGetModelName(model, sizeof model);
+    snprintf(row, sizeof row, "[ident] product=%s target=%s model=%s", product, target, model);
+    at = put(out, at, cap, row, sizeof row);
+  }
   // X910 DDR bandwidth vote (DdrVoteProbe.cpp, x910-ddr-vote=N): stage, MC0/SH0/ACV addresses, vote, TCS status, DRV id, IRQ status.
   if (&native_ddr_stats && native_ddr_stats[0]) {
     char row[160];
