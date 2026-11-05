@@ -34,6 +34,7 @@ CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 # x910-data27.dbr (DBRDISK1, 16 GiB logical, skip-setup applied).
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="63A2481A-EEC9-4150-BEE2-31C9B5D0F4F1"
-CONFIG_XNU_NATIVE_ADRENO=n
+# gpu1: NativeAdreno (Adreno740) with its GMU kits; driven by sheng-gpu-power=<n> from GpuPowerProbe.
+CONFIG_XNU_NATIVE_ADRENO=y
 # display1: the owned Legacy display on the GOP framebuffer (build/native-legacy-display/libNativeLegacyDisplay.late.a).
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y

@@ -4,8 +4,8 @@ IOMobileFramebufferLegacy of the iPadOS 27 (24A446) fileset, exactly as sheng do
 service. Differences, all X910:
   * The probe sources are the vendored copies in device display/ (LegacyDisplayProbe.cpp, KeyStoreProbe.cpp, unchanged; PROVENANCE);
     they are copied into build/native-legacy-display/src so the kernel link's source-hash check reads them inside the tree.
-  * None of sheng's board drivers or HID objects are built (Novatek SPI touch, buttons, Wi-Fi, ADSP/audio, battery, backlight,
-    cpufreq, GPU power, DPU timing): display/X910Display27Stubs.cpp gives their probe entries empty bodies.
+  * Of sheng's board drivers only GpuPowerProbe is built (GPU power/GMU/Metal publication, same SoC); the others (Novatek SPI touch,
+    buttons, Wi-Fi, ADSP/audio, battery, backlight, cpufreq, DPU timing) and HID get empty probe entries (display/X910Display27Stubs.cpp).
 The class ABI (vtable targets and diversities, instance size, field offsets, original bindings) comes from the reviewed fixture
 legacy-display-24A446.json; no original instruction or vtable is changed.
 """
@@ -389,18 +389,26 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 # X910: no board drivers yet. Their probe entries (called by native_legacy_display_late_probe) are empty.
 stubs = VENDORED / 'X910Display27Stubs.cpp'
 compile_cpp(stubs, OUT / 'X910Display27Stubs.o')
+# GPU power, GMU and the Metal accelerator publication (sheng-gpu-power, sheng-gpu-metal): sheng's GpuPowerProbe, unchanged (kits/x910 is
+# the vendored sheng package), with the include paths sheng's recipe gives it. Same SoC: the GMU/RSC/OPP values are SoC-level.
+board_dir = OUT / 'board'
+board_dir.mkdir(exist_ok=True)
+gpu_power = ROOT / 'kits/x910/GpuPowerProbe.cpp'
+compile_cpp(gpu_power, board_dir / 'GpuPowerProbe.o',
+            tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4', 'kits/Sm8550Platform', 'kits/x910')
+                  for x in ('-I', str(ROOT / d))))
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o',
-     OUT / 'LegacyDisplaySupport27.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late, OUT / 'X910Display27Stubs.o'])
+     OUT / 'LegacyDisplaySupport27.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late, OUT / 'X910Display27Stubs.o', board_dir / 'GpuPowerProbe.o'])
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
-           ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source, stubs,
+           ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source, stubs, gpu_power,
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp']
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
     inherited_native_entries=native, original_bindings='fixed-collection-addresses', original_instructions_modified=False,
-    x910_board_drivers='none (display/X910Display27Stubs.cpp)'), indent=2) + '\n')
+    x910_board_drivers='GpuPowerProbe (sheng, unchanged); the rest stubbed (display/X910Display27Stubs.cpp)'), indent=2) + '\n')
 print(f'Built the X910 owned Legacy backend on the iPadOS 27 class: {len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')

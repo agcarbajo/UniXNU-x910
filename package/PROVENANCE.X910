@@ -1,0 +1,3 @@
+Vendored unchanged from UniXNU-sheng-ipados27 965460a package/ (sheng's board sources, same SM8550 SoC). The tree links this
+directory as kits/x910 (board.kit = "x910"). Only the pieces the X910 recipes name are built (GPU power: GpuPowerProbe.cpp,
+ShengGmuVotes.c, audit-adreno-platform.py); sheng's Novatek touch, SPI, ADSP/audio, battery, Wi-Fi and DPU objects are not.

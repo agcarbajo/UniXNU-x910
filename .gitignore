@@ -6,3 +6,4 @@
 *.im4p
 *.dbr
 kernelcache*
+/.cache/
