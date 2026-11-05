@@ -1,0 +1,10 @@
+Board storage sources of the X910 iPadOS 27 source storage archive (scripts/build-sheng-source-storage.py (X910 version)).
+Vendored verbatim from UniXNU-sheng-ipados27 package/ at commit 965460a9ac1715636c769634fd0d69f58b2bd0f9, except:
+  SourceRootPolicies.cpp  X910: without /chosen/memory-map/RootPolicies (the X910 DarwinBoot fills none) the policy bundle linked into
+                          the kernel (x910_root_policy_bundle, RootPolicyBundle.c) is authenticated instead, with the same checks.
+Not vendored: BootReset.c (sheng SPMI PMIC arbiter mapping and SDAM reboot-reason writes; not X910 hardware values).
+Everything else (BootLog.c, BootWatchdogPolicy.c with its PE_builtin_boot_args, BootDiagExport.c, the process/UI capture, WifiFirmware.c)
+is unchanged. BootLog only writes to UFS through native_ufs_log_*, which the X910 ShengUfs fork refuses unless sheng-data-persist=2.
+X910WeakDefaults.c      X910 only: absence defaults for weak imports that sheng's kernel defines in components the X910 kernel does not build.
+  BootLog.c               X910: weak import boot_progress_panic_text renamed x910_boot_panic_text (nothing defines it but the weak
+                          default), so the entry probe's panic screen is built without the message copy and fits the padding.
