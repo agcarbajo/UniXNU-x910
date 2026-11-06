@@ -283,6 +283,42 @@ static void applyTweaks(void) {
     if (ok) chown(path.fileSystemRepresentation, 501, 501), chmod(path.fileSystemRepresentation, 0644);
     report(@"tweaks: safari 120 fps keys -> %d %@", ok, error ?: @"");
 }
+// files1 (use menus too): every file the addon puts in /private/var/ngpu/etc/x910/files goes into the Files app's "On My iPad"
+// (the FileProvider LocalStorage app group container, "File Provider Storage"), owned by mobile, unless a file of the same name and size
+// is already there. The container may not exist until Files or its provider runs: it is looked for every 10 s for up to 20 min.
+static NSString *localStorage(void) {
+    NSString *root = @"/private/var/mobile/Containers/Shared/AppGroup";
+    for (NSString *uuid in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil] ?: @[]) {
+        NSString *dir = [root stringByAppendingPathComponent:uuid];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+        if ([meta[@"MCMMetadataIdentifier"] isEqual:@"group.com.apple.FileProvider.LocalStorage"]) return dir;
+    }
+    return nil;
+}
+static void importFiles(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *source = @"/private/var/ngpu/etc/x910/files";
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:source error:nil];
+    if (!names.count) return;
+    NSString *group = nil;
+    for (int i = 0; i < 120 && !(group = localStorage()); ++i) sleep(10);
+    if (!group) { report(@"files: no LocalStorage container after 20 min"); return; }
+    NSString *dest = [group stringByAppendingPathComponent:@"File Provider Storage"];
+    if (![fm fileExistsAtPath:dest]) {
+        [fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil];
+        chown(dest.fileSystemRepresentation, 501, 501); chmod(dest.fileSystemRepresentation, 0755);
+    }
+    for (NSString *name in names) {
+        NSString *from = [source stringByAppendingPathComponent:name], *to = [dest stringByAppendingPathComponent:name];
+        NSDictionary *a = [fm attributesOfItemAtPath:from error:nil], *b = [fm attributesOfItemAtPath:to error:nil];
+        if (b && [a[NSFileSize] isEqual:b[NSFileSize]]) { report(@"files: %@ already there", name); continue; }
+        [fm removeItemAtPath:to error:nil];
+        NSError *error = nil;
+        BOOL ok = [fm copyItemAtPath:from toPath:to error:&error];
+        if (ok) chown(to.fileSystemRepresentation, 501, 501), chmod(to.fileSystemRepresentation, 0644);
+        report(@"files: %@ -> %@ %d %@", name, dest, ok, error ?: @"");
+    }
+}
 int main(void) {
     @autoreleasepool {
         // The tweaks apply at every boot (the use menus have no room for another argument); x910-notweaks=1 turns them off.
@@ -294,7 +330,8 @@ int main(void) {
         [gReport seekToEndOfFile];
         report(@"start uid %d pid %d", getuid(), getpid());
         if (tweaks) applyTweaks();
-        if (!tests) return 0;
+        if (!tests) { importFiles(); return 0; }
+        dispatch_async(dispatch_get_global_queue(0, 0), ^{ importFiles(); });
         NSString *script = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"helper.txt"] encoding:NSUTF8StringEncoding error:nil];
         if (!script) { report(@"no script"); return 0; }
         bool hid = false;
