@@ -371,7 +371,9 @@ extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
 extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" volatile uint32_t native_ufs_dpu_check[8];
 // The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
-constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+// bl2: slot 4 (the last) is not the compositor's (NativeLegacyDisplay uses 0..3): X910Backlight maps its DSI command packet there, since
+// the DSI command DMA shares the display's stream (mdss SIDs 0x1c00/0x1c02) and a kernel allocation below 4 GiB is not available.
+constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 5, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
 static uint64_t *gDpuTables;
 static uintptr_t gDpuCb;
 static IOLock *gDpuLock;

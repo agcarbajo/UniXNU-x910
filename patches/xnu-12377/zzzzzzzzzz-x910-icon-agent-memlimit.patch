@@ -1,0 +1,20 @@
+X910 icons1: iconservicesagent renders icon artwork through our Metal path and needs ~75 MB; launchd's Adaptive-daemon limits (15 MB
+inactive) killed it every boot ("exceeded mem limit: InactiveHard 15 MB (fatal)" after idle demotion), leaving Settings and Home Screen
+icons blank, and the per-job launchd keys (JetsamMemoryLimit, *HardMemoryLimit in the merged launchd cache, apps7/bl1) did not change
+that. The kernel gives that process 256 MB active and inactive whatever launchd asks (every limit goes through memorystatus_set_memlimits:
+posix_spawn's jetsam attributes and MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES). Nothing else changes.
+
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3311,6 +3311,12 @@ memorystatus_set_memlimits(proc_t p, int32_t active_limit,
+     int32_t inactive_limit, memlimit_options_t options)
+ {
+ 	int err;
++	/* X910 icons1: the icon agent (p_comm is MAXCOMLEN, "iconservicesagen") keeps 256 MB in both states. */
++	if (strncmp(p->p_comm, "iconservicesagen", 16) == 0) {
++		if (active_limit > 0 && active_limit < 256) active_limit = 256;
++		if (inactive_limit > 0 && inactive_limit < 256) inactive_limit = 256;
++	}
+ 	proc_list_lock();
+ 	err = memstat_set_memlimits_locked(p, active_limit, inactive_limit,
+ 	    options);

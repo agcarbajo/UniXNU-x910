@@ -33,6 +33,9 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void x910_backlight_static_init(void) __asm__("__GLOBAL__sub_I_X910Backlight.cpp");
+// drivers/ShengUfs/NativeUfs.cpp: points slot N of the display SMMU bank's window at pages, answering the 32-bit address the display (and the
+// DSI command DMA, same mdss stream) fetches from; 0 while the bank is not translating yet. Slot 4 is reserved for this packet (bl2).
+extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) __attribute__((weak_import));
 
 // storage/BootLog.c prints these as sheng's "L" rows (same slots, X910 meanings): [0] stage (1 DSI mapped, 2 buffer ready, 3 published,
 // 4 published as AppleARMBacklight; negative: the step that failed), [1] brightness requests, [2] last level written, [3] CTRL at start,
@@ -75,8 +78,15 @@ void fail(int step, int error) {native_backlight_stats[9] = error; native_backli
 void bump(int index) {native_backlight_stats[index] = native_backlight_stats[index] + 1;}
 
 // One DCS long write of `length` payload bytes through the command DMA; true when the controller reported it done.
+uint32_t gPacketIova;
 bool dcsWrite(const uint8_t *payload, uint32_t length) {
     if (!gPacket || length > 56) return false;
+    if (!gPacketIova) {
+        const uint64_t page = gPacketPhys;
+        gPacketIova = native_ufs_dpu_map(4, &page, 1);
+        native_backlight_stats[13] = (int32_t)gPacketIova;
+        if (!gPacketIova) {bump(5); return false;}   // the display bank is not translating yet: the next step tries again
+    }
     const uint32_t size = (4 + length + 3) & ~3u;
     memset(gPacket, 0xff, 64);
     gPacket[0] = (uint8_t)length; gPacket[1] = (uint8_t)(length >> 8); gPacket[2] = 0x39; gPacket[3] = 0xc0;
@@ -87,7 +97,7 @@ bool dcsWrite(const uint8_t *payload, uint32_t length) {
     const uint32_t trig = rd(kTrigCtrl), dma = rd(kCmdDmaCtrl);
     if ((trig & 7) != kTriggerSw) wr(kTrigCtrl, (trig & ~7u) | kTriggerSw);
     wr(kIntrCtrl, rd(kIntrCtrl) | kDmaDone);                       // clear a stale completion
-    wr(kDmaBase, (uint32_t)gPacketPhys);
+    wr(kDmaBase, gPacketIova);
     wr(kDmaLen, size);
     wr(kCmdDmaCtrl, (dma | kDmaFromMemory) & ~kDmaLowPower);        // from memory, high speed
     wr(kTrigDma, 1);
@@ -139,7 +149,7 @@ class X910Backlight : public IOService {
         if (next != self->level) {
             if (next == 0) native_backlight_request[4] = native_backlight_request[4] + 1;
             if (setPanelLevel(next)) self->level = next;
-        } else bump(13);
+        }
         if (self->level != self->to) sender->setTimeoutMS(kStepMs);
     }
     // On the work loop: a fade from the level now shown to goal.
@@ -242,12 +252,14 @@ extern "C" void sheng_backlight_probe(void) {
     native_backlight_stats[7] = (int32_t)rd(kCmdDmaCtrl); native_backlight_stats[8] = (int32_t)rd(kIntrCtrl);
     native_backlight_stats[14] = (int32_t)rd(kClkCtrl);
     if (!(rd(kCtrl) & 1)) {fail(2, -5); return;}   // DSI_EN off: the link is not running
-    gBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous | (IOOptionBits)kIOMapInhibitCache, 4096, 0x00000000fffff000ull);
+    // bl1: inTaskWithPhysicalMask(<4 GiB) answered a page above 4 GiB (every kernel allocation is: NativeUfs.cpp), so the packet page is
+    // mapped into the display bank's window instead (slot 4, lazily at the first write: the bank translates only once the scanout is up).
+    gBuffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous | (IOOptionBits)kIOMapInhibitCache, 4096, 4096);
     gPacket = gBuffer ? static_cast<uint8_t *>(gBuffer->getBytesNoCopy()) : nullptr;
     gPacketPhys = gBuffer ? gBuffer->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0;
-    native_backlight_stats[12] = (int32_t)(uint32_t)gPacketPhys;
-    if (!gPacket || !gPacketPhys || gPacketPhys < 0x80000000ull || gPacketPhys + 4096 > 0x100000000ull) {fail(3, -12); return;}
+    native_backlight_stats[12] = (int32_t)(uint32_t)(gPacketPhys >> 12);
+    if (!gPacket || !gPacketPhys || (gPacketPhys & 0xfff) || !&native_ufs_dpu_map) {fail(3, -12); return;}
     native_backlight_stats[0] = 2;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {fail(4, -12); return;}
