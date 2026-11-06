@@ -6,6 +6,8 @@
 //   open-url <url>            LSApplicationWorkspace openURL: (Safari for http/https)
 //   tap <x> <y>               a finger down/up at normalized screen coordinates (0..1, landscape as shown)
 //   press <x> <y> <ms>        a finger held for <ms> milliseconds (long press)
+//   bl <level>                set {brightness: level, FadePeriod: 0} on the AppleARMBacklight service (0..2047), as CoreBrightness would
+//   blinfo                    report the services with backlight-control and the main framebuffer's brightness properties
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
 //   log <text>                a line in the report
 // Touches are dispatched into the HID event system (IOHIDEventSystemClient of the admin type: entitlement
@@ -15,6 +17,7 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <IOKit/IOKitLib.h>
 #include <unistd.h>
 
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
@@ -109,6 +112,40 @@ static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
 }
 
 #include <sys/sysctl.h>
+
+static io_service_t backlightService(void) {
+    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
+    if (!s) s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("X910Backlight"));
+    return s;
+}
+static void blInfo(void) {
+    io_service_t s = backlightService();
+    if (!s) { report(@"blinfo: no AppleARMBacklight/X910Backlight service"); }
+    else {
+        io_name_t cls = ""; IOObjectGetClass(s, cls);
+        CFTypeRef control = IORegistryEntryCreateCFProperty(s, CFSTR("backlight-control"), kCFAllocatorDefault, 0);
+        CFTypeRef params = IORegistryEntryCreateCFProperty(s, CFSTR("IODisplayParameters"), kCFAllocatorDefault, 0);
+        report(@"blinfo: service class %s conforms=%d control=%@ params=%@", cls, IOObjectConformsTo(s, "AppleARMBacklight"), control, params);
+        if (control) CFRelease(control); if (params) CFRelease(params);
+        IOObjectRelease(s);
+    }
+    io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOMobileFramebuffer"));
+    if (fb) {
+        io_name_t cls = ""; IOObjectGetClass(fb, cls);
+        CFTypeRef level = IORegistryEntryCreateCFProperty(fb, CFSTR("IOMFBBrightnessLevel"), kCFAllocatorDefault, 0);
+        report(@"blinfo: framebuffer class %s IOMFBBrightnessLevel=%@", cls, level);
+        if (level) CFRelease(level);
+        IOObjectRelease(fb);
+    } else report(@"blinfo: no IOMobileFramebuffer service");
+}
+static void blSet(int level) {
+    io_service_t s = backlightService();
+    if (!s) { report(@"bl: no backlight service"); return; }
+    NSDictionary *props = @{@"brightness": @(level), @"FadePeriod": @0};
+    kern_return_t kr = IORegistryEntrySetCFProperties(s, (__bridge CFTypeRef)props);
+    report(@"bl %d -> %x", level, kr);
+    IOObjectRelease(s);
+}
 #include <sys/stat.h>
 // Runs only when the boot arguments carry x910-helper=1 (test rounds); the use menus ship the same addon without it.
 static bool enabledByBootArgs(void) {
@@ -193,6 +230,8 @@ int main(void) {
             } else if ([cmd isEqualToString:@"tap"] && w.count > 2) {
                 if (!hid) hid = loadHid();
                 if (hid) tap([w[1] floatValue], [w[2] floatValue]);
+            } else if ([cmd isEqualToString:@"bl"] && w.count > 1) { blSet([w[1] intValue]);
+            } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
             } else if ([cmd isEqualToString:@"press"] && w.count > 3) {
                 if (!hid) hid = loadHid();
                 if (hid) press([w[1] floatValue], [w[2] floatValue], (unsigned)[w[3] intValue]);
