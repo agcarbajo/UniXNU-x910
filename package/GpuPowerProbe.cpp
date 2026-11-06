@@ -1800,6 +1800,9 @@ volatile uint32_t native_gpu_dcvs[15];
 volatile uint64_t native_gpu_dcvs_log[256][2];
 volatile uint32_t native_gpu_dcvs_log_count;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+// perf1: the compositor's flips (NativeLegacyDisplay direct scanout) and the GPU submits (NativeAdrenoUserClient method 5).
+extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 }
 uint64_t gpuBusyTicks() {
     ShengGmuIo &io = gColdDevice.io;
@@ -1857,8 +1860,24 @@ void gpuPerfTick(uint64_t busyTicks) {
  boot_latency_record(19,id,values.mismatch,values.unstable,values.reset,(uint64_t)before[0]<<32|before[1],(uint64_t)after[0]<<32|after[1]);
  lastBusy=busyTicks;
 }
+// perf1 (`sheng-gpu-dcvs=2`): frame-aware policy. apps4 (Safari) held 95 % of the flips for the GPU, 14 ms on average, with the clock
+// parked at 348 MHz between bursts: the window-based governor serves an animation's frames at the floor. With =2: while the compositor
+// flips or the GPU is fed (and `sheng-gpu-dcvs-frame-ms`, default 500, after the last one) the clock stays at least at
+// `sheng-gpu-dcvs-frame-level` (default 7, 615 MHz); a window over `sheng-gpu-dcvs-hispeed-pct` (default 60) % busy goes to the top;
+// work after the idle drop starts at the top for `sheng-gpu-dcvs-wake-ms` (default 200); the idle drop waits
+// `sheng-gpu-dcvs-idle-ms` (default 300); the window is `sheng-gpu-dcvs-period-ms` (default 8). =1 keeps the policy above. Reason 9 in
+// the change log: the frame floor. All votes stay on this thread (one HFI sender).
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
+    const bool frameAware = bootArg("sheng-gpu-dcvs", 0) == 2;
+    const unsigned hispeedPct = frameAware ? bootArg("sheng-gpu-dcvs-hispeed-pct", 60) : 85;
+    const unsigned periodMs = frameAware ? bootArg("sheng-gpu-dcvs-period-ms", 8) : 16;
+    const uint64_t idleNs = (uint64_t)(frameAware ? bootArg("sheng-gpu-dcvs-idle-ms", 300) : 80) * 1000000ull;
+    unsigned frameLevel = bootArg("sheng-gpu-dcvs-frame-level", 7);
+    if (frameLevel > kGpuTop) frameLevel = kGpuTop;
+    uint64_t frameAbs = 0, frameEnd = 0;
+    nanoseconds_to_absolutetime((uint64_t)(frameAware ? bootArg("sheng-gpu-dcvs-frame-ms", 500) : 0) * 1000000ull, &frameAbs);
+    uint32_t flips = &native_legacy_direct ? native_legacy_direct[0] : 0, submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
     unsigned floor = bootArg("sheng-gpu-dcvs-min", 3);
     if (floor < 1) floor = 1;
     if (floor > kGpuTop) floor = kGpuTop;
@@ -1875,12 +1894,12 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned down = 0, hold = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)bootArg("sheng-gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
-    nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
+    nanoseconds_to_absolutetime((uint64_t)(frameAware ? bootArg("sheng-gpu-dcvs-wake-ms", 200) : 50) * 1000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     bool idle = false;
     const bool tracePerf=bootArg("sheng-gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
-        IOSleep(16);
+        IOSleep(periodMs ? periodMs : 1);
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -1894,7 +1913,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint64_t need = busyNs * kGpuMHz[cur] * 2 / ns;
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
         unsigned want = cur, reason = 0;
-        if (busyNs * 100 > ns * 85 || runNs >= 50000000ull) {
+        if (busyNs * 100 > ns * hispeedPct || runNs >= 50000000ull) {
             want = kGpuTop;reason = 1;
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10);reason = 2;
@@ -1907,7 +1926,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else {
             uint64_t idle = 0;
             absolutetime_to_nanoseconds(t - idleSince, &idle);
-            if (idle >= 80000000ull) {want = floor;reason = 4;}
+            if (idle >= idleNs) {want = floor;reason = 4;}
         }
         if (active) idleSince = t;
         if (!active && want == floor) idle = true;
@@ -1919,11 +1938,16 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
             touchEnd = t + boostAbs;
         }
+        if (frameAbs) {   // perf1: a new flip or GPU submit since the last window
+            const uint32_t f = &native_legacy_direct ? native_legacy_direct[0] : 0, sb = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
+            if (f != flips || sb != submits) {flips = f; submits = sb; frameEnd = t + frameAbs;}
+        }
         if (t < touchEnd) {want = kGpuTop;reason = 5;}
         else if (t < wakeEnd) {
-            const unsigned wake = gpuLevelFor(kGpuMHz[cur] * 2 > 578 ? kGpuMHz[cur] * 2 : 578);
+            const unsigned wake = frameAware ? kGpuTop : gpuLevelFor(kGpuMHz[cur] * 2 > 578 ? kGpuMHz[cur] * 2 : 578);
             if (want < wake) {want = wake;reason = 6;}
         }
+        if (t < frameEnd && want < frameLevel) {want = frameLevel;reason = 9;}
         if (want < floor) {want = floor;reason = 7;}
         if (want != cur) {
             const bool voted = gpuVote(want);
