@@ -137,6 +137,7 @@ extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} 
 extern volatile uint64_t nw_wifi_where[4] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_dsi_stats[20] __attribute__((weak_import));
+extern volatile uint32_t native_cpu_clock[10] __attribute__((weak_import));
 extern volatile uint32_t native_ddr_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_touch_jitter[3] __attribute__((weak_import));
 extern volatile uint32_t native_touch_hold[14] __attribute__((weak_import));
@@ -1182,6 +1183,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     const volatile uint32_t *d = native_dsi_stats;
     snprintf(row, sizeof row, "[dsi] st=%d hw=%x ctrl=%x st0=%x fifo=%x dma=%x cfg1=%x base=%x len=%x s0=%x trig=%x lane=%x eot=%x errm=%x intr=%x clk=%x clkst=%x mdp2=%x | intr=%x st0=%x",
              (int)d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // X910 measured core clocks (X910CpuClockProbe.cpp, x910-cpu-clock=1): MHz by a dependent-add loop on cpus 0, 3, 7; rounds; a bind miss.
+  if (&native_cpu_clock && native_cpu_clock[8]) {
+    char row[120];
+    snprintf(row, sizeof row, "[cpu clock] mhz c0=%u c3=%u c7=%u rounds=%u miss=%u", native_cpu_clock[0], native_cpu_clock[3], native_cpu_clock[7],
+             native_cpu_clock[8], native_cpu_clock[9]);
     at = put(out, at, cap, row, sizeof row);
   }
   // X910 identity as user space sees it (ident1): hw.product (PEGetProductName -> root model), hw.target, hw.model. MobileGestalt's
