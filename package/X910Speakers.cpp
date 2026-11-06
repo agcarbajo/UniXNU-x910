@@ -47,7 +47,7 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
     return w.va != nullptr;
 }
-void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
+[[maybe_unused]] void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
 uint32_t seRead(void *ctx, uint32_t reg) {return static_cast<volatile uint32_t *>(ctx)[reg / 4];}
 void seWrite(void *ctx, uint32_t reg, uint32_t value) {static_cast<volatile uint32_t *>(ctx)[reg / 4] = value; __builtin_arm_dsb(0xf);}
 
