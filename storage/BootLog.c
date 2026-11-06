@@ -139,6 +139,7 @@ extern volatile uint32_t native_dpu_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_dsi_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_cpu_clock[10] __attribute__((weak_import));
 extern volatile int32_t x910_amp_diag[16] __attribute__((weak_import));
+extern volatile int32_t x910_amp2_diag[16] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_calls __attribute__((weak_import));
 extern char native_backlight_keys[96] __attribute__((weak_import));
 extern volatile uint32_t native_ddr_stats[8] __attribute__((weak_import));
@@ -1200,6 +1201,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     const volatile int32_t *a = x910_amp_diag;
     snprintf(row, sizeof row, "[amp] st=%d vote=%x s6=%x core=%x ahb=%x rcg=%x sda=%x scl=%x pwr=%x rst=%x fw=%x clk=%x id=%x %x %x %x",
              (int)a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // X910 amplifiers, initialisation (amp2): per amplifier the init result, REVID, IRQ1_EINT_1 and REFCLK_INPUT read back.
+  if (&x910_amp2_diag && &x910_amp_diag && x910_amp_diag[0] >= 5) {
+    char row[200];
+    const volatile int32_t *a = x910_amp2_diag;
+    snprintf(row, sizeof row, "[amp2] rc=%d %d %d %d rev=%x %x %x %x eint=%x %x %x %x refclk=%x %x %x %x", (int)a[0], (int)a[1], (int)a[2], (int)a[3],
+             a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
     at = put(out, at, cap, row, sizeof row);
   }
   // X910 measured core clocks (X910CpuClockProbe.cpp, x910-cpu-clock=1): MHz by a dependent-add loop on cpus 0, 3, 7; rounds; a bind miss.
