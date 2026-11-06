@@ -56,6 +56,8 @@ constexpr uint32_t kCtrl = 0x000, kStatus0 = 0x004, kCmdDmaCtrl = 0x038, kDmaBas
     kIntrCtrl = 0x10c, kClkCtrl = 0x118;
 constexpr uint32_t kDmaLowPower = 1u << 26, kDmaFromMemory = 1u << 28, kDmaDone = 1u << 0, kTriggerSw = 4;
 constexpr uint32_t kMaxLevel = 0x7ff, kMinOn = 16, kStepMs = 16, kDoneWaitUs = 20000, kPollUs = 100, kMaxNits = 600;
+// bl9: the panel maximum in 16.16 nits for brightness-nits, from /backlight user-accessible-max-nits (1000 nits on iPad17,3).
+uint64_t gMaxNits16 = 1000ull << 16;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gDsi;
@@ -219,6 +221,11 @@ class X910Backlight : public IOService {
             if (OSObject *value = props->getObject(key)) {setProperty(key, value); copied++;}
         }
         native_backlight_stats[15] = copied;
+        if (props) {
+            OSData *max = OSDynamicCast(OSData, props->getObject("user-accessible-max-nits"));
+            uint32_t v = 0;
+            if (max && max->getLength() >= 4) {memcpy(&v, max->getBytesNoCopy(), 4); if (v >= (16u << 16)) gMaxNits16 = v;}
+        }
         OSSafeReleaseNULL(it); OSSafeReleaseNULL(props);
         node->release();
     }
@@ -256,10 +263,12 @@ public:
         // as a level over kMaxNits.
         OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
         if (!brightness && nits) {
-            uint64_t v = nits->unsigned64BitValue();
-            if (v >= 0x10000) v >>= 16;
-            if (v > kMaxNits) v = kMaxNits;
-            OSNumber *level = OSNumber::withNumber(v * kMaxLevel / kMaxNits, 32);
+            // bl9: CoreBrightness (Display.m) sends signed 16.16 nits; scaled over the panel maximum, rounded, never 0 for a lit panel.
+            const int32_t raw = (int32_t)nits->unsigned32BitValue();
+            const uint64_t v = raw > 0 ? (uint64_t)raw : 0;
+            uint64_t lvl = v >= gMaxNits16 ? kMaxLevel : (v * kMaxLevel + gMaxNits16 / 2) / gMaxNits16;
+            if (v && !lvl) lvl = 1;
+            OSNumber *level = OSNumber::withNumber(lvl, 32);
             if (level) {dictionary->setObject("brightness", level); level->release();}
             brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
         }

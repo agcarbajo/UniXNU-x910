@@ -9,7 +9,8 @@
 //      battery driver does for SE8) when the I2C firmware runs without them
 //   3  also drive the power switch high and pulse the reset line (low 2 ms, then high) before reading
 //   4  (amp2) also run the Linux driver's initialisation on every amplifier that answered: OTP boot wait, errata patch, the board's
-//      GPIO/SDOUT properties, I2S consumer format, PLL on BCLK 1.536 MHz, 48 kHz / 16-bit, analog gain 10 dBV and digital -30 dB, and
+//      GPIO/SDOUT properties, I2S consumer format, PLL on BCLK 1.536 MHz, 48 kHz / 16-bit, analog gain 16 dBV and digital 0 dB (x910-amp-gain / x910-amp-vol; vol1: files3 sounded very quiet at
+//      maximum with 10 dBV and -30 dB, 39 dB under the Linux default), and
 //      the left/right DAC source (0x30/0x31 ASP_RX1, 0x32/0x33 ASP_RX2); GLOBAL_EN stays off, so nothing can sound yet. Register
 //      addresses/values are mainline sound/soc/codecs/cs35l45.c and cs35l45-tables.c (fetched 2026-11-06; the X910 amp research in
 //      artifacts/audio-research-20261106/research-cs35l45.md records the line numbers). I2C writes are 4 address + 4 data bytes, MSB first.
@@ -108,8 +109,8 @@ const Step kInit[] = {
     U(0x00002C0C, 0x0000001F, 0x00000003),                     // GLOBAL_SAMPLE_RATE 48 kHz
     W(0x00004808, 0x10180200),                                 // ASP_WIDTH_RX 16
     W(0x00004840, 0x00000010),                                 // ASP_DATA_CONTROL5.ASP_WL 16
-    W(0x00007800, 0x00002000),                                 // AMP_GAIN 10 dBV (default 19)
-    W(0x00007000, 0x00100710),                                 // AMP_VOL_PCM -30 dB
+    W(0x00007800, 0x00002200),                                 // AMP_GAIN 16 dBV (reset 0x2300 = 19 dBV; x910-amp-gain)
+    W(0x00007000, 0x00100000),                                 // AMP_VOL_PCM 0 dB (reset value; x910-amp-vol)
     R(0x00002C04),                                             // read back (kept)
     R(0x0000E010),                                             // IRQ1_EINT_1 (kept)
 };
@@ -205,14 +206,24 @@ int bringUp(unsigned level) {
     }
     x910_amp_diag[0] = 4;
     if (level >= 4) {
-        uint32_t volume = 0x710;                               // -30 dB (0.125 dB steps, two's complement in bits 10:0)
+        // vol1: 0.125 dB steps, two's complement in bits 10:0, default 0 dB, capped at +2.75 dB (22 = Ubuntu's ALSA 420 on this
+        // tablet: there is no speaker protection here) and floored at Linux's -102.25 dB. AMP_GAIN bits 9:8: 0=10, 1=13, 2=16, 3=19 dBV.
+        uint32_t volume = 0;
         PE_parse_boot_argn("x910-amp-vol", &volume, sizeof volume);
+        int32_t steps = int32_t(volume << 21) >> 21;
+        if (steps > 22) steps = 22;
+        if (steps < -818) steps = -818;
+        volume = uint32_t(steps) & 0x7ff;
+        uint32_t gain = 2;
+        PE_parse_boot_argn("x910-amp-gain", &gain, sizeof gain);
+        if (gain > 3) gain = 3;
         for (unsigned i = 0; i < 4; ++i) {
             if ((uint32_t)x910_amp_diag[12 + i] != 0x0035A450u && (uint32_t)x910_amp_diag[12 + i] != 0x0035A460u) {x910_amp2_diag[i] = -99; continue;}
             int64_t reads[4] = {-1, -1, -1, -1};
             int rc = runSteps(kAddresses[i], kInit, sizeof kInit / sizeof kInit[0], reads, 4);
             if (!rc) rc = writeReg(kAddresses[i], 0x00004C00, i < 2 ? 0x00000008 : 0x00000009) ? -98 : 0;   // DACPCM1_INPUT: left RX1, right RX2
-            if (!rc && volume != 0x710) rc = writeReg(kAddresses[i], 0x00007000, 0x00100000 | (volume & 0x7ff)) ? -97 : 0;
+            if (!rc && volume != 0) rc = writeReg(kAddresses[i], 0x00007000, 0x00100000 | volume) ? -97 : 0;
+            if (!rc && gain != 2) rc = writeReg(kAddresses[i], 0x00007800, 0x00002000 | (gain << 8)) ? -96 : 0;
             x910_amp2_diag[i] = rc; x910_amp2_diag[4 + i] = int32_t(reads[0]); x910_amp2_diag[12 + i] = int32_t(reads[1]); x910_amp2_diag[8 + i] = int32_t(reads[2]);
         }
         x910_amp_diag[0] = 5;

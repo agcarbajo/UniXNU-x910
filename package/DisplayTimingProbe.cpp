@@ -130,9 +130,14 @@ void dpuThread(void *, wait_result_t) {
 }  // namespace
 
 extern "C" void sheng_dpu_probe(void) {
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("sheng-dpu", &enabled, sizeof enabled) || !enabled || enabled > 3 || native_dpu_stats[0]) return;
-    gLevel = enabled;
+    // hz1: the 120 Hz switch (x910-dpu-autorefresh) used to run only with sheng-dpu, and menus that dropped sheng-dpu for bytes left
+    // the panel at 60 Hz while the render server was told 120 (files3: latch 12.5 ms, no slot over 60.5 fps). x910-dpu-autorefresh
+    // alone now runs the probe at level 1 (reads plus the autorefresh write and the 1 s frame count).
+    unsigned enabled = 0, every = 0;
+    const bool probe = PE_parse_boot_argn("sheng-dpu", &enabled, sizeof enabled) && enabled >= 1 && enabled <= 3;
+    const bool refresh = PE_parse_boot_argn("x910-dpu-autorefresh", &every, sizeof every) && every >= 1 && every <= 3;
+    if ((!probe && !refresh) || native_dpu_stats[0]) return;
+    gLevel = probe ? enabled : 1;
     thread_t thread = nullptr;
     if (kernel_thread_start(dpuThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_dpu_stats[0] = uint32_t(-7);
