@@ -500,6 +500,8 @@ extern void sheng_audio_probe(void);
 extern void sheng_buttons_probe(void);
 extern void sheng_backlight_probe(void);
 extern "C" void sheng_dpu_probe(void);
+extern "C" void x910_dsi_probe(void);
+extern "C" void x910_ddr_vote_probe(void);
 void native_legacy_display_late_probe(void) {
     native_keystore_probe();
     sheng_cpufreq_probe();
@@ -511,6 +513,10 @@ void native_legacy_display_late_probe(void) {
     sheng_audio_probe();
     sheng_buttons_probe();
     sheng_backlight_probe();
+    // X910 (dsi1, ddr1): the DSI register snapshot and the DDR bandwidth vote. Until bl1 these calls sat in package/LegacyDisplayProbe.cpp,
+    // which the X910 build does not compile (it vendors this file), so neither probe had ever run.
+    x910_dsi_probe();
+    x910_ddr_vote_probe();
     sheng_dpu_probe();
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
