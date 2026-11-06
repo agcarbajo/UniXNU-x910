@@ -15,6 +15,7 @@
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
 //   oslog <s> <names> [flags] [max]  live unified-log lines of the processes named (comma list, image name contains), flags hex (0x100)
 //   orient <n>                BKSHIDServicesSetDeviceOrientationForAutomation(n): 1 portrait, 3/4 landscape (rot1)
+//   unlock                    unlock the screen (SpringBoard's own unlock, then edge swipes), checking the lock state after each try
 //   alive <name>              report the pids whose process name starts with <name> (16 characters), or none
 //   log <text>                a line in the report
 // Touches are dispatched into the HID event system (IOHIDEventSystemClient of the admin type: entitlement
@@ -94,7 +95,9 @@ static bool ensureClient(void) {
 static void finger(float x, float y, bool down, bool moving) {
     if (!ensureClient()) return;
     const uint64_t now = mach_absolute_time();
-    const uint32_t mask = (moving ? 4 : 0) | (down ? 3 : 2);
+    // touch2: digitizer event mask = what changed (1 range, 2 touch, 4 position): touch down and lift both change range and touch (3),
+    // a move only the position (4). The old masks (move 7, lift 2) left the contact in range and the lock screen never took the swipe.
+    const uint32_t mask = moving ? 4 : 3;
     IOHIDEventRef parent = pCreateDigitizerEvent(kCFAllocatorDefault, now, 3 /* hand */, 0, 0, mask, 0, x, y, 0, 0, 0, down, down, 0);
     IOHIDEventRef child = pCreateFingerEvent(kCFAllocatorDefault, now, 1, 2, mask, x, y, 0, 0, 0, down, down, 0);
     if (!parent || !child) { report(@"event creation failed"); return; }
@@ -149,14 +152,20 @@ static void oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
         const uint32_t type = *(const uint32_t *)entry;
         if (type != 0x400 && type != 0x480) return true;
         seen++;
-        const char *path = *(const char *const *)((const char *)entry + 24);
-        if (seen <= 2) report(@"oslog entry type %x pid %d path %p", type, *(const int32_t *)((const char *)entry + 4), path);
+        // log2: iPadOS 27's entry holds the image UUID inline (16 bytes), so the path pointer is at +32 and the message at +56
+        // (log1 read +24 and saw the UUID's second half); the older layout (+24 / +48) is still accepted.
+        size_t pathAt = 32, messageAt = 56;
+        const char *path = *(const char *const *)((const char *)entry + pathAt);
+        if ((uintptr_t)path < 0x100000000ull || (uintptr_t)path > 0x7fffffffffffull) {
+            pathAt = 24; messageAt = 48; path = *(const char *const *)((const char *)entry + pathAt);
+        }
+        if (seen <= 2) report(@"oslog entry type %x pid %d path@%zu %p", type, *(const int32_t *)((const char *)entry + 4), pathAt, path);
         if ((uintptr_t)path < 0x100000000ull || (uintptr_t)path > 0x7fffffffffffull) return true;   // not the expected layout
         NSString *image = [@(path) lastPathComponent];
         bool match = false;
         for (NSString *n in want) if (n.length && [image containsString:n]) { match = true; break; }
         if (!match || lines >= most) return true;
-        char *message = format((char *)entry + 48);
+        char *message = format((char *)entry + messageAt);
         if (message) {
             NSString *text = @(message);
             if (text.length > 300) text = [text substringToIndex:300];
@@ -328,6 +337,34 @@ static void importFiles(void) {
         report(@"files: %@ -> %@ %d %@", name, dest, ok, error ?: @"");
     }
 }
+// unlock1: the owner had to unlock use7t by hand (the swipe alone did not). Ask SpringBoard whether the screen is locked
+// (SBSGetScreenLockStatus(BOOL *passcode) returns the lock state), then try, re-checking after each: SBSOpenSensitiveURLAndUnlock (the
+// unlock path SpringBoard itself offers; entitlement com.apple.springboard.opensensitiveurl), a swipe from the very bottom edge, a slower
+// longer one. Every attempt and the final state go to the report.
+static void unlockDevice(void) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+    BOOL (*lockStatus)(BOOL *) = h ? (BOOL (*)(BOOL *))dlsym(h, "SBSGetScreenLockStatus") : NULL;
+    BOOL (*openUnlock)(CFURLRef, BOOL) = h ? (BOOL (*)(CFURLRef, BOOL))dlsym(h, "SBSOpenSensitiveURLAndUnlock") : NULL;
+    if (!lockStatus) { report(@"unlock: SBSGetScreenLockStatus missing"); return; }
+    BOOL passcode = NO, locked = lockStatus(&passcode);
+    report(@"unlock: locked %d passcode %d", locked, passcode);
+    for (int attempt = 0; attempt < 4 && locked; ++attempt) {
+        NSString *how = @"";
+        if (attempt == 0 && openUnlock) {
+            BOOL ok = openUnlock((__bridge CFURLRef)[NSURL URLWithString:@"prefs:root=General"], YES);
+            how = [NSString stringWithFormat:@"SBSOpenSensitiveURLAndUnlock -> %d", ok];
+        } else if (attempt <= 1) {
+            swipe(0.5f, 0.995f, 0.5f, 0.35f, 250); how = @"edge swipe 0.995";
+        } else if (attempt == 2) {
+            swipe(0.5f, 0.98f, 0.5f, 0.2f, 600); how = @"edge swipe 0.98 slow";
+        } else {
+            tap(0.5f, 0.5f); usleep(500000); swipe(0.5f, 0.999f, 0.5f, 0.3f, 350); how = @"tap + swipe 0.999";
+        }
+        sleep(3);
+        locked = lockStatus(&passcode);
+        report(@"unlock attempt %d (%@): locked %d", attempt, how, locked);
+    }
+}
 int main(void) {
     @autoreleasepool {
         // The tweaks apply at every boot (the use menus have no room for another argument); x910-notweaks=1 turns them off.
@@ -399,6 +436,7 @@ int main(void) {
             } else if ([cmd isEqualToString:@"bkswatch"] && w.count > 1) { bksWatch((unsigned)[w[1] intValue], w.count > 2);
             } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
             } else if ([cmd isEqualToString:@"alive"] && w.count > 1) { alive(w[1]);
+            } else if ([cmd isEqualToString:@"unlock"]) { unlockDevice();
             } else if (([cmd isEqualToString:@"oslog"] || [cmd isEqualToString:@"oslogbg"]) && w.count > 2) {
                 unsigned flags = 0x100; int most = 300;
                 if (w.count > 3) flags = (unsigned)strtoul(w[3].UTF8String, NULL, 16);
