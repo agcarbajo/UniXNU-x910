@@ -109,20 +109,47 @@ static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
 }
 
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 // Runs only when the boot arguments carry x910-helper=1 (test rounds); the use menus ship the same addon without it.
 static bool enabledByBootArgs(void) {
     char args[1024] = ""; size_t n = sizeof args;
     if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) return false;
     return strstr(args, "x910-helper=1") != NULL;
 }
+static bool bootArgHas(const char *needle) {
+    char args[1024] = ""; size_t n = sizeof args;
+    if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) return false;
+    return strstr(args, needle) != NULL;
+}
+// x910-tweaks=1 (use menus too): persistent preferences the owner would otherwise set by hand. Safari's "Prefer Page Rendering Updates
+// near 60fps" feature flag (WebKit PreferPageRenderingUpdatesNear60FPSEnabled, on by default: Safari renders at 60 on a 120 Hz panel) is
+// turned off in Safari's defaults under the three key forms WebKit's feature-flag UIs use. Written straight into mobile's plist (merged,
+// atomically, owned by mobile) at boot, before cfprefsd has loaded the domain.
+static void applyTweaks(void) {
+    NSString *path = @"/private/var/mobile/Library/Preferences/com.apple.mobilesafari.plist";
+    NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithContentsOfFile:path] ?: [NSMutableDictionary dictionary];
+    NSArray *keys = @[@"WebKitPreferPageRenderingUpdatesNear60FPSEnabled", @"WebKitExperimentalPreferPageRenderingUpdatesNear60FPSEnabled",
+                      @"WebKitInternalDebugPreferPageRenderingUpdatesNear60FPSEnabled"];
+    bool changed = false;
+    for (NSString *key in keys) { if (![prefs[key] isKindOfClass:NSNumber.class] || [prefs[key] boolValue]) { prefs[key] = @NO; changed = true; } }
+    if (!changed) { report(@"tweaks: safari keys already set"); return; }
+    NSError *error = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+    BOOL ok = data && [data writeToFile:path options:NSDataWritingAtomic error:&error];
+    if (ok) chown(path.fileSystemRepresentation, 501, 501), chmod(path.fileSystemRepresentation, 0644);
+    report(@"tweaks: safari 120 fps keys -> %d %@", ok, error ?: @"");
+}
 int main(void) {
     @autoreleasepool {
-        if (!enabledByBootArgs()) return 0;
+        const bool tweaks = bootArgHas("x910-tweaks=1"), tests = enabledByBootArgs();
+        if (!tweaks && !tests) return 0;
         NSString *dir = @"/private/var/ngpu/etc/x910"; NSString *reportDir = @"/private/var/mobile/Library/Logs"; [[NSFileManager defaultManager] createDirectoryAtPath:reportDir withIntermediateDirectories:YES attributes:nil error:nil];
         [[NSFileManager defaultManager] createFileAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"] contents:nil attributes:nil];
         gReport = [NSFileHandle fileHandleForWritingAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"]];
         [gReport seekToEndOfFile];
         report(@"start uid %d pid %d", getuid(), getpid());
+        if (tweaks) applyTweaks();
+        if (!tests) return 0;
         NSString *script = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"helper.txt"] encoding:NSUTF8StringEncoding error:nil];
         if (!script) { report(@"no script"); return 0; }
         bool hid = false;
