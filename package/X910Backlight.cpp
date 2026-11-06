@@ -92,10 +92,11 @@ bool dcsWrite(const uint8_t *payload, uint32_t length) {
         if (!gPacketIova) {bump(5); return false;}   // the display bank is not translating yet: the next step tries again
     }
     const uint32_t size = (4 + length + 3) & ~3u;
-    memset(gPacket, 0xff, 64);
+    for (unsigned k = 0; k < 64; ++k) gPacket[k] = 0xff;
     gPacket[0] = (uint8_t)length; gPacket[1] = (uint8_t)(length >> 8); gPacket[2] = 0x39; gPacket[3] = 0xc0;
-    memcpy(gPacket + 4, payload, length);
-    for (unsigned off = 0; off < 64; off += 64) __asm__ volatile("dc civac, %0" :: "r"(gPacket + off) : "memory");
+    for (unsigned k = 0; k < length; ++k) gPacket[4 + k] = payload[k];
+    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dc civac, %0" :: "r"(gPacket) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
     bump(15);
     const uint32_t trig = rd(kTrigCtrl), dma = rd(kCmdDmaCtrl);
@@ -284,8 +285,11 @@ extern "C" void sheng_backlight_probe(void) {
     if (!(rd(kCtrl) & 1)) {fail(2, -5); return;}   // DSI_EN off: the link is not running
     // bl1: inTaskWithPhysicalMask(<4 GiB) answered a page above 4 GiB (every kernel allocation is: NativeUfs.cpp), so the packet page is
     // mapped into the display bank's window instead (slot 4, lazily at the first write: the bank translates only once the scanout is up).
+    // bl4: an ordinary cached page (ui2: the uncached, Device-type mapping of bl2/bl3 took the kernel down at the first write, the
+    // screen went black and the board rebooted: memset's wide stores on Device memory); the packet is cleaned to the point of
+    // coherency before the DMA, as NativeUfs does for the display's page tables.
     gBuffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous | (IOOptionBits)kIOMapInhibitCache, 4096, 4096);
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, 4096, 4096);
     gPacket = gBuffer ? static_cast<uint8_t *>(gBuffer->getBytesNoCopy()) : nullptr;
     gPacketPhys = gBuffer ? gBuffer->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0;
     native_backlight_stats[12] = (int32_t)(uint32_t)(gPacketPhys >> 12);
