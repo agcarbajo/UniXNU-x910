@@ -13,3 +13,4 @@ zzzzzzzz-x910-apps-union.patch
 # apps2: addon file count limit 32768 (app bundles).
 zzzzzzzzz-x910-addon-count.patch
 zzzzzzzzzz-x910-icon-agent-memlimit.patch
+zzzzzzzzzzz-x910-backlight-iomfb.patch

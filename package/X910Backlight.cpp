@@ -274,6 +274,28 @@ OSDefineDefaultStructors(X910Backlight, IOService)
 
 // Replaces the empty sheng_backlight_probe of display/X910Display27Stubs.cpp (called by native_legacy_display_late_probe, before the
 // display is published; the UEFI's scanout is still running then, so the DSI link is up).
+// bl5 (patch zzzzzzzzzzz-x910-backlight-iomfb): a property set on any registry entry that carries IOMFBBrightnessLevel (16.16 nits,
+// CoreBrightness's framebuffer path) or brightness-nits is taken here, as a brightness request on the panel service; the keys are noted
+// with an "fb:" prefix. Returns false (the set goes its normal way) when the service is not up or the keys are absent.
+X910Backlight *gService;
+extern "C" bool x910_backlight_intercept(IORegistryEntry *entry, OSObject *properties) {
+    OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
+    if (!dictionary || !gService) return false;
+    OSNumber *level = OSDynamicCast(OSNumber, dictionary->getObject("IOMFBBrightnessLevel"));
+    OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
+    if (!level && !nits) return false;
+    if (entry == gService) return false;
+    const size_t used = strnlen(native_backlight_keys, sizeof native_backlight_keys);
+    if (used + 4 < sizeof native_backlight_keys) memcpy(native_backlight_keys + used, " fb:", 5);
+    uint64_t v = (level ? level : nits)->unsigned64BitValue();
+    if (v >= 0x10000) v >>= 16;
+    if (v > kMaxNits) v = kMaxNits;
+    OSDictionary *request = OSDictionary::withCapacity(1);
+    OSNumber *value = OSNumber::withNumber(v * kMaxLevel / kMaxNits, 32);
+    if (request && value) {request->setObject("brightness", value); gService->setProperties(request);}
+    OSSafeReleaseNULL(value); OSSafeReleaseNULL(request);
+    return true;
+}
 extern "C" void sheng_backlight_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("x910-backlight", &enabled, sizeof enabled) || enabled != 1 || native_backlight_stats[0]) return;
@@ -305,5 +327,6 @@ extern "C" void sheng_backlight_probe(void) {
         if (backlight) backlight->release();
         fail(5, -19); return;
     }
+    gService = backlight;
     backlight->publishFirst();
 }

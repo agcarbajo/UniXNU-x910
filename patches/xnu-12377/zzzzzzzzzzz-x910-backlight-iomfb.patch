@@ -1,0 +1,26 @@
+X910 bl5: CoreBrightness never set brightness on the AppleARMBacklight service (bl2/bl3: req=0 in 8 min with the service published and
+conforming); on an OLED iPad identity it is expected to set IOMFBBrightnessLevel on the framebuffer instead (topaz port, 0104). Any
+property set that carries IOMFBBrightnessLevel (or brightness-nits) is handed to the panel service (X910Backlight.cpp,
+x910_backlight_intercept, weak: nothing changes without it) before the sandbox check, since the legacy framebuffer has no handler.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4102,6 +4102,7 @@ is_io_registry_entry_get_property_bin(
+ 
+ 
+ static bool native_sandbox_grant(IOService * service);
++extern "C" bool x910_backlight_intercept(IORegistryEntry * entry, OSObject * properties) __attribute__((weak_import));
+ /* Routine io_registry_entry_set_properties */
+ kern_return_t
+ is_io_registry_entry_set_properties
+@@ -4136,6 +4137,10 @@ is_io_registry_entry_set_properties
+ 		if (!obj) {
+ 			res = kIOReturnBadArgument;
+ 		}
++		/* X910 bl5: a brightness meant for the framebuffer goes to the panel service (see the patch header). */
++		else if (&x910_backlight_intercept && x910_backlight_intercept(entry, obj)) {
++			res = kIOReturnSuccess;
++		}
+ #if CONFIG_MACF
+ 		/* A service's grant (native_sandbox_grant) stands in for the sandbox's verdict on setting its properties as well: backboardd's
+ 		 * profile refuses FadePeriod, which CoreBrightness sends with every brightness, on the panel backlight (int-276). */
