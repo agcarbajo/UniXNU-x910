@@ -1,0 +1,58 @@
+X910 exit1: the sheng-exit trace for every process sheng-exc-name names (as the exception hook), and a ring of the last four
+for the board log, so an app that exits by itself (no corpse, no .ips: Geometry Dash) shows its exit status and reason.
+
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2033,6 +2033,11 @@
+ 		    exit_reason_desc ? exit_reason_desc : "none");
+ 	}
+ }
++
++/* X910 exit1: the last four exits of the sheng-exc-name processes, for storage/BootLog.c's [exit] row. */
++struct x910_exit_record {char name[20]; int pid; int status; uint32_t ns; uint64_t code; char desc[72];};
++struct x910_exit_record x910_exit_log[4];
++volatile uint32_t x910_exit_count;
+ 
+ void
+ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2058,12 +2063,38 @@
+ 		proc_handle_critical_exit(p, rv);
+ 	}
+ 
+-	/* Bring-up: why the home-screen processes exit (the abort message travels in the exit reason). */
+-	if (!strcmp(p->p_name, "chronod") || !strcmp(p->p_name, "backboardd") || !strcmp(p->p_name, "SpringBoard")) {
++	/* Bring-up: why the home-screen processes exit (the abort message travels in the exit reason). X910 exit1: also every process the
++	 * sheng-exc-name list names (as the exception hook in osfmk/kern/exception.c), so an app that exits by itself (exit(), no corpse,
++	 * no .ips: Geometry Dash) shows its status and reason; the last four go to x910_exit_log for the board's [exit] row. */
++	bool x910_exit_named = false;
++	{
++		char names[96] = "backboardd,chronod,liveactivitiesd";
++		PE_parse_boot_argn("sheng-exc-name", names, sizeof(names));
++		size_t length = strlen(p->p_name);
++		for (const char *at = names; *at;) {
++			const char *end = strchr(at, ',');
++			size_t n = end ? (size_t)(end - at) : strlen(at);
++			if (n == length && !strncmp(at, p->p_name, n)) {
++				x910_exit_named = true;
++			}
++			at += n + (end ? 1 : 0);
++		}
++	}
++	if (x910_exit_named || !strcmp(p->p_name, "chronod") || !strcmp(p->p_name, "backboardd") || !strcmp(p->p_name, "SpringBoard")) {
+ 		char *desc = p->p_exit_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
+ 		printf("sheng-exit: %s[%d] status 0x%x reason ns %u code 0x%llx: %s\n", p->p_name, proc_getpid(p), rv,
+ 		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL, desc ? desc : "(no description)");
++		if (x910_exit_named) {
++			unsigned slot = __atomic_fetch_add(&x910_exit_count, 1, __ATOMIC_RELAXED) % 4;
++			struct x910_exit_record *r = &x910_exit_log[slot];
++			strlcpy(r->name, p->p_name, sizeof(r->name));
++			r->pid = proc_getpid(p);
++			r->status = rv;
++			r->ns = p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0;
++			r->code = p->p_exit_reason ? p->p_exit_reason->osr_code : 0;
++			strlcpy(r->desc, desc ? desc : "", sizeof(r->desc));
++		}
+ 	}
+ 
+ 	if (task) {

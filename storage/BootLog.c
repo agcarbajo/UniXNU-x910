@@ -140,6 +140,9 @@ extern volatile uint32_t native_dsi_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_cpu_clock[10] __attribute__((weak_import));
 extern volatile int32_t x910_amp_diag[16] __attribute__((weak_import));
 extern volatile int32_t x910_amp2_diag[16] __attribute__((weak_import));
+struct x910_exit_record {char name[20]; int pid; int status; uint32_t ns; uint64_t code; char desc[72];};
+extern struct x910_exit_record x910_exit_log[4] __attribute__((weak_import));
+extern volatile uint32_t x910_exit_count __attribute__((weak_import));
 extern volatile uint32_t native_backlight_calls __attribute__((weak_import));
 extern char native_backlight_keys[96] __attribute__((weak_import));
 extern volatile uint32_t native_ddr_stats[8] __attribute__((weak_import));
@@ -1210,6 +1213,18 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     snprintf(row, sizeof row, "[amp2] rc=%d %d %d %d rev=%x %x %x %x eint=%x %x %x %x refclk=%x %x %x %x", (int)a[0], (int)a[1], (int)a[2], (int)a[3],
              a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
     at = put(out, at, cap, row, sizeof row);
+  }
+  // X910 exits of the sheng-exc-name processes (patch zzzzzzzzzzzzz-x910-exit-trace): name[pid], wait status, exit reason namespace and
+  // code, the reason's text. Status 0x0n00 with no reason = exit(n) by the process itself.
+  if (&x910_exit_log && &x910_exit_count && x910_exit_count) {
+    char row[180];
+    const uint32_t n = x910_exit_count < 4 ? x910_exit_count : 4;
+    for (uint32_t i = 0; i < n; ++i) {
+      const struct x910_exit_record *r = &x910_exit_log[(x910_exit_count - n + i) % 4];
+      snprintf(row, sizeof row, "[exit %u] %.19s[%d] status=0x%x ns=%u code=0x%llx %.72s", i, r->name, r->pid, r->status, r->ns,
+               (unsigned long long)r->code, r->desc);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   // X910 measured core clocks (X910CpuClockProbe.cpp, x910-cpu-clock=1): MHz by a dependent-add loop on cpus 0, 3, 7; rounds; a bind miss.
   if (&native_cpu_clock && native_cpu_clock[8]) {
