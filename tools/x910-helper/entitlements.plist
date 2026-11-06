@@ -9,4 +9,5 @@
 <key>com.apple.private.hid.client.event-dispatch</key><true/>
 <key>com.apple.private.hid.manager.client</key><true/>
 <key>com.apple.private.hid.client.event-filter</key><true/>
+<key>com.apple.backboardd.setDeviceOrientation</key><true/>
 </dict></plist>

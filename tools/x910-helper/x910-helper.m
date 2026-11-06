@@ -13,6 +13,7 @@
 //   bksset <0..1>             BKSDisplayBrightnessSet, as the Control Center slider does
 //   bkswatch <s> [forward]    poll BKSDisplayBrightnessGetCurrent for <s> seconds, report changes; with 'forward', set the panel level too
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
+//   orient <n>                BKSHIDServicesSetDeviceOrientationForAutomation(n): 1 portrait, 3/4 landscape (rot1)
 //   alive <name>              report the pids whose process name starts with <name> (16 characters), or none
 //   log <text>                a line in the report
 // Touches are dispatched into the HID event system (IOHIDEventSystemClient of the admin type: entitlement
@@ -295,6 +296,14 @@ int main(void) {
             } else if ([cmd isEqualToString:@"bkswatch"] && w.count > 1) { bksWatch((unsigned)[w[1] intValue], w.count > 2);
             } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
             } else if ([cmd isEqualToString:@"alive"] && w.count > 1) { alive(w[1]);
+            } else if ([cmd isEqualToString:@"orient"] && w.count > 1) {
+                // rot1: backboardd's automation SPI (entitlement com.apple.backboardd.setDeviceOrientation): device orientation 1 portrait,
+                // 3 landscapeLeft (home on the right), 4 landscapeRight. With CA_MAIN_DISPLAY_ORIENTATION=1 on backboardd the display is
+                // portrait-native and the UI turns to landscape on 3 (or 4), as a real iPad turned on its side.
+                void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+                void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
+                if (setOrientation) setOrientation([w[1] intValue]);
+                report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
             } else if ([cmd isEqualToString:@"press"] && w.count > 3) {
                 if (!hid) hid = loadHid();
                 if (hid) press([w[1] floatValue], [w[2] floatValue], (unsigned)[w[3] intValue]);
