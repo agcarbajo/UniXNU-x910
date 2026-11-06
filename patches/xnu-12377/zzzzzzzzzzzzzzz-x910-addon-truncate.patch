@@ -1,0 +1,19 @@
+X910 addon1: the addon installer sets the file size after writing (O_TRUNC through vnode_open did not shorten an existing file, so a
+shorter launchd cache over a longer one kept the old tail and launchd refused it: "No service cache" at every boot after rot1).
+
+--- a/bsd/kern/kern_exec.c	2026-11-06 20:51:30
++++ b/bsd/kern/kern_exec.c	2026-11-06 20:51:30
+@@ -8333,9 +8333,13 @@
+ 		error = EIO;
+ 	}
+ 	if (!error) {
++		/* X910 addon1: the size is set as well. vnode_open's O_TRUNC did not shorten the file here, so a shorter version written over a
++		 * longer one kept the old tail: after rot1 (a launchd cache 47 bytes longer) every later cache was its new bytes plus the old
++		 * tail, and launchd died with "No service cache" at every boot (2026-11-06). */
+ 		struct vnode_attr va;
+ 		VATTR_INIT(&va);
+ 		VATTR_SET(&va, va_mode, mode);
++		VATTR_SET(&va, va_data_size, size);
+ 		error = vnode_setattr(vp, &va, ctx);
+ 	}
+ 	if (!error) {
