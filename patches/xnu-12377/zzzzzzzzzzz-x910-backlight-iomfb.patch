@@ -5,20 +5,21 @@ x910_backlight_intercept, weak: nothing changes without it) before the sandbox c
 
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4102,6 +4102,7 @@ is_io_registry_entry_get_property_bin(
+@@ -4102,6 +4102,8 @@ is_io_registry_entry_get_property_bin(
  
  
  static bool native_sandbox_grant(IOService * service);
-+extern "C" bool x910_backlight_intercept(IORegistryEntry * entry, OSObject * properties) __attribute__((weak_import));
++/* X910 bl5: weak default (the reference link has no board objects); X910Backlight.cpp defines the real one. */
++extern "C" bool __attribute__((weak)) x910_backlight_intercept(IORegistryEntry * entry, OSObject * properties) { return false; }
  /* Routine io_registry_entry_set_properties */
  kern_return_t
  is_io_registry_entry_set_properties
-@@ -4136,6 +4137,10 @@ is_io_registry_entry_set_properties
+@@ -4136,6 +4138,10 @@ is_io_registry_entry_set_properties
  		if (!obj) {
  			res = kIOReturnBadArgument;
  		}
 +		/* X910 bl5: a brightness meant for the framebuffer goes to the panel service (see the patch header). */
-+		else if (&x910_backlight_intercept && x910_backlight_intercept(entry, obj)) {
++		else if (x910_backlight_intercept(entry, obj)) {
 +			res = kIOReturnSuccess;
 +		}
  #if CONFIG_MACF
