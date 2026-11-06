@@ -1181,7 +1181,9 @@ extern "C" int sheng_audio_request(uint32_t selector) {
 
 extern "C" void sheng_audio_probe(void) {
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("sheng-audio", &mode, sizeof mode) || !mode || mode > 15 || native_audio_stats[0]) return;
+    // X910 use1: x910-audio=1 (AdspProbe.cpp) serves without the test tone when sheng-audio is not given.
+    if (!PE_parse_boot_argn("sheng-audio", &mode, sizeof mode)) {unsigned use = 0; if (PE_parse_boot_argn("x910-audio", &use, sizeof use) && use == 1) mode = 1;}
+    if (!mode || mode > 15 || native_audio_stats[0]) return;
     gAudio.mode = mode;
     gAudio.toneMs = (mode & 2) ? 1500 : 0;
     gAudio.atten = 30;

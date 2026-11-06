@@ -600,6 +600,11 @@ bool attachIrqs() {
     return true;
 }
 
+// X910 use1: x910-audio=1 is the audio of the use state in one argument (the 1023-byte menu has no room for six): the ADSP as
+// sheng-adsp=2 with the firmware from the owner addon (/private/var/ngpu/fw), read ahead (x910-adsp-prefetch=1) 90 s after boot
+// (x910-adsp-delay=90), and the audio service as sheng-audio=1 (serving, no test tone). Each explicit argument still wins.
+static bool x910AudioUse() {unsigned v = 0; return PE_parse_boot_argn("x910-audio", &v, sizeof v) && v == 1;}
+
 // The firmware comes from the device's own firmware partition ("modem:", read in place) or, with sheng-adsp-fw=DIR, from DIR/adsp.mbn
 // and DIR/adsp_dtb.mbn on a mounted volume. Without the argument the partition is tried first, then the two directories files may be
 // installed in. The UFS driver and the Data volume may not be up when this thread starts: a few tries with growing pauses (about two
@@ -611,7 +616,7 @@ int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t siz
     if (rc) return rc;
     snprintf(path, size, modem ? "%sadsp" : "%s/adsp.mbn", source);
     if ((rc = openImage(adsp, path))) release(dtb);
-    unsigned prefetch = 0;
+    unsigned prefetch = x910AudioUse() ? 1 : 0;
     PE_parse_boot_argn("x910-adsp-prefetch", &prefetch, sizeof prefetch);
     if (!rc && prefetch == 1 && (rc = prefetchImage(adsp))) {release(adsp); release(dtb);}
     return rc;
@@ -624,8 +629,9 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
     int rc = 0;
     // X910 (adsp10): x910-adsp-delay=N waits N seconds before the first try (adsp7/8/9 froze ~65-73 s after boot, when the Data volume
     // starts and the owner addon's 6223 files are being written: the firmware read then competes with that on the UFS fork).
-    unsigned delay = 0;
-    if (PE_parse_boot_argn("x910-adsp-delay", &delay, sizeof delay) && delay) {printf("x910-adsp: waiting %u s before the firmware\n", delay); IOSleep(delay * 1000);}
+    unsigned delay = x910AudioUse() ? 90 : 0;
+    PE_parse_boot_argn("x910-adsp-delay", &delay, sizeof delay);
+    if (delay) {printf("x910-adsp: waiting %u s before the firmware\n", delay); IOSleep(delay * 1000);}
     for (unsigned i = 0;; ++i) {
         int first = 0;
         for (unsigned s = 0; s < count; ++s) {
@@ -648,7 +654,8 @@ void shutdownDsp(bool dtb, bool adsp) {
 
 bool start() {
     char dir[80] = "";
-    const bool chosen = PE_parse_boot_argn("sheng-adsp-fw", dir, sizeof dir) && dir[0];
+    bool chosen = PE_parse_boot_argn("sheng-adsp-fw", dir, sizeof dir) && dir[0];
+    if (!chosen && x910AudioUse()) {strlcpy(dir, "/private/var/ngpu/fw", sizeof dir); chosen = true;}
     char path[112];
     Image &dtb = gDtbImage, &adsp = gAdspImage;
     int rc = openFirmware(dtb, adsp, path, sizeof path, chosen ? dir : nullptr);
@@ -755,7 +762,7 @@ bool startGlink() {
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-adsp");
     unsigned mode = 0;
-    PE_parse_boot_argn("sheng-adsp", &mode, sizeof mode);
+    if (!PE_parse_boot_argn("sheng-adsp", &mode, sizeof mode) && x910AudioUse()) mode = 2;
     if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) || !mapWindow(gIpcc, kIpcc, 0x1000) ||
         !mapWindow(gAoss, kAoss, 0x1000) || !mapWindow(gRsc, kRscDrv, 0x10000)) {
         fail(StMapped, -12);
@@ -839,7 +846,8 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
 
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("sheng-adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
+    if (!PE_parse_boot_argn("sheng-adsp", &mode, sizeof mode) && x910AudioUse()) mode = 2;
+    if (!mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
     if (gClientLock && mode >= 2) sheng_qrtr_start();  // the router link registers before the DSP can open it
     thread_t thread = nullptr;

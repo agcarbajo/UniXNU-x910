@@ -234,6 +234,7 @@ extern "C" void x910_amp_probe(void) {
     if (!gBusLock) gBusLock = IOLockAlloc();
     // With the audio service (sheng-audio) the amplifiers belong to AudioProbe.cpp, which calls x910_speakers_setup itself.
     if (PE_parse_boot_argn("sheng-audio", &audio, sizeof audio) && audio) return;
+    if (PE_parse_boot_argn("x910-audio", &audio, sizeof audio) && audio == 1) return;   // use1: the audio service owns them too
     if (!PE_parse_boot_argn("x910-amp", &level, sizeof level) || !level || level > 4 || x910_amp_diag[0]) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(ampThread, reinterpret_cast<void *>(uintptr_t(level)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
