@@ -187,7 +187,8 @@ static void applyTweaks(void) {
 }
 int main(void) {
     @autoreleasepool {
-        const bool tweaks = bootArgHas("x910-tweaks=1"), tests = enabledByBootArgs();
+        // The tweaks apply at every boot (the use menus have no room for another argument); x910-notweaks=1 turns them off.
+        const bool tweaks = !bootArgHas("x910-notweaks=1"), tests = enabledByBootArgs();
         if (!tweaks && !tests) return 0;
         NSString *dir = @"/private/var/ngpu/etc/x910"; NSString *reportDir = @"/private/var/mobile/Library/Logs"; [[NSFileManager defaultManager] createDirectoryAtPath:reportDir withIntermediateDirectories:YES attributes:nil error:nil];
         [[NSFileManager defaultManager] createFileAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"] contents:nil attributes:nil];
