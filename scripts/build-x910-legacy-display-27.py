@@ -566,6 +566,13 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      board_dir / 'X910Battery.o', board_dir / 'X910Battery.late.o'])
 compile_c(ROOT / 'kits/x910/GeniI2c.c', board_dir / 'GeniI2c.o')
 input_objects += [board_dir / 'X910Battery.late.o', board_dir / 'GeniI2c.o']
+# bl1: panel brightness (x910-backlight=1): package/X910Backlight.cpp, DCS 0x51 over the DSI command DMA with sheng's AppleARMBacklight
+# publication; its class registers late, as X910Battery's. It defines sheng_backlight_probe (the stub is gone).
+backlight = ROOT / 'kits/x910/X910Backlight.cpp'
+compile_cpp(backlight, board_dir / 'X910Backlight.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_X910Backlight.cpp',
+     board_dir / 'X910Backlight.o', board_dir / 'X910Backlight.late.o'])
+input_objects += [board_dir / 'X910Backlight.late.o']
 # audio1: the audio DSP (sheng-adsp; =1 surveys only), sheng's AdspProbe with the X910 ADSP/SLPI carveout (Samsung: 0x59b4000, the
 # owner's Ubuntu DTS) and its GLINK/SMEM/SMP2P/QMP/QRTR/MDT/FAT objects; the firmware reader goes through the VFS (BSD flags), as sheng.
 compile_cpp(ROOT / 'kits/x910/AdspProbe.cpp', board_dir / 'AdspProbe.o')
@@ -593,7 +600,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source, stubs, gpu_power,
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
-           ROOT / 'scripts/hid-device-24A446.json', hid_source, hid_probe, buttons, touch, cpufreq, dpu, ROOT / 'kits/x910/SmmuBypass.h', battery]
+           ROOT / 'scripts/hid-device-24A446.json', hid_source, hid_probe, buttons, touch, cpufreq, dpu, ROOT / 'kits/x910/SmmuBypass.h', battery, backlight]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),

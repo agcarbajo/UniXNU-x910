@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// X910 (bl1): panel brightness for iPadOS over the DSI command DMA. Boot argument x910-backlight=1.
+//
+// Panel side: the ANA38407 AMOLED takes its brightness as DCS 0x51 (display brightness) with an 11-bit value 0..0x7ff, as the owner's
+// Ubuntu panel driver (sources/ubuntu-x910-ref panel-samsung-ana38407.c) and Samsung's own power-on sequence write it. The write goes
+// out as the topaz port sends its DCS commands (sources/ios-topaz 0104/0106/0107, msm's dsi_host.c dsi_cmd_dma_add/dsi_cmd_dma_tx):
+// the packet in MSM's memory format (length low, length high, data type 0x39 = DCS long write, flags last|long; payload 0x51 hi lo;
+// 0xff padding to a word) sits in a contiguous buffer below 4 GiB (the display SMMU bank keeps 0x80000000..0xffffffff identity-mapped
+// for the boot loader's scanout: drivers/ShengUfs/NativeUfs.cpp), DMA_BASE/DMA_LEN point at it, TRIG_CTRL selects the software DMA
+// trigger, TRIG_DMA starts it and INTR_CTRL bit 0 (CMD_DMA_DONE) says it went out; CMD_DMA_CTRL and TRIG_CTRL are put back after each
+// write. DSI0 is at 0xae94000 and, DSI 6G, every documented register offset sits 4 bytes later (DsiProbe.cpp). The UEFI left the link
+// in command mode with the panel on, so nothing here enables or configures the controller.
+//
+// iOS side: exactly sheng's AppleARMBacklight.cpp. CoreBrightness (backboardd) finds a service with backlight-control = true that
+// conforms to AppleARMBacklight (the service answers that conformance: impersonate()), reads IODisplayParameters brightness
+// {min, max, value} and sets {brightness, FadePeriod (16.16 s)} through setProperties (the grant patch lets backboardd do so).
+// setProperties only records the newest request; the service's own work loop steps a fade every 16 ms and writes one DCS packet per
+// step that changes the level, waiting at most 20 ms for the DMA. A request of 0 is sent as 0 (the display sleeping); any other level
+// is kept at kMinOn or above so the slider's left end stays visible.
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSDictionary.h>
+#include <mach/kmod.h>
+#include <pexpert/pexpert.h>
+
+extern kmod_info_t g_kernel_kmod_info;
+extern "C" void x910_backlight_static_init(void) __asm__("__GLOBAL__sub_I_X910Backlight.cpp");
+
+// storage/BootLog.c prints these as sheng's "L" rows (same slots, X910 meanings): [0] stage (1 DSI mapped, 2 buffer ready, 3 published,
+// 4 published as AppleARMBacklight; negative: the step that failed), [1] brightness requests, [2] last level written, [3] CTRL at start,
+// [4] TRIG_CTRL at start, [5] DMA writes with no completion, [6] INTR_CTRL after the last write, [7] CMD_DMA_CTRL at start, [8] INTR_CTRL
+// at start, [9] last error, [10] DMA writes completed, [11] fade steps, [12] buffer physical address (low 32 bits), [13] steps that kept
+// the level, [14] CLK_CTRL at start, [15] DMA writes attempted. native_backlight_request: [0] last level asked for, [1] its fade ms,
+// [2] request timer runs, [3] fades begun, [4] writes while the display is off (level 0), [5] last STATUS0.
+extern "C" {volatile int32_t native_backlight_stats[16]; volatile int32_t native_backlight_request[6];}
+
+namespace {
+constexpr uint64_t kDsi0 = 0xae94000, kDsiBytes = 0x400;
+constexpr uint32_t kShift = 4;   // DSI 6G: documented offset + 4
+constexpr uint32_t kCtrl = 0x000, kStatus0 = 0x004, kCmdDmaCtrl = 0x038, kDmaBase = 0x044, kDmaLen = 0x048, kTrigCtrl = 0x080, kTrigDma = 0x08c,
+    kIntrCtrl = 0x10c, kClkCtrl = 0x118;
+constexpr uint32_t kDmaLowPower = 1u << 26, kDmaFromMemory = 1u << 28, kDmaDone = 1u << 0, kTriggerSw = 4;
+constexpr uint32_t kMaxLevel = 0x7ff, kMinOn = 16, kStepMs = 16, kDoneWaitUs = 20000, kPollUs = 100;
+
+struct Window {IOMemoryMap *map; volatile uint32_t *va;};
+Window gDsi;
+IOBufferMemoryDescriptor *gBuffer;
+uint8_t *gPacket;
+uint64_t gPacketPhys;
+// The newest brightness asked for: goal << 16 | fade milliseconds, with bit 63 set while the work loop has not taken it.
+volatile uint64_t gRequest;
+
+bool mapWindow(Window &w, uint64_t base, uint64_t size) {
+    IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
+    w.map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
+    return w.va != nullptr;
+}
+uint32_t rd(uint32_t reg) {return gDsi.va[(reg + kShift) / 4];}
+void wr(uint32_t reg, uint32_t value) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    gDsi.va[(reg + kShift) / 4] = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+void fail(int step, int error) {native_backlight_stats[9] = error; native_backlight_stats[0] = -step;}
+void bump(int index) {native_backlight_stats[index] = native_backlight_stats[index] + 1;}
+
+// One DCS long write of `length` payload bytes through the command DMA; true when the controller reported it done.
+bool dcsWrite(const uint8_t *payload, uint32_t length) {
+    if (!gPacket || length > 56) return false;
+    const uint32_t size = (4 + length + 3) & ~3u;
+    memset(gPacket, 0xff, 64);
+    gPacket[0] = (uint8_t)length; gPacket[1] = (uint8_t)(length >> 8); gPacket[2] = 0x39; gPacket[3] = 0xc0;
+    memcpy(gPacket + 4, payload, length);
+    for (unsigned off = 0; off < 64; off += 64) __asm__ volatile("dc civac, %0" :: "r"(gPacket + off) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    bump(15);
+    const uint32_t trig = rd(kTrigCtrl), dma = rd(kCmdDmaCtrl);
+    if ((trig & 7) != kTriggerSw) wr(kTrigCtrl, (trig & ~7u) | kTriggerSw);
+    wr(kIntrCtrl, rd(kIntrCtrl) | kDmaDone);                       // clear a stale completion
+    wr(kDmaBase, (uint32_t)gPacketPhys);
+    wr(kDmaLen, size);
+    wr(kCmdDmaCtrl, (dma | kDmaFromMemory) & ~kDmaLowPower);        // from memory, high speed
+    wr(kTrigDma, 1);
+    bool done = false;
+    for (unsigned waited = 0; waited < kDoneWaitUs && !done; waited += kPollUs) {
+        done = (rd(kIntrCtrl) & kDmaDone) != 0;
+        if (!done) IODelay(kPollUs);
+    }
+    native_backlight_stats[6] = (int32_t)rd(kIntrCtrl);
+    native_backlight_request[5] = (int32_t)rd(kStatus0);
+    wr(kIntrCtrl, rd(kIntrCtrl) | kDmaDone);
+    wr(kCmdDmaCtrl, dma);
+    if (trig != rd(kTrigCtrl)) wr(kTrigCtrl, trig);
+    if (done) bump(10); else bump(5);
+    return done;
+}
+bool setPanelLevel(uint32_t level) {
+    const uint8_t command[3] = {0x51, (uint8_t)(level >> 8), (uint8_t)level};
+    const bool done = dcsWrite(command, sizeof command);
+    if (done) native_backlight_stats[2] = (int32_t)level;
+    return done;
+}
+}  // namespace
+
+class X910Backlight : public IOService {
+    OSDeclareDefaultStructors(X910Backlight)
+    IOWorkLoop *loop = nullptr;
+    IOTimerEventSource *fade = nullptr, *request = nullptr;
+    uint32_t level = 0, from = 0, to = 0;
+    uint64_t start = 0, period = 0;
+    bool published = false;
+
+    static uint64_t now() {return mach_absolute_time();}
+    static void requestFired(OSObject *owner, IOTimerEventSource *) {
+        X910Backlight *self = static_cast<X910Backlight *>(owner);   // see impersonate()
+        if (!self) return;
+        native_backlight_request[2] = native_backlight_request[2] + 1;
+        const uint64_t taken = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
+        if (taken >> 63) {native_backlight_request[3] = native_backlight_request[3] + 1; self->beginFade((uint32_t)(taken >> 16) & 0xffff, (uint32_t)taken & 0xffff);}
+    }
+    static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
+        X910Backlight *self = static_cast<X910Backlight *>(owner);   // see impersonate()
+        if (!self) return;
+        const uint64_t elapsed = now() - self->start;
+        uint32_t next = self->to;
+        if (elapsed < self->period)
+            next = (uint32_t)((int64_t)self->from + ((int64_t)self->to - (int64_t)self->from) * (int64_t)elapsed / (int64_t)self->period);
+        bump(11);
+        if (next != self->level) {
+            if (next == 0) native_backlight_request[4] = native_backlight_request[4] + 1;
+            if (setPanelLevel(next)) self->level = next;
+        } else bump(13);
+        if (self->level != self->to) sender->setTimeoutMS(kStepMs);
+    }
+    // On the work loop: a fade from the level now shown to goal.
+    void beginFade(uint32_t goal, uint32_t milliseconds) {
+        fade->cancelTimeout();
+        from = level;
+        to = goal;
+        start = now();
+        nanoseconds_to_absolutetime((uint64_t)milliseconds * NSEC_PER_MSEC, &period);
+        fadeStep(this, fade);
+    }
+    void publish(uint32_t value) {
+        OSDictionary *brightness = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(1);
+        OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
+        if (brightness && parameters && min && max && current) {
+            brightness->setObject("min", min); brightness->setObject("max", max); brightness->setObject("value", current);
+            parameters->setObject("brightness", brightness);
+            setProperty("IODisplayParameters", parameters);
+        }
+        OSSafeReleaseNULL(min); OSSafeReleaseNULL(max); OSSafeReleaseNULL(current); OSSafeReleaseNULL(brightness); OSSafeReleaseNULL(parameters);
+    }
+    // The service presents itself as AppleARMBacklight (AppleARMPlatform's class, loaded but without a device on this board): on arm64e
+    // getMetaClass answers that metaclass once gImpersonating is set (sheng's AppleARMBacklight.cpp: the vtable is signed, so it is not
+    // copied). IOObjectConformsTo and the sandbox both go through getMetaClass; OSDynamicCast to X910Backlight then fails, which is why
+    // the event source actions cast statically. The service is never freed.
+    static inline const OSMetaClass *gAppleClass = nullptr;
+    static inline bool gImpersonating = false;
+    bool impersonate() {
+        const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+        gAppleClass = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+        OSSafeReleaseNULL(name);
+        if (!gAppleClass) return false;
+        __atomic_store_n(&gImpersonating, true, __ATOMIC_RELEASE);
+        return true;
+    }
+public:
+    bool startBacklight() {
+        loop = IOWorkLoop::workLoop();
+        fade = IOTimerEventSource::timerEventSource(this, &X910Backlight::fadeStep);
+        request = IOTimerEventSource::timerEventSource(this, &X910Backlight::requestFired);
+        if (!loop || !fade || !request) return false;
+        if (loop->addEventSource(fade) || loop->addEventSource(request)) return false;
+        return true;
+    }
+    // Publishes the service and lets CoreBrightness find it. The level shown now is not read back from the panel (a DCS read is not
+    // implemented); CoreBrightness sets its own saved level at once.
+    void publishFirst() {
+        published = true;
+        level = to = kMaxLevel / 2;
+        uint32_t control = 1;
+        PE_parse_boot_argn("sheng-backlight-control", &control, sizeof control);
+        if (control == 1 && impersonate()) {setProperty("NativeSandboxGrantProcess", "backboardd"); setProperty("backlight-control", true);}
+        const bool impersonated = control == 1 && gAppleClass;
+        publish(level);
+        registerService();
+        native_backlight_stats[0] = impersonated ? 4 : 3;
+    }
+    IOReturn setProperties(OSObject *properties) override {
+        OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
+        if (!dictionary) return kIOReturnBadArgument;
+        OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
+        if (!brightness) return kIOReturnSuccess;
+        OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
+        const int32_t requested = (int32_t)brightness->unsigned32BitValue();
+        uint32_t goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
+        if (goal && goal < kMinOn) goal = kMinOn;
+        uint64_t milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
+        if (milliseconds > 5000) milliseconds = 5000;
+        bump(1);
+        native_backlight_request[0] = (int32_t)goal;
+        native_backlight_request[1] = (int32_t)milliseconds;
+        // Handed to the work loop without waiting for it (sheng int-277/278): a newer request replaces one not yet taken.
+        __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
+        request->setTimeoutUS(1);
+        publish(goal);
+        return kIOReturnSuccess;
+    }
+};
+// OSDefineMetaClassAndStructors(X910Backlight, IOService) with getMetaClass answering the AppleARMBacklight metaclass after impersonate().
+X910Backlight::MetaClass X910Backlight::gMetaClass;
+const OSMetaClass * const X910Backlight::metaClass = &X910Backlight::gMetaClass;
+const OSMetaClass * const X910Backlight::superClass = &IOService::gMetaClass;
+X910Backlight::X910Backlight(const OSMetaClass *meta) : IOService(meta) {}
+X910Backlight::~X910Backlight() {}
+const OSMetaClass *X910Backlight::getMetaClass() const
+{
+    return __atomic_load_n(&gImpersonating, __ATOMIC_ACQUIRE) && gAppleClass ? gAppleClass : &gMetaClass;
+}
+OSMetaClassConstructorInit(X910Backlight, IOService, )
+OSDefineDefaultStructors(X910Backlight, IOService)
+
+// Replaces the empty sheng_backlight_probe of display/X910Display27Stubs.cpp (called by native_legacy_display_late_probe, before the
+// display is published; the UEFI's scanout is still running then, so the DSI link is up).
+extern "C" void sheng_backlight_probe(void) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("x910-backlight", &enabled, sizeof enabled) || enabled != 1 || native_backlight_stats[0]) return;
+    if (!mapWindow(gDsi, kDsi0, kDsiBytes)) {fail(1, -12); return;}
+    native_backlight_stats[0] = 1;
+    native_backlight_stats[3] = (int32_t)rd(kCtrl); native_backlight_stats[4] = (int32_t)rd(kTrigCtrl);
+    native_backlight_stats[7] = (int32_t)rd(kCmdDmaCtrl); native_backlight_stats[8] = (int32_t)rd(kIntrCtrl);
+    native_backlight_stats[14] = (int32_t)rd(kClkCtrl);
+    if (!(rd(kCtrl) & 1)) {fail(2, -5); return;}   // DSI_EN off: the link is not running
+    gBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapInhibitCache,
+                                                               4096, 0x00000000fffff000ull);
+    gPacket = gBuffer ? static_cast<uint8_t *>(gBuffer->getBytesNoCopy()) : nullptr;
+    gPacketPhys = gBuffer ? gBuffer->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0;
+    native_backlight_stats[12] = (int32_t)(uint32_t)gPacketPhys;
+    if (!gPacket || !gPacketPhys || gPacketPhys < 0x80000000ull || gPacketPhys + 4096 > 0x100000000ull) {fail(3, -12); return;}
+    native_backlight_stats[0] = 2;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {fail(4, -12); return;}
+    x910_backlight_static_init();
+    const OSReturn status = OSMetaClass::postModLoad(handle);
+    if (status) {fail(4, status); return;}
+    X910Backlight *backlight = OSTypeAlloc(X910Backlight);
+    if (!backlight || !backlight->init() || !backlight->attach(IOService::getPlatform()) || !backlight->startBacklight()) {
+        if (backlight) backlight->release();
+        fail(5, -19); return;
+    }
+    backlight->publishFirst();
+}
