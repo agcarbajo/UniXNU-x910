@@ -353,6 +353,9 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (after && pas == kPasAdsp) touchCarveout(base, 24);
     return 0;
 }
+// X910 (adsp6): the carveouts are mapped once, before any PAS call, as Linux maps its memory-region at probe (adsp5: the first new
+// mapping or access after PAS init of the main image stalled a CPU).
+Window gPremapped[2];
 // X910 (adsp8): x910-adsp-poke=4 walks the first `pages` 4 KiB pages of the premapped ADSP carveout before the main image's PAS calls
 // (5: after them), inverting and restoring one word per page, with the page index in x910_adsp_step[3] and marker 30/31: the page the
 // board stalls on, if any, says whether it is the region, the amount written or the PAS state that matters (adsp7: the word-store copy
@@ -370,9 +373,6 @@ void walkCarveout(uint32_t pages, uint32_t marker) {
     }
     x910_adsp_step[0] = marker + 1; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(500);
 }
-// X910 (adsp6): the carveouts are mapped once, before any PAS call, as Linux maps its memory-region at probe (adsp5: the first new
-// mapping or access after PAS init of the main image stalled a CPU).
-Window gPremapped[2];
 int loadSegments(Image &image, uint64_t base, uint64_t size) {
     Window region = {};
     bool own = true;
