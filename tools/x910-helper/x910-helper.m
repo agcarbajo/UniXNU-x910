@@ -8,6 +8,9 @@
 //   press <x> <y> <ms>        a finger held for <ms> milliseconds (long press)
 //   bl <level>                set {brightness: level, FadePeriod: 0} on the AppleARMBacklight service (0..2047), as CoreBrightness would
 //   blinfo                    report the services with backlight-control and the main framebuffer's brightness properties
+//   bks                       report BKSDisplayBrightnessGetCurrent (backboardd's idea of the user brightness, 0..1)
+//   bksset <0..1>             BKSDisplayBrightnessSet, as the Control Center slider does
+//   bkswatch <s> [forward]    poll BKSDisplayBrightnessGetCurrent for <s> seconds, report changes; with 'forward', set the panel level too
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
 //   log <text>                a line in the report
 // Touches are dispatched into the HID event system (IOHIDEventSystemClient of the admin type: entitlement
@@ -155,6 +158,27 @@ static void blSet(int level) {
     report(@"bl %d -> %x", level, kr);
     IOObjectRelease(s);
 }
+
+// BackBoardServices' brightness client (what Control Center and Settings use): looked up at run time.
+static float (*pBksGet)(void); static void (*pBksSet)(float, int);
+static bool loadBks(void) {
+    if (pBksGet) return true;
+    void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+    if (!h) { report(@"BackBoardServices missing: %s", dlerror()); return false; }
+    pBksGet = dlsym(h, "BKSDisplayBrightnessGetCurrent"); pBksSet = dlsym(h, "BKSDisplayBrightnessSet");
+    if (!pBksGet || !pBksSet) { report(@"BKS symbols missing %p %p", pBksGet, pBksSet); return false; }
+    return true;
+}
+static void bksWatch(unsigned seconds, bool forward) {
+    if (!loadBks()) return;
+    float last = -1; unsigned same = 0;
+    for (unsigned i = 0; i < seconds * 4; ++i) {
+        float v = pBksGet();
+        if (v != last) { report(@"bks %.3f", v); last = v; same = 0; if (forward) blSet((int)(v * 2047)); }
+        else if (++same == 40) { report(@"bks steady %.3f", v); }
+        usleep(250000);
+    }
+}
 #include <sys/stat.h>
 // Runs only when the boot arguments carry x910-helper=1 (test rounds); the use menus ship the same addon without it.
 static bool enabledByBootArgs(void) {
@@ -241,6 +265,9 @@ int main(void) {
                 if (!hid) hid = loadHid();
                 if (hid) tap([w[1] floatValue], [w[2] floatValue]);
             } else if ([cmd isEqualToString:@"bl"] && w.count > 1) { blSet([w[1] intValue]);
+            } else if ([cmd isEqualToString:@"bks"]) { if (loadBks()) report(@"bks %.3f", pBksGet());
+            } else if ([cmd isEqualToString:@"bksset"] && w.count > 1) { if (loadBks()) { pBksSet([w[1] floatValue], 1); report(@"bksset %.3f -> %.3f", [w[1] floatValue], pBksGet()); }
+            } else if ([cmd isEqualToString:@"bkswatch"] && w.count > 1) { bksWatch((unsigned)[w[1] intValue], w.count > 2);
             } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
             } else if ([cmd isEqualToString:@"press"] && w.count > 3) {
                 if (!hid) hid = loadHid();
