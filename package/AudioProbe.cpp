@@ -309,7 +309,7 @@ bool setupSmmu() {
 // uses after boot (the gap 0xCCF80000 to 0xD8000000; sheng-audio-pa moves it), mapped write-combined (normal non-cacheable: memset and
 // memcpy need normal memory). The DSP takes it as address | stream index << 32: index 1 of the audio streams (0x1001 & 0xf), as its
 // client sends it; i491 to i495 sent a 36-bit address, whose upper word the DSP read as stream 8 and refused with status 1.
-constexpr uint64_t kLowBuffer = 0xd0000000ULL;
+[[maybe_unused]] constexpr uint64_t kLowBuffer = 0xd0000000ULL;   // sheng; the X910 uses x910LowBuffer()
 // X910: sheng's gap at 0xd0000000 is not known to be free here. The loader reserves 256 KiB below 4 GiB for the UFS driver
 // (/chosen/memory-map/X910UfsDma, EfiLoaderData, never XNU's) and the UFS transport uses its first 136 KiB (RootTransportLayout.h
 // kDmaBytes 0x22000); the period buffer takes the last 64 KiB of it.
