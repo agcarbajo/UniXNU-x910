@@ -6,7 +6,7 @@ posix_spawn's jetsam attributes and MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES). N
 
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -3311,6 +3311,12 @@ memorystatus_set_memlimits(proc_t p, int32_t active_limit,
+@@ -3311,6 +3311,11 @@ memorystatus_set_memlimits(proc_t p, int32_t active_limit,
      int32_t inactive_limit, memlimit_options_t options)
  {
  	int err;
