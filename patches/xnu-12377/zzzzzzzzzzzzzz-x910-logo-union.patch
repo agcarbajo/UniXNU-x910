@@ -1,3 +1,29 @@
 X910 logo1: a union layer of pre-compensated boot logo assets over ProgressUI.framework (addon progressui/), so backboardd's
 portrait-main to landscape-display scale no longer squashes the apple.
 
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8182,6 +8182,8 @@
+ volatile int native_gpu_addon3_status = -1;
+ volatile int native_gpu_addon4_stage = 0;
+ volatile int native_gpu_addon4_status = -1;
++volatile int native_gpu_addon7_stage = 0;
++volatile int native_gpu_addon7_status = -1;
+ volatile int native_gpu_addon6_stage = 0;
+ volatile int native_gpu_addon6_status = -1;
+ static void
+@@ -8712,6 +8714,14 @@
+ 	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
+ 	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
+ 	printf("x910: audio plug-in mount stage %d status %d\n", native_gpu_addon4_stage, native_gpu_addon4_status);
++	/* X910 logo1: backboardd's boot logo (ProgressUI PUIProgressWindow) lays the 600x600 asset out in MobileGestalt's portrait main size
++	 * (924x1480 pt) and scales it to CADisplay's landscape bounds (1480x924), so the apple came out 1.6x wide, 0.62x tall. The addon's
++	 * progressui/ holds the same assets pre-scaled by the inverse (375x961 px), as one union layer over the framework's resources. */
++	static const char logo_source[] = "/private/var/ngpu/progressui", logo_point[] = "/System/Library/PrivateFrameworks/ProgressUI.framework";
++	native_gpu_addon_mount(p, scratch, 0x600, logo_source, sizeof(logo_source), logo_point, sizeof(logo_point),
++	    "/System/Library/PrivateFrameworks/ProgressUI.framework/Info.plist", "/System/Library/PrivateFrameworks/ProgressUI.framework/x910-logo.txt",
++	    &native_gpu_addon7_stage, &native_gpu_addon7_status);
++	printf("x910: boot logo mount stage %d status %d\n", native_gpu_addon7_stage, native_gpu_addon7_status);
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
