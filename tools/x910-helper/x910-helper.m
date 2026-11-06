@@ -286,13 +286,22 @@ static void applyTweaks(void) {
 // files1 (use menus too): every file the addon puts in /private/var/ngpu/etc/x910/files goes into the Files app's "On My iPad"
 // (the FileProvider LocalStorage app group container, "File Provider Storage"), owned by mobile, unless a file of the same name and size
 // is already there. The container may not exist until Files or its provider runs: it is looked for every 10 s for up to 20 min.
-static NSString *localStorage(void) {
+// files2: files3 never found the container (its "File Provider Storage" appeared only when Safari saved a download into it, at
+// AppGroup/<uuid>/File Provider Storage/Downloads): match the identifier loosely, accept the group that already holds a
+// "File Provider Storage" directory, and report the identifiers seen when nothing matches.
+static NSString *localStorage(bool reportMiss) {
     NSString *root = @"/private/var/mobile/Containers/Shared/AppGroup";
-    for (NSString *uuid in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil] ?: @[]) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *seen = [NSMutableArray array];
+    for (NSString *uuid in [fm contentsOfDirectoryAtPath:root error:nil] ?: @[]) {
         NSString *dir = [root stringByAppendingPathComponent:uuid];
+        if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"File Provider Storage"]]) return dir;
         NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
-        if ([meta[@"MCMMetadataIdentifier"] isEqual:@"group.com.apple.FileProvider.LocalStorage"]) return dir;
+        NSString *ident = [meta[@"MCMMetadataIdentifier"] isKindOfClass:NSString.class] ? meta[@"MCMMetadataIdentifier"] : nil;
+        if ([ident rangeOfString:@"FileProvider.LocalStorage" options:NSCaseInsensitiveSearch].location != NSNotFound) return dir;
+        if ([ident rangeOfString:@"FileProvider" options:NSCaseInsensitiveSearch].location != NSNotFound) [seen addObject:ident];
     }
+    if (reportMiss) report(@"files: no LocalStorage group yet; FileProvider groups seen: %@", seen.count ? [seen componentsJoinedByString:@","] : @"none");
     return nil;
 }
 static void importFiles(void) {
@@ -301,7 +310,7 @@ static void importFiles(void) {
     NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:source error:nil];
     if (!names.count) return;
     NSString *group = nil;
-    for (int i = 0; i < 120 && !(group = localStorage()); ++i) sleep(10);
+    for (int i = 0; i < 120 && !(group = localStorage(i == 0 || i == 119)); ++i) sleep(10);
     if (!group) { report(@"files: no LocalStorage container after 20 min"); return; }
     NSString *dest = [group stringByAppendingPathComponent:@"File Provider Storage"];
     if (![fm fileExistsAtPath:dest]) {
@@ -325,7 +334,11 @@ int main(void) {
         const bool tweaks = !bootArgHas("x910-notweaks=1"), tests = enabledByBootArgs();
         if (!tweaks && !tests) return 0;
         NSString *dir = @"/private/var/ngpu/etc/x910"; NSString *reportDir = @"/private/var/mobile/Library/Logs"; [[NSFileManager defaultManager] createDirectoryAtPath:reportDir withIntermediateDirectories:YES attributes:nil error:nil];
-        [[NSFileManager defaultManager] createFileAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"] contents:nil attributes:nil];
+        // files2: keep earlier boots' reports (the file was truncated at every start); start over past 1 MB.
+        NSString *reportPath = [reportDir stringByAppendingPathComponent:@"x910-helper.out"];
+        NSDictionary *reportAttrs = [[NSFileManager defaultManager] attributesOfItemAtPath:reportPath error:nil];
+        if (!reportAttrs || [reportAttrs[NSFileSize] unsignedLongLongValue] > 1024 * 1024)
+            [[NSFileManager defaultManager] createFileAtPath:reportPath contents:nil attributes:nil];
         gReport = [NSFileHandle fileHandleForWritingAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"]];
         [gReport seekToEndOfFile];
         report(@"start uid %d pid %d", getuid(), getpid());
