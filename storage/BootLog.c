@@ -138,6 +138,8 @@ extern volatile uint64_t nw_wifi_where[4] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_dsi_stats[20] __attribute__((weak_import));
 extern volatile uint32_t native_cpu_clock[10] __attribute__((weak_import));
+extern volatile uint32_t native_backlight_calls __attribute__((weak_import));
+extern char native_backlight_keys[96] __attribute__((weak_import));
 extern volatile uint32_t native_ddr_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_touch_jitter[3] __attribute__((weak_import));
 extern volatile uint32_t native_touch_hold[14] __attribute__((weak_import));
@@ -1183,6 +1185,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     const volatile uint32_t *d = native_dsi_stats;
     snprintf(row, sizeof row, "[dsi] st=%d hw=%x ctrl=%x st0=%x fifo=%x dma=%x cfg1=%x base=%x len=%x s0=%x trig=%x lane=%x eot=%x errm=%x intr=%x clk=%x clkst=%x mdp2=%x | intr=%x st0=%x",
              (int)d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // X910 backlight (bl3): setProperties calls of any kind on the service and the first keys sent.
+  if (&native_backlight_calls && &native_backlight_keys && native_backlight_calls) {
+    char row[130];
+    snprintf(row, sizeof row, "L keys calls=%u:%.95s", native_backlight_calls, native_backlight_keys);
     at = put(out, at, cap, row, sizeof row);
   }
   // X910 measured core clocks (X910CpuClockProbe.cpp, x910-cpu-clock=1): MHz by a dependent-add loop on cpus 0, 3, 7; rounds; a bind miss.

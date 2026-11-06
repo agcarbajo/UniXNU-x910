@@ -28,6 +28,8 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 
@@ -44,6 +46,8 @@ extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, uns
 // the level, [14] CLK_CTRL at start, [15] DMA writes attempted. native_backlight_request: [0] last level asked for, [1] its fade ms,
 // [2] request timer runs, [3] fades begun, [4] writes while the display is off (level 0), [5] last STATUS0.
 extern "C" {volatile int32_t native_backlight_stats[16]; volatile int32_t native_backlight_request[6];}
+// bl3: setProperties calls seen (any key) and the first keys, as "class:key key ..." for BootLog's "L keys" row.
+extern "C" {volatile uint32_t native_backlight_calls; char native_backlight_keys[96];}
 
 namespace {
 constexpr uint64_t kDsi0 = 0xae94000, kDsiBytes = 0x400;
@@ -51,7 +55,7 @@ constexpr uint32_t kShift = 4;   // DSI 6G: documented offset + 4
 constexpr uint32_t kCtrl = 0x000, kStatus0 = 0x004, kCmdDmaCtrl = 0x038, kDmaBase = 0x044, kDmaLen = 0x048, kTrigCtrl = 0x080, kTrigDma = 0x08c,
     kIntrCtrl = 0x10c, kClkCtrl = 0x118;
 constexpr uint32_t kDmaLowPower = 1u << 26, kDmaFromMemory = 1u << 28, kDmaDone = 1u << 0, kTriggerSw = 4;
-constexpr uint32_t kMaxLevel = 0x7ff, kMinOn = 16, kStepMs = 16, kDoneWaitUs = 20000, kPollUs = 100;
+constexpr uint32_t kMaxLevel = 0x7ff, kMinOn = 16, kStepMs = 16, kDoneWaitUs = 20000, kPollUs = 100, kMaxNits = 600;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gDsi;
@@ -124,6 +128,18 @@ bool setPanelLevel(uint32_t level) {
 
 class X910Backlight : public IOService {
     OSDeclareDefaultStructors(X910Backlight)
+    void noteKeys(OSDictionary *dictionary) {
+        native_backlight_calls = native_backlight_calls + 1;
+        OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+        if (!it) return;
+        while (const OSSymbol *key = OSDynamicCast(OSSymbol, it->getNextObject())) {
+            const size_t used = strnlen(native_backlight_keys, sizeof native_backlight_keys), n = strlen(key->getCStringNoCopy());
+            if (used + n + 2 >= sizeof native_backlight_keys) break;
+            native_backlight_keys[used] = ' ';
+            memcpy(native_backlight_keys + used + 1, key->getCStringNoCopy(), n + 1);
+        }
+        it->release();
+    }
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *request = nullptr;
     uint32_t level = 0, from = 0, to = 0;
@@ -210,7 +226,21 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
+        // bl3: every call is counted and its first keys kept (native_backlight_keys, BootLog "L keys" row): bl2 published the service as
+        // AppleARMBacklight and nothing ever set brightness in 8 min, so what CoreBrightness sends, if anything, has to be seen first.
+        noteKeys(dictionary);
         OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
+        // topaz (sources/ios-topaz 0105): CoreBrightness also sets brightness-nits (16.16 or plain nits) on the backlight service; taken
+        // as a level over kMaxNits.
+        OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
+        if (!brightness && nits) {
+            uint64_t v = nits->unsigned64BitValue();
+            if (v >= 0x10000) v >>= 16;
+            if (v > kMaxNits) v = kMaxNits;
+            OSNumber *level = OSNumber::withNumber(v * kMaxLevel / kMaxNits, 32);
+            if (level) {dictionary->setObject("brightness", level); level->release();}
+            brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
+        }
         if (!brightness) return kIOReturnSuccess;
         OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
         const int32_t requested = (int32_t)brightness->unsigned32BitValue();
