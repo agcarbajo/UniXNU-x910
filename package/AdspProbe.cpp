@@ -442,11 +442,22 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
             done += n;
         }
         if (!rc && s.memory_size > s.file_size) {
-            x910_adsp_step[0] = 8; __asm__ volatile("dsb sy" ::: "memory");
-            volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(to + s.file_size);
-            const size_t words = (size_t)(s.memory_size - s.file_size) / 4;
-            for (size_t k = 0; k < words; ++k) dst[k] = 0;
-            for (size_t k = words * 4; k < (size_t)(s.memory_size - s.file_size); ++k) (to + s.file_size)[k] = 0;
+            // adsp11: adsp10 copied all 22 segments and then never came back from this zero fill of the last one (the thread alone
+            // stalled; the rest of the kernel ran on): the fill is byte-aligned first, done in word stores from a 4-byte boundary,
+            // and reports every MiB (msgbuf) so the stalling offset is known.
+            const uint64_t fill = s.memory_size - s.file_size;
+            printf("x910-adsp: pas %u segment %u zero fill %llu bytes at %llx\n", x910_adsp_step[1], i, (unsigned long long)fill, (unsigned long long)(at + s.file_size));
+            x910_adsp_step[0] = 8; x910_adsp_step[5] = 0; __asm__ volatile("dsb sy" ::: "memory");
+            uint8_t *start = to + s.file_size;
+            uint64_t k = 0;
+            while (k < fill && ((uintptr_t)(start + k) & 3)) {start[k] = 0; ++k;}
+            volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(start + k);
+            for (; k + 4 <= fill; k += 4) {
+                *dst++ = 0;
+                if ((k & ((1u << 20) - 1)) == 0 && k) {x910_adsp_step[5] = (uint32_t)k; __asm__ volatile("dsb sy" ::: "memory"); printf("x910-adsp: zero fill %llu\n", (unsigned long long)k);}
+            }
+            for (; k < fill; ++k) start[k] = 0;
+            printf("x910-adsp: pas %u segment %u zero fill done\n", x910_adsp_step[1], i);
         }
         x910_adsp_step[0] = 4; x910_adsp_step[6] = x910_adsp_step[6] + 1;
     }
