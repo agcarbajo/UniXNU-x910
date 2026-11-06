@@ -611,9 +611,14 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
     const unsigned count = chosen ? 1 : 3;
     if (chosen) sources[0] = chosen;
     int rc = 0;
+    // X910 (adsp10): x910-adsp-delay=N waits N seconds before the first try (adsp7/8/9 froze ~65-73 s after boot, when the Data volume
+    // starts and the owner addon's 6223 files are being written: the firmware read then competes with that on the UFS fork).
+    unsigned delay = 0;
+    if (PE_parse_boot_argn("x910-adsp-delay", &delay, sizeof delay) && delay) {printf("x910-adsp: waiting %u s before the firmware\n", delay); IOSleep(delay * 1000);}
     for (unsigned i = 0;; ++i) {
         int first = 0;
         for (unsigned s = 0; s < count; ++s) {
+            printf("x910-adsp: open %s (try %u)\n", sources[s], i);
             rc = openPair(dtb, adsp, sources[s], path, size);
             if (!rc) return 0;
             if (!s) first = rc;
