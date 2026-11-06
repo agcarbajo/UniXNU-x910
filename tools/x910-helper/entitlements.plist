@@ -10,4 +10,7 @@
 <key>com.apple.private.hid.manager.client</key><true/>
 <key>com.apple.private.hid.client.event-filter</key><true/>
 <key>com.apple.backboardd.setDeviceOrientation</key><true/>
+<key>com.apple.private.logging.stream</key><true/>
+<key>com.apple.private.logging.diagnostic</key><true/>
+<key>com.apple.private.logging.admin</key><true/>
 </dict></plist>

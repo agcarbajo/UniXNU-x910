@@ -13,6 +13,7 @@
 //   bksset <0..1>             BKSDisplayBrightnessSet, as the Control Center slider does
 //   bkswatch <s> [forward]    poll BKSDisplayBrightnessGetCurrent for <s> seconds, report changes; with 'forward', set the panel level too
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
+//   oslog <s> <names> [flags] [max]  live unified-log lines of the processes named (comma list, image name contains), flags hex (0x100)
 //   orient <n>                BKSHIDServicesSetDeviceOrientationForAutomation(n): 1 portrait, 3/4 landscape (rot1)
 //   alive <name>              report the pids whose process name starts with <name> (16 characters), or none
 //   log <text>                a line in the report
@@ -44,8 +45,10 @@ static void report(NSString *format, ...) {
     NSString *text = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
     NSString *line = [NSString stringWithFormat:@"X910HELPER %.1f %@\n", [[NSDate date] timeIntervalSince1970], text];
-    [gReport writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-    [gReport synchronizeFile];
+    @synchronized (gReport) {   // log1: the log stream reports from its own queue
+        [gReport writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [gReport synchronizeFile];
+    }
 }
 
 static id workspace(void) {
@@ -125,6 +128,56 @@ static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
 }
 
 #include <sys/sysctl.h>
+
+// log1: live unified-log lines through libsystem_trace's private activity stream (the SPI lldb's DarwinLog uses: ActivityStreamSPI.h),
+// for the processes whose image path contains one of the comma-separated names, for <s> seconds, at most <max> lines. Entry layout:
+// type (u32), pid, proc_id (u64), proc_imageuuid, proc_imagepath (pointers), activity_id, parent_id (u64), then the message union at
+// +48. Types 0x400/0x480 are log messages; os_log_copy_formatted_message renders one.
+typedef void *XStream;
+typedef bool (^XStreamBlock)(void *entry, int error);
+static void oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most, bool background) {
+    dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);   // the SPI lives there on 27
+    XStream (*forPid)(pid_t, uint32_t, XStreamBlock) = (XStream (*)(pid_t, uint32_t, XStreamBlock))dlsym(RTLD_DEFAULT, "os_activity_stream_for_pid");
+    void (*resume)(XStream) = (void (*)(XStream))dlsym(RTLD_DEFAULT, "os_activity_stream_resume");
+    void (*cancel)(XStream) = (void (*)(XStream))dlsym(RTLD_DEFAULT, "os_activity_stream_cancel");
+    char *(*format)(void *) = (char *(*)(void *))dlsym(RTLD_DEFAULT, "os_log_copy_formatted_message");
+    if (!forPid || !resume || !cancel || !format) { report(@"oslog: symbols missing %p %p %p %p", forPid, resume, cancel, format); return; }
+    NSArray<NSString *> *want = [names componentsSeparatedByString:@","];
+    __block int lines = 0, seen = 0;
+    XStream stream = forPid(-1, flags, ^bool(void *entry, int error) {
+        if (error || !entry) return true;
+        const uint32_t type = *(const uint32_t *)entry;
+        if (type != 0x400 && type != 0x480) return true;
+        seen++;
+        const char *path = *(const char *const *)((const char *)entry + 24);
+        if (seen <= 2) report(@"oslog entry type %x pid %d path %p", type, *(const int32_t *)((const char *)entry + 4), path);
+        if ((uintptr_t)path < 0x100000000ull || (uintptr_t)path > 0x7fffffffffffull) return true;   // not the expected layout
+        NSString *image = [@(path) lastPathComponent];
+        bool match = false;
+        for (NSString *n in want) if (n.length && [image containsString:n]) { match = true; break; }
+        if (!match || lines >= most) return true;
+        char *message = format((char *)entry + 48);
+        if (message) {
+            NSString *text = @(message);
+            if (text.length > 300) text = [text substringToIndex:300];
+            report(@"log %@[%d]: %@", image, *(const int32_t *)((const char *)entry + 4), text);
+            free(message); lines++;
+        }
+        return true;
+    });
+    if (!stream) { report(@"oslog: no stream (flags %x)", flags); return; }
+    resume(stream);
+    if (background) {   // oslogbg: the script goes on; the stream ends by itself after <s> seconds
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+            cancel(stream);
+            report(@"oslogbg %u s %@ flags %x: %d lines of %d messages", seconds, names, flags, lines, seen);
+        });
+        return;
+    }
+    sleep(seconds);
+    cancel(stream);
+    report(@"oslog %u s %@ flags %x: %d lines of %d messages", seconds, names, flags, lines, seen);
+}
 
 // apps1 sweep: whether a process whose short name (p_comm, 16 characters) starts with <name> is running, e.g. after open-fbs, so a
 // launch that dies at once is told from one that stays.
@@ -296,6 +349,11 @@ int main(void) {
             } else if ([cmd isEqualToString:@"bkswatch"] && w.count > 1) { bksWatch((unsigned)[w[1] intValue], w.count > 2);
             } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
             } else if ([cmd isEqualToString:@"alive"] && w.count > 1) { alive(w[1]);
+            } else if (([cmd isEqualToString:@"oslog"] || [cmd isEqualToString:@"oslogbg"]) && w.count > 2) {
+                unsigned flags = 0x100; int most = 300;
+                if (w.count > 3) flags = (unsigned)strtoul(w[3].UTF8String, NULL, 16);
+                if (w.count > 4) most = [w[4] intValue];
+                oslogFor((unsigned)[w[1] intValue], w[2], flags, most, [cmd isEqualToString:@"oslogbg"]);
             } else if ([cmd isEqualToString:@"orient"] && w.count > 1) {
                 // rot1: backboardd's automation SPI (entitlement com.apple.backboardd.setDeviceOrientation): device orientation 1 portrait,
                 // 3 landscapeLeft (home on the right), 4 landscapeRight. With CA_MAIN_DISPLAY_ORIENTATION=1 on backboardd the display is
