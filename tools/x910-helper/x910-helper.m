@@ -205,7 +205,7 @@ int main(void) {
             NSArray<NSString *> *w = [line componentsSeparatedByString:@" "];
             NSString *cmd = w[0];
             if ([cmd isEqualToString:@"sleep"] && w.count > 1) { sleep((unsigned)[w[1] intValue]); }
-            else if ([cmd isEqualToString:@"log"]) { report(@"%@", [line substringFromIndex:4]); }
+            else if ([cmd isEqualToString:@"log"]) { report(@"%@", [line substringFromIndex:4]); if ([line isEqualToString:@"log end"]) break; }   // bl4: a rewritten script kept the old file's tail
             else if ([cmd isEqualToString:@"open-app"] && w.count > 1) {
                 id ws = workspace();
                 BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openApplicationWithBundleID:) withObject:w[1]] : NO;
