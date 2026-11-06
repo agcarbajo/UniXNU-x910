@@ -1767,8 +1767,10 @@ static const struct {const char *prefix; uint8_t group;} log_tags[] = {
   {"gpu dcvs", LogPower}, {"gpu", LogGpu}, {"ring", LogGpu}, {"ib]", LogGpu}, {"fence", LogGpu}, {"metal", LogGpu}, {"mfb", LogGpu},
   {"bo ", LogGpu}, {"vm ", LogGpu}, {"import", LogGpu}, {"walk", LogGpu}, {"coherence", LogGpu},
   {"display", LogDisplay}, {"direct scanout", LogDisplay}, {"scanout", LogDisplay}, {"dpu", LogDisplay}, {"swap", LogDisplay},
-  {"wifi", LogWifi}, {"qrtr", LogWifi},
-  {"audio", LogAudio}, {"mic", LogAudio}, {"amps", LogAudio}, {"adsp", LogAudio},
+  {"wifi", LogWifi},
+  // X910 audio1: the IPC router/locator row belongs to the audio DSP bring-up here (log-wifi floods the page); [amp]/[amp2] are the
+  // CS35L45 rows (X910Speakers.cpp).
+  {"audio", LogAudio}, {"mic", LogAudio}, {"amp", LogAudio}, {"adsp", LogAudio}, {"qrtr", LogAudio},
   {"touch", LogInput}, {"hid", LogInput},
   {"battery", LogPower}, {"charger", LogPower}, {"clocks", LogPower}, {"cpu", LogPower},
 };
