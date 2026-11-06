@@ -59,7 +59,8 @@ void dpuThread(void *, wait_result_t) {
         unsigned every = 0;
         if (PE_parse_boot_argn("x910-dpu-autorefresh", &every, sizeof every) && every >= 1 && every <= 3) {
             native_dpu_more[37] = rd(kIntf[0] + kAutorefresh);
-            if ((native_dpu_more[37] & 0x80000000U) && rd(kIntf[0] + kTearCheck)) {
+            // hz2: native_legacy_refresh_hz() below may already have switched it at display start; then nothing to do here.
+            if ((native_dpu_more[37] & 0x80000000U) && rd(kIntf[0] + kTearCheck) && native_dpu_more[37] != (0x80000000U | every)) {
                 mdp[(kIntf[0] + kAutorefresh) / 4] = 0;
                 __asm__ volatile("dsb sy" ::: "memory");
                 IOSleep(20);
@@ -128,6 +129,40 @@ void dpuThread(void *, wait_result_t) {
     map->release();
 }
 }  // namespace
+
+// hz2: the base display driver asks this once, at start (startVsync, before registerService publishes IOMFBDisplayRefresh): the
+// strong definition replaces NativeLegacyDisplay.cpp's weak one. With x910-dpu-autorefresh=n it switches the command-mode panel's
+// autorefresh to every n TE pulses right then (launch1: the panel stayed at 60 Hz until the probe thread's 150 s mark), and it never
+// reports more than the panel refreshes (a failed switch answers 60, not a 120/60 mismatch).
+extern "C" unsigned native_legacy_refresh_hz(void) {
+    static unsigned answer;
+    if (answer) return answer;
+    unsigned hz = 0;
+    PE_parse_boot_argn("sheng-vsync", &hz, sizeof hz);
+    if (hz <= 60) return answer = hz;
+    unsigned every = 0;
+    PE_parse_boot_argn("x910-dpu-autorefresh", &every, sizeof every);
+    IODeviceMemory *memory = IODeviceMemory::withRange(kMdp, kMdpBytes);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    if (!map) return answer = 60;
+    volatile uint32_t *mdp = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    const uint32_t ar = kIntf[0] + kAutorefresh, te = kIntf[0] + kTearCheck;
+    uint32_t now = mdp[ar / 4];
+    if (every >= 1 && every <= 3 && (now & 0x80000000U) && mdp[te / 4] && now != (0x80000000U | every)) {
+        native_dpu_more[37] = now;
+        mdp[ar / 4] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+        IOSleep(20);
+        mdp[ar / 4] = 0x80000000U | every;
+        __asm__ volatile("dsb sy" ::: "memory");
+        now = mdp[ar / 4];
+        native_dpu_more[38] = now;
+    }
+    map->release();
+    const unsigned pulses = (now & 0x80000000U) ? (now & 0xffff) : 0, panel = (pulses >= 1 && pulses <= 3) ? 120 / pulses : 60;
+    return answer = hz < panel ? hz : panel;
+}
 
 extern "C" void sheng_dpu_probe(void) {
     // hz1: the 120 Hz switch (x910-dpu-autorefresh) used to run only with sheng-dpu, and menus that dropped sheng-dpu for bytes left
