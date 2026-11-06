@@ -301,9 +301,40 @@ struct Image {  // plain data, zero at start: the two live in static storage (a 
     IOBufferMemoryDescriptor *meta;
 };
 Image gDtbImage, gAdspImage;
-int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sheng_fw_read(context, offset, to, length);}
+// X910 (adsp10): x910-adsp-prefetch=1 reads the whole main image into kernel memory right after it opens (adsp7/adsp8: the board froze
+// at the moment the Data disk started, with the UFS log dead, whether the segments were copied before or after the PAS calls; this
+// separates reading the file from writing the carveout), then waits 20 s before the PAS calls; every copy reads from that memory. The
+// steps are also printed (msgbuf survives a stall of the UFS log).
+struct Prefetch {uint8_t *data; uint64_t size;};
+Prefetch gPrefetch;
+int fileRead(void *context, uint64_t offset, void *to, size_t length) {
+    if (context == &gPrefetch) {
+        if (!gPrefetch.data || offset > gPrefetch.size || length > gPrefetch.size - offset) return -1;
+        memcpy(to, gPrefetch.data + offset, length);
+        return 0;
+    }
+    return sheng_fw_read(context, offset, to, length);
+}
+int prefetchImage(Image &image) {
+    if (image.size > (64u << 20)) return -27;
+    gPrefetch.data = static_cast<uint8_t *>(IOMallocData((vm_size_t)image.size));
+    if (!gPrefetch.data) return -12;
+    gPrefetch.size = image.size;
+    printf("x910-adsp: prefetch %llu bytes\n", (unsigned long long)image.size);
+    for (uint64_t done = 0; done < image.size;) {
+        const size_t n = image.size - done < (1u << 20) ? (size_t)(image.size - done) : (1u << 20);
+        if (sheng_fw_read(image.file, done, gPrefetch.data + done, n)) {printf("x910-adsp: prefetch read failed at %llu\n", (unsigned long long)done); return -5;}
+        done += n;
+        if ((done & ((4u << 20) - 1)) == 0 || done == image.size) printf("x910-adsp: prefetch %llu\n", (unsigned long long)done);
+    }
+    sheng_fw_close(image.file);
+    image.file = &gPrefetch;
+    printf("x910-adsp: prefetch done, waiting 20 s\n");
+    IOSleep(20000);
+    return 0;
+}
 void release(Image &image) {
-    if (image.file) sheng_fw_close(image.file);
+    if (image.file && image.file != &gPrefetch) sheng_fw_close(image.file);
     if (image.meta) image.meta->release();
     image.file = nullptr; image.meta = nullptr;
 }
@@ -342,7 +373,9 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     cleanToPoc(va, bytes);
     const uint64_t phys = image.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
     x910_adsp_step[0] = 1; x910_adsp_step[1] = pas; x910_adsp_step[7] = (uint32_t)qcom_mdt_span(&image.mdt); __asm__ volatile("dsb sy" ::: "memory");
+    printf("x910-adsp: pas %u init image\n", pas);
     if (!scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pas, phys, 0))) return -1;
+    printf("x910-adsp: pas %u init image ok\n", pas);
     x910_adsp_step[0] = 2;
     unsigned after = 0;
     PE_parse_boot_argn("x910-adsp-after", &after, sizeof after);
@@ -350,6 +383,7 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (image.mdt.relocatable &&
         !scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pas, base, qcom_mdt_span(&image.mdt))))
         return -2;
+    printf("x910-adsp: pas %u mem setup ok\n", pas);
     if (after && pas == kPasAdsp) touchCarveout(base, 24);
     return 0;
 }
@@ -391,7 +425,8 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
         x910_adsp_step[5] = (uint32_t)s.memory_size; __asm__ volatile("dsb sy" ::: "memory");
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
-            if (sheng_fw_read(image.file, s.file_offset + done, bounce, n)) {rc = -5; break;}
+            if (fileRead(image.file, s.file_offset + done, bounce, n)) {rc = -5; break;}
+            if (done == 0) printf("x910-adsp: pas %u segment %u copy %llu bytes at %llx\n", x910_adsp_step[1], i, (unsigned long long)s.file_size, (unsigned long long)at);
             x910_adsp_step[0] = 6; x910_adsp_step[5] = (uint32_t)done; __asm__ volatile("dsb sy" ::: "memory");
             // X910 (adsp7): word stores only (adsp6: the kernel's memcpy into the carveout stalled the board at its first chunk, while a
             // single word store there went through), with a marker every 64 KiB.
@@ -565,6 +600,9 @@ int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t siz
     if (rc) return rc;
     snprintf(path, size, modem ? "%sadsp" : "%s/adsp.mbn", source);
     if ((rc = openImage(adsp, path))) release(dtb);
+    unsigned prefetch = 0;
+    PE_parse_boot_argn("x910-adsp-prefetch", &prefetch, sizeof prefetch);
+    if (!rc && prefetch == 1 && (rc = prefetchImage(adsp))) {release(adsp); release(dtb);}
     return rc;
 }
 int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen) {
@@ -660,6 +698,7 @@ bool start() {
     stage(StLoaded);
     const uint64_t began = mach_absolute_time();
     x910_adsp_step[0] = 5; x910_adsp_step[1] = kPasAdsp; __asm__ volatile("dsb sy" ::: "memory");
+    printf("x910-adsp: pas %u auth and reset\n", kPasAdsp);
     if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0))) {
         fail(StStarted, -3); shutdownDsp(true, false); vote(0, 0); release(dtb); release(adsp); return false;
     }
