@@ -353,6 +353,23 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (after && pas == kPasAdsp) touchCarveout(base, 24);
     return 0;
 }
+// X910 (adsp8): x910-adsp-poke=4 walks the first `pages` 4 KiB pages of the premapped ADSP carveout before the main image's PAS calls
+// (5: after them), inverting and restoring one word per page, with the page index in x910_adsp_step[3] and marker 30/31: the page the
+// board stalls on, if any, says whether it is the region, the amount written or the PAS state that matters (adsp7: the word-store copy
+// of the first 0x1aa8-byte segment stalled like the memcpy, while the DTB carveout takes the same copy routine).
+void walkCarveout(uint32_t pages, uint32_t marker) {
+    volatile uint32_t *w = const_cast<volatile uint32_t *>(reinterpret_cast<volatile const uint32_t *>(gPremapped[1].va));
+    if (!w) return;
+    for (uint32_t i = 0; i < pages; ++i) {
+        x910_adsp_step[0] = marker; x910_adsp_step[3] = i; __asm__ volatile("dsb sy" ::: "memory");
+        volatile uint32_t *word = w + i * 1024;
+        const uint32_t value = *word;
+        *word = ~value; __asm__ volatile("dsb sy" ::: "memory");
+        *word = value; __asm__ volatile("dsb sy" ::: "memory");
+        if ((i & 15) == 15) IOSleep(20);
+    }
+    x910_adsp_step[0] = marker + 1; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(500);
+}
 // X910 (adsp6): the carveouts are mapped once, before any PAS call, as Linux maps its memory-region at probe (adsp5: the first new
 // mapping or access after PAS init of the main image stalled a CPU).
 Window gPremapped[2];
@@ -627,7 +644,17 @@ bool start() {
         fail(StDtb, rc); vote(0, 0); release(dtb); release(adsp); return false;
     }
     stage(StDtb);
-    if ((rc = authenticateHeader(adsp, kPasAdsp, kAdspBase)) || (rc = loadSegments(adsp, kAdspBase, kAdspSize))) {
+    unsigned poke = 0, order = 0;
+    PE_parse_boot_argn("x910-adsp-poke", &poke, sizeof poke);
+    PE_parse_boot_argn("x910-adsp-order", &order, sizeof order);
+    if (poke == 4) walkCarveout(256, 30);
+    // adsp8: x910-adsp-order=1 copies the main image's segments BEFORE its PAS init/mem setup (PAS_INIT_IMAGE only authenticates the
+    // metadata; AUTH_AND_RESET hashes the segments in place), so a copy stall after the PAS calls would be the PAS state, not the copy.
+    if (order == 1) rc = loadSegments(adsp, kAdspBase, kAdspSize);
+    if (!rc) rc = authenticateHeader(adsp, kPasAdsp, kAdspBase);
+    if (!rc && poke == 5) walkCarveout(256, 30);
+    if (!rc && order != 1) rc = loadSegments(adsp, kAdspBase, kAdspSize);
+    if (rc) {
         fail(StLoaded, rc); shutdownDsp(true, false); vote(0, 0); release(dtb); release(adsp); return false;
     }
     stage(StLoaded);
