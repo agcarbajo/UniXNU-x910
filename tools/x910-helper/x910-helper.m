@@ -5,6 +5,7 @@
 //   open-app <bundle id>      LSApplicationWorkspace openApplicationWithBundleID: (as a Home Screen tap would)
 //   open-url <url>            LSApplicationWorkspace openURL: (Safari for http/https)
 //   tap <x> <y>               a finger down/up at normalized screen coordinates (0..1, landscape as shown)
+//   press <x> <y> <ms>        a finger held for <ms> milliseconds (long press)
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
 //   log <text>                a line in the report
 // Touches are dispatched into the HID event system (IOHIDEventSystemClient of the admin type: entitlement
@@ -89,6 +90,12 @@ static void tap(float x, float y) {
     finger(x, y, true, false); usleep(60000); finger(x, y, false, false);
     report(@"tap %.3f %.3f (events %u)", x, y, gTouchCount);
 }
+static void press(float x, float y, unsigned ms) {
+    finger(x, y, true, false);
+    for (unsigned held = 0; held < ms; held += 50) {usleep(50000); finger(x, y, true, true);}
+    finger(x, y, false, false);
+    report(@"press %.3f %.3f %u ms (events %u)", x, y, ms, gTouchCount);
+}
 static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
     const unsigned steps = ms / 6 + 1;
     finger(x1, y1, true, false);
@@ -159,6 +166,9 @@ int main(void) {
             } else if ([cmd isEqualToString:@"tap"] && w.count > 2) {
                 if (!hid) hid = loadHid();
                 if (hid) tap([w[1] floatValue], [w[2] floatValue]);
+            } else if ([cmd isEqualToString:@"press"] && w.count > 3) {
+                if (!hid) hid = loadHid();
+                if (hid) press([w[1] floatValue], [w[2] floatValue], (unsigned)[w[3] intValue]);
             } else if ([cmd isEqualToString:@"swipe"] && w.count > 5) {
                 if (!hid) hid = loadHid();
                 if (hid) swipe([w[1] floatValue], [w[2] floatValue], [w[3] floatValue], [w[4] floatValue], (unsigned)[w[5] intValue]);

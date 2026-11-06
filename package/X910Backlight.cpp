@@ -242,8 +242,8 @@ extern "C" void sheng_backlight_probe(void) {
     native_backlight_stats[7] = (int32_t)rd(kCmdDmaCtrl); native_backlight_stats[8] = (int32_t)rd(kIntrCtrl);
     native_backlight_stats[14] = (int32_t)rd(kClkCtrl);
     if (!(rd(kCtrl) & 1)) {fail(2, -5); return;}   // DSI_EN off: the link is not running
-    gBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapInhibitCache,
-                                                               4096, 0x00000000fffff000ull);
+    gBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous | (IOOptionBits)kIOMapInhibitCache, 4096, 0x00000000fffff000ull);
     gPacket = gBuffer ? static_cast<uint8_t *>(gBuffer->getBytesNoCopy()) : nullptr;
     gPacketPhys = gBuffer ? gBuffer->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0;
     native_backlight_stats[12] = (int32_t)(uint32_t)gPacketPhys;
