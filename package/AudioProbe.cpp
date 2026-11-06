@@ -322,6 +322,19 @@ uint64_t x910LowBuffer() {
     }
     return base && bytes >= 0x40000 ? base + 0x30000 : 0;
 }
+// X910 audio2: the low buffer comes out as Device memory here (audio1: the UFS driver maps the same 256 KiB as Device first, and the
+// write-combined request is not honoured), where bzero's DC ZVA, memcpy's paired and unaligned stores and vectorised loads take
+// alignment faults (audio1: kernel data abort in bzero from audioThread, ESR 0x96000061). It is touched only through volatile
+// pointers: aligned 32-bit stores, 16-bit loads.
+void lowZero(void *dst, size_t bytes) {
+    volatile uint32_t *d = static_cast<volatile uint32_t *>(dst);
+    for (size_t i = 0; i < bytes / 4; ++i) d[i] = 0;
+}
+void lowCopy(void *dst, const void *src, size_t bytes) {
+    volatile uint32_t *d = static_cast<volatile uint32_t *>(dst);
+    const volatile uint32_t *s = static_cast<const volatile uint32_t *>(src);
+    for (size_t i = 0; i < bytes / 4; ++i) d[i] = s[i];
+}
 bool setupBuffer() {
     uint64_t pa = x910LowBuffer();
     if (!pa) return false;
@@ -331,7 +344,7 @@ bool setupBuffer() {
     gAudio.dspAddr = pa | 1ull << 32;
     gAudio.bufferVa = reinterpret_cast<uint8_t *>(gAudio.low.va);
     native_audio_pa = gAudio.bufferPa;
-    memset(gAudio.bufferVa, 0, kBufferBytes);
+    lowZero(gAudio.bufferVa, kBufferBytes);
     return true;
 }
 
@@ -502,9 +515,9 @@ bool setupShared() {
 // [audio-service] peak=: the largest sample magnitude the plug-in's playback (low half) and capture (high half) carried; the boot's test
 // tone is not counted.
 extern "C" volatile int32_t native_audio_service[8];
-void notePeak(const int16_t *p, uint32_t count, unsigned shift) {
+void notePeak(const volatile int16_t *p, uint32_t count, unsigned shift) {
     int32_t peak = 0;
-    for (uint32_t i = 0; i < count; ++i) {const int32_t v = p[i] < 0 ? -p[i] : p[i]; if (v > peak) peak = v;}
+    for (uint32_t i = 0; i < count; ++i) {const int32_t x = p[i], v = x < 0 ? -x : x; if (v > peak) peak = v;}
     if (peak > 0x7fff) peak = 0x7fff;
     const uint32_t now = (uint32_t)native_audio_service[7], mine = (now >> shift) & 0xffffu;
     if ((uint32_t)peak > mine) native_audio_service[7] = (int32_t)((now & ~(0xffffu << shift)) | (uint32_t)peak << shift);
@@ -563,10 +576,10 @@ void syncCapture() {
 bool submit(uint64_t n) {
     uint8_t b[GPR_MAX_PACKET];
     const uint32_t slot = (uint32_t)(n % kSlots);
-    int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * kPeriodBytes);
+    volatile int16_t *dst = reinterpret_cast<volatile int16_t *>(gAudio.bufferVa + slot * kPeriodBytes);
     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames), head = kRingFrames - at < kPeriodFrames ? kRingFrames - at : kPeriodFrames;
-    memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
-    if (head < kPeriodFrames) memcpy(dst + head * kChannels, gAudio.out, (kPeriodFrames - head) * kChannels * 2);
+    lowCopy(const_cast<int16_t *>(dst), gAudio.out + at * kChannels, head * kChannels * 2);
+    if (head < kPeriodFrames) lowCopy(const_cast<int16_t *>(dst + head * kChannels), gAudio.out, (kPeriodFrames - head) * kChannels * 2);
     if (!gAudio.tone) {
         memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
         if (head < kPeriodFrames) memset(gAudio.out, 0, (kPeriodFrames - head) * kChannels * 2);
@@ -590,7 +603,7 @@ bool submit(uint64_t n) {
         }
         notePeak(dst, kPeriodFrames * kChannels, 0);
     }
-    cacheClean(dst, kPeriodBytes);
+    cacheClean(const_cast<int16_t *>(dst), kPeriodBytes);
     if (!send(b, ar_write(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes))) return false;
     native_audio_stats[4] = native_audio_stats[4] + 1;
     gAudio.inFlight++;
@@ -689,7 +702,7 @@ void captured(const ArAnswer &a) {
     if (gAudio.capInFlight) gAudio.capInFlight--;
     const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
     const uint32_t offset = a.offset < kCapBytes ? a.offset & ~1u : 0, bytes = a.data_bytes < kCapBytes - offset ? a.data_bytes : kCapBytes - offset;
-    const int16_t *src = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes + offset);
+    const volatile int16_t *src = reinterpret_cast<const volatile int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes + offset);
     const uint32_t count = bytes / 2;
     syncCapture();
     const uint64_t t = gAudio.capPos;
@@ -963,10 +976,10 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
         if (a.opcode == AR_OP_READ_DONE) {
             native_mic_capture[1] = (int32_t)a.status;
             const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
-            const int16_t *p = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
+            const volatile int16_t *p = reinterpret_cast<const volatile int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
             const uint32_t count = (a.data_bytes ? a.data_bytes : kCapBytes) / 2;
             for (uint32_t i = 0; i < count && i < kPeriodFrames; ++i) {
-                const int32_t v = p[i] < 0 ? -p[i] : p[i];
+                const int32_t x = p[i], v = x < 0 ? -x : x;
                 sum += (uint32_t)v; ++samples;
                 if (v > peak) peak = v;
                 if (v) ++nonzero;

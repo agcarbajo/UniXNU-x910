@@ -202,6 +202,26 @@ class X910Backlight : public IOService {
         __atomic_store_n(&gImpersonating, true, __ATOMIC_RELEASE);
         return true;
     }
+    // bl8: CoreBrightness's CBBacklightNode reads the backlight configuration (DBVMax/DBVMin, the nits and marketing tables, ...) from
+    // the service and its IOService parents (CBIORegistryReader, options 3); the real AppleARMBacklight sits on the /backlight nub, this
+    // service on the platform expert, so the node's properties (OSData, as the nub shows them) are copied onto it. CoreBrightness RE,
+    // docs/ipados27-x910-plan.md. Counted in native_backlight_stats[15].
+    void copyNodeProperties() {
+        IORegistryEntry *node = IORegistryEntry::fromPath("/backlight", IORegistryEntry::getPlane("IODeviceTree"));
+        if (!node) {native_backlight_stats[15] = -1; return;}
+        OSDictionary *props = node->dictionaryWithProperties();
+        OSCollectionIterator *it = props ? OSCollectionIterator::withCollection(props) : nullptr;
+        int32_t copied = 0;
+        while (it) {
+            const OSSymbol *key = OSDynamicCast(OSSymbol, it->getNextObject());
+            if (!key) break;
+            if (key->isEqualTo("name") || key->isEqualTo("AAPL,phandle") || key->isEqualTo("device_type") || getProperty(key)) continue;
+            if (OSObject *value = props->getObject(key)) {setProperty(key, value); copied++;}
+        }
+        native_backlight_stats[15] = copied;
+        OSSafeReleaseNULL(it); OSSafeReleaseNULL(props);
+        node->release();
+    }
 public:
     bool startBacklight() {
         loop = IOWorkLoop::workLoop();
@@ -220,6 +240,7 @@ public:
         PE_parse_boot_argn("sheng-backlight-control", &control, sizeof control);
         if (control == 1 && impersonate()) {setProperty("NativeSandboxGrantProcess", "backboardd"); setProperty("backlight-control", true);}
         const bool impersonated = control == 1 && gAppleClass;
+        copyNodeProperties();
         publish(level);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
