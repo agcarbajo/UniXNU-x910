@@ -37,13 +37,13 @@ extern "C" {
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
 
 #define AR_SG_PLAY 0x4001u
-#define AR_SG_SPEAKER 0x4005u
+#define AR_SG_SPEAKER 0x4006u   /* X910: the SM8550-HDK topology's PRIMARY_MI2S_RX device sub-graph (Ubuntu port), sheng 0x4005 */
 #define AR_SG_CAPTURE 0x4003u
 #define AR_SG_MIC 0x4007u
 #define AR_IID_PLAY_SHMEM 0x6001u
 #define AR_IID_PLAY_DEC 0x6002u
 #define AR_IID_PLAY_CNV 0x6003u
-#define AR_IID_SPEAKER_I2S 0x6051u
+#define AR_IID_SPEAKER_I2S 0x6061u   /* X910: HDK device16.i2s_rx1, sheng 0x6051 */
 #define AR_IID_MIC_DMA 0x6070u
 #define AR_IID_CAP_CNV 0x6022u
 #define AR_IID_CAP_ENC 0x6023u

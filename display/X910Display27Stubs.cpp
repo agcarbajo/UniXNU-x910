@@ -7,10 +7,10 @@
 //  wifi1: sheng_wifi_probe is sheng's WifiProbe.cpp now.
 //  audio1: sheng_adsp_probe is sheng's AdspProbe.cpp (X910 carveout).
 //  battery1: sheng_battery_probe is package/X910Battery.cpp (SM5714 over the I2C master hub).
+//  audio1: sheng_audio_probe is package/AudioProbe.cpp (X910 adaptation).
 //  bl1: sheng_backlight_probe is package/X910Backlight.cpp (DCS 0x51 over the DSI command DMA).
 //  (GPU power and the Adreno fence/trace symbols now come from GpuPowerProbe and Adreno740: CONFIG_XNU_NATIVE_ADRENO=y.)
 #include <IOKit/IOLib.h>
 #include <stdint.h>
 extern "C" {
-void sheng_audio_probe(void) {}
 }

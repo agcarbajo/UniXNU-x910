@@ -128,7 +128,7 @@ int runSteps(uint8_t address, const Step *steps, unsigned count, int64_t *reads,
         case OpRead: {
             const int64_t v = readReg(address, s.reg);
             if (v < 0) return -int(1 + i);
-            if (r < readCap) reads[r++] = v;
+            if (reads && r < readCap) reads[r++] = v;
             break;
         }
         case OpDelay: IOSleep(s.value); break;
@@ -143,13 +143,13 @@ int runSteps(uint8_t address, const Step *steps, unsigned count, int64_t *reads,
     return 0;
 }
 
-void ampThread(void *parameter, wait_result_t) {
-    const unsigned level = unsigned(uintptr_t(parameter));
-    thread_set_thread_name(current_thread(), "x910-amp");
-    x910_amp_diag[0] = 1;
-    IOSleep(25000);
-    Window gcc = {}, tlmm = {}, se = {};
-    if (!mapWindow(gcc, kGcc, 0x80000) || !mapWindow(tlmm, kTlmm, 0x100000)) {x910_amp_diag[0] = -1; unmap(gcc); unmap(tlmm); return;}
+// The whole bring-up at a given level (see the header), used by the probe thread and by the audio service (AudioProbe.cpp through
+// x910_speakers_setup). The windows stay mapped for the power and status calls. Returns the stage reached (x910_amp_diag[0]).
+Window gGcc, gTlmm, gSe;
+int bringUp(unsigned level) {
+    if (!gGcc.va && !mapWindow(gGcc, kGcc, 0x80000)) {x910_amp_diag[0] = -1; return -1;}
+    if (!gTlmm.va && !mapWindow(gTlmm, kTlmm, 0x100000)) {x910_amp_diag[0] = -1; return -1;}
+    Window &gcc = gGcc, &tlmm = gTlmm;
     auto g = [&](uint32_t offset) {return gcc.va[offset / 4];};
     auto pin = [&](unsigned n, unsigned reg) -> volatile uint32_t & {return tlmm.va[(n * 0x1000 + reg) / 4];};
     auto clocksOn = [&]() {return !(g(kS6Cbcr) & kClkOff) && !(g(kCoreCbcr) & kClkOff) && (!(g(kAhbCbcr) & kClkOff) || (g(kAhbCbcr) & 2u));};
@@ -160,9 +160,14 @@ void ampThread(void *parameter, wait_result_t) {
         x910_amp_diag[8] = int32_t(pin(kPower, 0) << 16 | (pin(kPower, 4) & 0xffff)); x910_amp_diag[9] = int32_t(pin(kReset, 0) << 16 | (pin(kReset, 4) & 0xffff));
     };
     record();
+    if (level >= 2) {
+        // amp1 (r29) found both I2C pins in plain GPIO mode (cfg 0x1: function 0, pull-down): the bus never moved. pinctrl-sm8550.c
+        // PINGROUP(8/9, i2chub0_se6, ...) = function 1; pull-up, 8 mA as Samsung's DTS (drive-strength 8): cfg = 1<<2 | 3<<6 | 3.
+        pin(kSda, 0) = (pin(kSda, 0) & ~0x1ffu) | (1u << 2) | (3u << 6) | 3u;
+        pin(kScl, 0) = (pin(kScl, 0) & ~0x1ffu) | (1u << 2) | (3u << 6) | 3u;
+        __builtin_arm_dsb(0xf);
+    }
     if (level >= 3) {
-        // I2C pins at 8 mA as Samsung's DTS (drive-strength 8; at 2 mA the first transfer timed out there): cfg bits 8:6 = 3.
-        pin(kSda, 0) = (pin(kSda, 0) & ~0x1c0u) | (3u << 6); pin(kScl, 0) = (pin(kScl, 0) & ~0x1c0u) | (3u << 6); __builtin_arm_dsb(0xf);
         // Power switch: output, high. Reset: output, low 2 ms, high (the Linux driver's probe sequence); 2 ms more before the first read.
         pin(kPower, 0) = (pin(kPower, 0) & ~0x3cu) | (1u << 9); pin(kPower, 4) = 2u; __builtin_arm_dsb(0xf);
         pin(kReset, 0) = (pin(kReset, 0) & ~0x3cu) | (1u << 9); pin(kReset, 4) = 0u; __builtin_arm_dsb(0xf);
@@ -177,21 +182,21 @@ void ampThread(void *parameter, wait_result_t) {
         for (int i = 0; i < 100 && !clocksOn(); ++i) IODelay(10);
         record();
     }
-    if (!clocksOn()) {x910_amp_diag[0] = -2; unmap(gcc); unmap(tlmm); return;}
+    if (!clocksOn()) {x910_amp_diag[0] = -2; return -2;}
     x910_amp_diag[0] = 2;
-    if (!mapWindow(se, kSe6, 0x4000)) {x910_amp_diag[0] = -3; unmap(gcc); unmap(tlmm); return;}
-    const GeniIo io = {seRead, seWrite, const_cast<uint32_t *>(se.va)};
+    if (!gSe.va && !mapWindow(gSe, kSe6, 0x4000)) {x910_amp_diag[0] = -3; return -3;}
+    const GeniIo io = {seRead, seWrite, const_cast<uint32_t *>(gSe.va)};
     auto seRecord = [&]() {x910_amp_diag[10] = int32_t(seRead(io.ctx, GENI_FW_REVISION)); x910_amp_diag[11] = int32_t(seRead(io.ctx, GENI_CLK_CFG));};
     seRecord();
     uint32_t config = 0;
     if (geni_i2c_prepare(&gI2c, &io, kAddresses[0], &config)) {
         const bool i2cFirmware = ((seRead(io.ctx, GENI_FW_REVISION) >> 8) & 0xff) == GENI_PROTO_I2C;
-        if (level < 2 || !i2cFirmware || (seRead(io.ctx, GENI_IF_DISABLE) & 1)) {x910_amp_diag[0] = -4; unmap(se); unmap(gcc); unmap(tlmm); return;}
+        if (level < 2 || !i2cFirmware || (seRead(io.ctx, GENI_IF_DISABLE) & 1)) {x910_amp_diag[0] = -4; return -4;}
         seWrite(io.ctx, 0x7c, 0);                              // SE_GENI_CLK_SEL: the 19.2 MHz source
         seWrite(io.ctx, GENI_CLK_CFG, (2u << 4) | 1u);         // divider 2, enabled
         seWrite(io.ctx, GENI_SCL_COUNTERS, (5u << 20) | (12u << 10) | 24u);   // 400 kHz
         seRecord();
-        if (geni_i2c_prepare(&gI2c, &io, kAddresses[0], &config)) {x910_amp_diag[0] = -5; unmap(se); unmap(gcc); unmap(tlmm); return;}
+        if (geni_i2c_prepare(&gI2c, &io, kAddresses[0], &config)) {x910_amp_diag[0] = -5; return -5;}
     }
     x910_amp_diag[0] = 3;
     for (unsigned i = 0; i < 4; ++i) {
@@ -200,23 +205,93 @@ void ampThread(void *parameter, wait_result_t) {
     }
     x910_amp_diag[0] = 4;
     if (level >= 4) {
+        uint32_t volume = 0x710;                               // -30 dB (0.125 dB steps, two's complement in bits 10:0)
+        PE_parse_boot_argn("x910-amp-vol", &volume, sizeof volume);
         for (unsigned i = 0; i < 4; ++i) {
             if ((uint32_t)x910_amp_diag[12 + i] != 0x0035A450u && (uint32_t)x910_amp_diag[12 + i] != 0x0035A460u) {x910_amp2_diag[i] = -99; continue;}
             int64_t reads[4] = {-1, -1, -1, -1};
             int rc = runSteps(kAddresses[i], kInit, sizeof kInit / sizeof kInit[0], reads, 4);
             if (!rc) rc = writeReg(kAddresses[i], 0x00004C00, i < 2 ? 0x00000008 : 0x00000009) ? -98 : 0;   // DACPCM1_INPUT: left RX1, right RX2
+            if (!rc && volume != 0x710) rc = writeReg(kAddresses[i], 0x00007000, 0x00100000 | (volume & 0x7ff)) ? -97 : 0;
             x910_amp2_diag[i] = rc; x910_amp2_diag[4 + i] = int32_t(reads[0]); x910_amp2_diag[12 + i] = int32_t(reads[1]); x910_amp2_diag[8 + i] = int32_t(reads[2]);
         }
         x910_amp_diag[0] = 5;
     }
-    unmap(se); unmap(gcc); unmap(tlmm);
+    return x910_amp_diag[0];
+}
+IOLock *gBusLock;
+void ampThread(void *parameter, wait_result_t) {
+    const unsigned level = unsigned(uintptr_t(parameter));
+    thread_set_thread_name(current_thread(), "x910-amp");
+    x910_amp_diag[0] = 1;
+    IOSleep(25000);
+    IOLockLock(gBusLock); bringUp(level); IOLockUnlock(gBusLock);
 }
 }  // namespace
 
 extern "C" void x910_amp_probe(void) {
-    unsigned level = 0;
+    unsigned level = 0, audio = 0;
+    if (!gBusLock) gBusLock = IOLockAlloc();
+    // With the audio service (sheng-audio) the amplifiers belong to AudioProbe.cpp, which calls x910_speakers_setup itself.
+    if (PE_parse_boot_argn("sheng-audio", &audio, sizeof audio) && audio) return;
     if (!PE_parse_boot_argn("x910-amp", &level, sizeof level) || !level || level > 4 || x910_amp_diag[0]) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(ampThread, reinterpret_cast<void *>(uintptr_t(level)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else x910_amp_diag[0] = -10;
+}
+
+// The audio service's interface (AudioProbe.cpp, X910): full bring-up (level 4), then per-start power up / per-stop power down and the
+// status read. Masks are bits 0..3 for 0x30..0x33.
+namespace {
+// Linux DAPM order (cs35l45.c:99-107, 464, 488-489, soc-dapm.c up/down sequences): GLOBAL_EN, 5 ms, ASP_EN, RX_EN, HPF check / RX off,
+// 3 ms, GLOBAL_EN off, ASP_EN off.
+const Step kPowerUpLeft[] = {W(0x00002014, 0x00000001), D(5), U(0x0000201C, 0x08000000, 0x08000000), U(0x00004800, 0x00030000, 0x00010000),
+                             R(0x00007004)};
+const Step kPowerUpRight[] = {W(0x00002014, 0x00000001), D(5), U(0x0000201C, 0x08000000, 0x08000000), U(0x00004800, 0x00030000, 0x00020000),
+                              R(0x00007004)};
+const Step kHpfFix[] = {W(0x00000040, 0x55), W(0x00000040, 0xAA), W(0x00000044, 0x55), W(0x00000044, 0xAA), W(0x00007004, 0x00000000),
+                        W(0x00000040, 0x00), W(0x00000044, 0x00)};
+const Step kPowerDown[] = {U(0x00004800, 0x00030000, 0x00000000), D(3), W(0x00002014, 0x00000000), U(0x0000201C, 0x08000000, 0x00000000)};
+const Step kStatus[] = {R(0x0000E010), R(0x0000E018), W(0x0000E010, 0xFFFFFFFF), W(0x0000E018, 0xFFFFFFFF)};
+uint32_t gReady;
+}
+extern "C" int x910_speakers_setup(void) {
+    if (!gBusLock) gBusLock = IOLockAlloc();
+    if (!gBusLock) return -1;
+    IOLockLock(gBusLock);
+    x910_amp_diag[0] = 1;
+    const int stage = bringUp(4);
+    gReady = 0;
+    if (stage >= 5) for (unsigned i = 0; i < 4; ++i) if (!x910_amp2_diag[i]) gReady |= 1u << i;
+    IOLockUnlock(gBusLock);
+    return stage >= 5 ? int(gReady) : stage < 0 ? stage : -6;
+}
+extern "C" void x910_speakers_power(int up) {
+    if (!gBusLock) return;
+    IOLockLock(gBusLock);
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!(gReady & (1u << i))) continue;
+        if (up) {
+            int64_t reads[2] = {-1, -1};
+            const Step *steps = i < 2 ? kPowerUpLeft : kPowerUpRight;
+            runSteps(kAddresses[i], steps, 5, reads, 2);
+            if (reads[0] > 0) runSteps(kAddresses[i], kHpfFix, sizeof kHpfFix / sizeof kHpfFix[0], nullptr, 0);
+        } else runSteps(kAddresses[i], kPowerDown, sizeof kPowerDown / sizeof kPowerDown[0], nullptr, 0);
+    }
+    IOLockUnlock(gBusLock);
+}
+// EINT_3 bit 1 PLL lock, EINT_1 errors (bits 7, 8, 17, 29, 31 = 0xA0020180); both write-1-to-clear afterwards.
+extern "C" void x910_speakers_status(int32_t *locked, int32_t *errors, int32_t raw[8]) {
+    *locked = 0; *errors = 0;
+    if (!gBusLock) return;
+    IOLockLock(gBusLock);
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!(gReady & (1u << i))) continue;
+        int64_t reads[2] = {-1, -1};
+        if (runSteps(kAddresses[i], kStatus, sizeof kStatus / sizeof kStatus[0], reads, 2)) continue;
+        if (raw) {raw[2 * i] = int32_t(reads[0]); raw[2 * i + 1] = int32_t(reads[1]);}
+        if (reads[1] & 2) *locked |= 1 << i;
+        if (reads[0] & 0xA0020180) *errors |= 1 << i;
+    }
+    IOLockUnlock(gBusLock);
 }

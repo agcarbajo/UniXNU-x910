@@ -41,6 +41,7 @@
 #define LPAIF 0u
 #define LPAIF_RXTX 1u
 #define I2S_SECONDARY 1u
+#define I2S_PRIMARY 0u      /* X910: PRIMARY MI2S (i2s0 pins 126-129; HDK HW_IF_IDX 0), SD1 = gpio128 i2s0_data1 */
 #define I2S_SD1 2u
 #define WS_INTERNAL 1u
 #define CODEC_TX3 4u
@@ -179,7 +180,7 @@ uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     const uint32_t at = param_begin(&w, AR_IID_SPEAKER_I2S, PARAM_I2S_INTF);
-    put32(&w, LPAIF); put32(&w, I2S_SECONDARY); put16(&w, I2S_SD1); put16(&w, WS_INTERNAL);
+    put32(&w, LPAIF); put32(&w, I2S_PRIMARY); put16(&w, I2S_SD1); put16(&w, WS_INTERNAL);
     param_end(&w, at);
     hw_ep_mf(&w, AR_IID_SPEAKER_I2S, f);
     frame_size_factor(&w, AR_IID_SPEAKER_I2S);

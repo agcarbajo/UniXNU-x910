@@ -8,6 +8,7 @@
 //   press <x> <y> <ms>        a finger held for <ms> milliseconds (long press)
 //   bl <level>                set {brightness: level, FadePeriod: 0} on the AppleARMBacklight service (0..2047), as CoreBrightness would
 //   blinfo                    report the services with backlight-control and the main framebuffer's brightness properties
+//   sound <id>                AudioServicesPlaySystemSound(id) (e.g. 1104 keyboard tick), through the audio server like any app
 //   bks                       report BKSDisplayBrightnessGetCurrent (backboardd's idea of the user brightness, 0..1)
 //   bksset <0..1>             BKSDisplayBrightnessSet, as the Control Center slider does
 //   bkswatch <s> [forward]    poll BKSDisplayBrightnessGetCurrent for <s> seconds, report changes; with 'forward', set the panel level too
@@ -265,6 +266,11 @@ int main(void) {
                 if (!hid) hid = loadHid();
                 if (hid) tap([w[1] floatValue], [w[2] floatValue]);
             } else if ([cmd isEqualToString:@"bl"] && w.count > 1) { blSet([w[1] intValue]);
+            } else if ([cmd isEqualToString:@"sound"] && w.count > 1) {
+                void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
+                void (*play)(uint32_t) = at ? dlsym(at, "AudioServicesPlaySystemSound") : NULL;
+                if (play) play((uint32_t)[w[1] intValue]);
+                report(@"sound %@ -> %d", w[1], play != NULL);
             } else if ([cmd isEqualToString:@"bks"]) { if (loadBks()) report(@"bks %.3f", pBksGet());
             } else if ([cmd isEqualToString:@"bksset"] && w.count > 1) { if (loadBks()) { pBksSet([w[1] floatValue], 1); report(@"bksset %.3f -> %.3f", [w[1] floatValue], pBksGet()); }
             } else if ([cmd isEqualToString:@"bkswatch"] && w.count > 1) { bksWatch((unsigned)[w[1] intValue], w.count > 2);

@@ -1,0 +1,30 @@
+X910 audio1: sheng's audio server plug-in mount (sources/UniXNU-sheng-ipados27 zzyd-sheng-audio-addon-mount.patch), which the X910
+series did not carry: the addon's audio/ directory (Data /private/var/ngpu/audio, ShengAudio.driver) as a union layer over
+/System/Library/Audio/Plug-Ins/HAL, where the audio server loads every driver bundle. Scratch offset 0x600 as the other X910 mounts
+(sheng's 0xa00 is the mkdir area here).
+
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8180,6 +8180,8 @@
+ volatile int native_gpu_addon2_status = -1;
+ volatile int native_gpu_addon3_stage = 0;
+ volatile int native_gpu_addon3_status = -1;
++volatile int native_gpu_addon4_stage = 0;
++volatile int native_gpu_addon4_status = -1;
+ volatile int native_gpu_addon6_stage = 0;
+ volatile int native_gpu_addon6_status = -1;
+ static void
+@@ -8704,6 +8706,12 @@
+ 		    &native_gpu_addon6_status);
+ 		printf("x910: owner apps union mount stage %d status %d\n", native_gpu_addon6_stage, native_gpu_addon6_status);
+ 	}
++	/* X910 audio1: the board's audio server plug-in next to the system's (the audio server loads every driver bundle there). */
++	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++	native_gpu_addon_mount(p, scratch, 0x600, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
++	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
++	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
++	printf("x910: audio plug-in mount stage %d status %d\n", native_gpu_addon4_stage, native_gpu_addon4_status);
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

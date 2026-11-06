@@ -589,6 +589,18 @@ adsp_objects.append(board_dir / 'X910Speakers.o')
 # clk1: the measured core clock (x910-cpu-clock=1).
 compile_cpp(ROOT / 'kits/x910/X910CpuClockProbe.cpp', board_dir / 'X910CpuClockProbe.o')
 adsp_objects.append(board_dir / 'X910CpuClockProbe.o')
+# audio1: sheng's speaker path (sheng-audio) adapted to the X910 (AudioProbe.cpp X910 notes: X910Speakers' CS35L45 instead of the
+# CS35L43, PRIMARY MI2S, the period buffer in the loader's low DMA block), its IOKit service for the audio server plug-in (registered
+# late, as the battery's) and the GPR/AudioReach encoders. It defines sheng_audio_probe (the stub is gone).
+compile_cpp(ROOT / 'kits/x910/AudioProbe.cpp', board_dir / 'AudioProbe.o')
+adsp_objects.append(board_dir / 'AudioProbe.o')
+compile_cpp(ROOT / 'kits/x910/ShengAudioService.cpp', board_dir / 'ShengAudioService.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp',
+     board_dir / 'ShengAudioService.o', board_dir / 'ShengAudioService.late.o'])
+adsp_objects.append(board_dir / 'ShengAudioService.late.o')
+for stem in ('ShengGpr', 'ShengAudioReach', 'ShengCs35l43'):
+    compile_c(ROOT / 'kits/x910' / (stem + '.c'), board_dir / (stem + '.o'))
+    adsp_objects.append(board_dir / (stem + '.o'))
 for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp'):
     compile_c(ROOT / 'kits/x910' / (stem + '.c'), board_dir / (stem + '.o'))
     adsp_objects.append(board_dir / (stem + '.o'))

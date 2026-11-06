@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// X910 (audio1): the sheng audio path with the X910's board parts: four CS35L45 on hub I2C SE6 (package/X910Speakers.cpp:
+// x910_speakers_setup/power/status) instead of sheng's six CS35L43, the PRIMARY MI2S pins 126-129 (i2s0_*, function 1, 2 mA), the
+// PRIMARY_MI2S_RX AudioReach graph (ShengAudioReach.c), the period buffer in the loader's low DMA block and the ADSP's late start
+// (x910-adsp-delay): see the X910 notes below. Sheng's own description follows.
 // Speaker playback on the sheng board (boot argument sheng-audio, bits: 1 serve, 2 play a test tone first, 4 bring up the microphone
 // path, 8 press the power button once at 150 s for the lock sound; needs sheng-adsp=2). One kernel thread brings the path up in order:
 //   1  pass-through stream mapping in the apps SMMU for the DSP's audio streams, and the DSP's period buffers
@@ -41,6 +45,10 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
 extern "C" void sheng_audio_service_start(void);
+// X910 (audio1): the amplifiers (package/X910Speakers.cpp).
+extern "C" int x910_speakers_setup(void);
+extern "C" void x910_speakers_power(int up);
+extern "C" void x910_speakers_status(int32_t *locked, int32_t *errors, int32_t raw[8]);
 
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
@@ -84,7 +92,9 @@ constexpr uint32_t kVote2 = 0x52010, kVote2Bits = 0x1fu;
 constexpr uint32_t kHalts[] = {0x2327c, 0x23280, 0x23284, 0x23294, 0x1861c, 0x233cc, 0x233d0, 0x233d4, 0x23004, 0x1e004};
 constexpr uint32_t kRcg[2] = {0x18628, 0x1e010};
 // TLMM pins: secondary MI2S (function 1, 8 mA), I2C (function 2, pull-up), amplifier reset.
-constexpr unsigned kI2sPins[] = {121, 122, 123, 124}, kI2cPins[] = {52, 53, 0, 1}, kResetPin = 90;
+// X910: PRIMARY MI2S i2s0_sck/data0/data1/ws (pinctrl-sm8550.c PINGROUP 126-129, function 1; Samsung DTS 2 mA, no pull). The I2C
+// pins, reset and power belong to X910Speakers.cpp.
+constexpr unsigned kI2sPins[] = {126, 127, 128, 129};
 constexpr uint16_t kStreams[] = {0x1001, 0x1081, 0x1061};
 // GENI I2C at 400 kHz from 19.2 MHz (i2c-qcom-geni.c): divider 2, high 5, low 11, cycle 22.
 constexpr uint32_t kSclCounters = 5u << 20 | 11u << 10 | 22u, kClkCfg = 2u << 4 | 1u;
@@ -300,8 +310,21 @@ bool setupSmmu() {
 // memcpy need normal memory). The DSP takes it as address | stream index << 32: index 1 of the audio streams (0x1001 & 0xf), as its
 // client sends it; i491 to i495 sent a 36-bit address, whose upper word the DSP read as stream 8 and refused with status 1.
 constexpr uint64_t kLowBuffer = 0xd0000000ULL;
+// X910: sheng's gap at 0xd0000000 is not known to be free here. The loader reserves 256 KiB below 4 GiB for the UFS driver
+// (/chosen/memory-map/X910UfsDma, EfiLoaderData, never XNU's) and the UFS transport uses its first 136 KiB (RootTransportLayout.h
+// kDmaBytes 0x22000); the period buffer takes the last 64 KiB of it.
+uint64_t x910LowBuffer() {
+    uint64_t base = 0, bytes = 0;
+    if (IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", IORegistryEntry::getPlane("IODeviceTree"))) {
+        OSData *range = OSDynamicCast(OSData, map->getProperty("X910UfsDma"));
+        if (range && range->getLength() == 16) {memcpy(&base, range->getBytesNoCopy(), 8); memcpy(&bytes, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);}
+        map->release();
+    }
+    return base && bytes >= 0x40000 ? base + 0x30000 : 0;
+}
 bool setupBuffer() {
-    uint64_t pa = kLowBuffer;
+    uint64_t pa = x910LowBuffer();
+    if (!pa) return false;
     PE_parse_boot_argn("sheng-audio-pa", &pa, sizeof pa);
     if ((pa & 0xfff) || pa + kBufferBytes > 0x100000000ULL || !mapRegion(pa, kBufferBytes, gAudio.low, kIOMapWriteCombineCache)) return false;
     gAudio.bufferPa = pa;
@@ -317,19 +340,11 @@ bool setupPins() {
         if (gAudio.pinCount >= 16 || !mapRegion(kTlmm + tb_tlmm_ctl(gpio), 0x1000, gAudio.pins[gAudio.pinCount])) return 0;
         return gAudio.pins[gAudio.pinCount++].va;
     };
-    for (unsigned g : kI2sPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 1u << 2 | 3u << 6);}
-    for (unsigned g : kI2cPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 2u << 2 | 0u << 6 | 3u);}
-    uintptr_t reset = pin(kResetPin);
-    if (!reset) return false;
-    wr32(reset, 4, 0);                       // output low
-    wr32(reset, 0, 1u << 9);                 // GPIO, output enabled, 2 mA, no pull
-    IOSleep(2);
-    wr32(reset, 4, 1u << 1);                 // release
-    IOSleep(3);
+    for (unsigned g : kI2sPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 1u << 2 | 0u << 6);}
     return true;
 }
 
-bool setupClocks() {
+[[maybe_unused]] bool setupClocks() {
     if (!mapRegion(kGcc, 0x1000, gAudio.gccLow) || !mapRegion(kGcc + 0x18000, 0x1000, gAudio.gcc18) ||
         !mapRegion(kGcc + 0x1e000, 0x1000, gAudio.gcc1e) || !mapRegion(kGcc + 0x23000, 0x1000, gAudio.gcc23) ||
         !mapRegion(kGcc + 0x52000, 0x1000, gAudio.gccVote)) return false;
@@ -351,7 +366,7 @@ bool setupClocks() {
 }
 
 // Brings one engine to I2C at 400 kHz if the boot loader left it unconfigured, then hands it to the transfer core.
-bool setupBus(unsigned b) {
+[[maybe_unused]] bool setupBus(unsigned b) {
     if (!mapRegion(kSe[b], TB_SE_SIZE, gAudio.se[b])) return false;
     const uintptr_t se = gAudio.se[b].va;
     const uintptr_t rcg = (b == 0 ? gAudio.gcc18.va : gAudio.gcc1e.va) + (kRcg[b] & 0xfff);
@@ -381,7 +396,7 @@ bool setupBus(unsigned b) {
     return true;
 }
 
-bool setupAmps() {
+[[maybe_unused]] bool setupAmps() {
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     int32_t found = 0;
@@ -397,6 +412,9 @@ bool setupAmps() {
 }
 
 void readAmpStatus() {
+    {int32_t locked = 0, errors = 0, raw[8] = {}; x910_speakers_status(&locked, &errors, raw);
+     for (unsigned i = 0; i < 4 && i < CS35_AMPS; ++i) {native_audio_amps[i][2] = uint32_t(raw[2 * i]); native_audio_amps[i][3] = uint32_t(raw[2 * i + 1]);}
+     native_audio_stats[7] = locked; native_audio_stats[8] = errors; return;}
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     int32_t locked = 0, errors = 0;
@@ -414,6 +432,7 @@ void readAmpStatus() {
 }
 
 void powerDownAmps() {
+    x910_speakers_power(0); return;
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
@@ -580,13 +599,17 @@ bool submit(uint64_t n) {
 
 bool graphs(uint32_t opcode) {
     uint8_t b[GPR_MAX_PACKET];
-    const uint32_t first = opcode == AR_OP_GRAPH_STOP ? AR_SG_PLAY : AR_SG_SPEAKER, second = first == AR_SG_PLAY ? AR_SG_SPEAKER : AR_SG_PLAY;
+    // X910: the order Ubuntu's kernel used on this board (research-graph/verdict-graph: BE PREPARE, FE PREPARE+START, BE START; BE STOP
+    // first): PREPARE device then stream, START stream then device, STOP device then stream.
+    const uint32_t first = opcode == AR_OP_GRAPH_PREPARE ? AR_SG_SPEAKER : opcode == AR_OP_GRAPH_START ? AR_SG_PLAY : AR_SG_SPEAKER,
+                   second = first == AR_SG_PLAY ? AR_SG_SPEAKER : AR_SG_PLAY;
     const bool a = command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, opcode, first), b, opcode);
     const bool c = command(ar_graph_command(b, sizeof b, kPort, ++gAudio.token, opcode, second), b, opcode);
     return a && c;
 }
 
 void powerUpAmps() {
+    x910_speakers_power(1); return;
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp)
@@ -741,7 +764,8 @@ extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) __attribute__((w
 void lockSoundThread(void *, wait_result_t) {
     uint64_t up = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &up);
-    const uint64_t at = 150ull * 1000000000ull;
+    uint32_t atSeconds = 240; PE_parse_boot_argn("x910-lock-sound-at", &atSeconds, sizeof atSeconds);
+    const uint64_t at = uint64_t(atSeconds) * 1000000000ull;
     if (up < at) IOSleep((uint32_t)((at - up) / 1000000ull));
     native_audio_service[6] = sheng_buttons_press && sheng_buttons_press(1u << 1, 150) ? 1 : -1;
 }
@@ -1081,15 +1105,17 @@ void audioThread(void *, wait_result_t) {
     stage(20);
     if (!setupPins()) {fail(20); return;}
     stage(30);
-    if (!setupClocks()) {fail(30); return;}
-    if (!setupBus(0) || !setupBus(1)) {fail(31); return;}
+    {   // X910: the CS35L45 bring-up (bus, power, reset, identification, Linux driver init with the amps' stage off).
+        const int mask = x910_speakers_setup();
+        native_audio_stats[6] = mask;
+        if (mask <= 0) {native_audio_stats[13] = mask; fail(31); return;}
+    }
     stage(40);
-    if (!setupAmps()) {fail(40); return;}
     stage(50);
     static const ShengAdspClient client = {dspState, dspReceive};
     gAudio.channel = sheng_adsp_channel("adsp_apps", kIntentSize, kIntentCount, 0, &client, nullptr);
     if (!gAudio.channel) {fail(50); return;}
-    if (!waitUp(60000)) {fail(51); return;}
+    {uint32_t waitMs = 300000; PE_parse_boot_argn("x910-audio-wait-ms", &waitMs, sizeof waitMs); if (!waitUp(waitMs)) {fail(51); return;}}
     stage(51);
     if (!dspReady()) return;
     stage(52);
