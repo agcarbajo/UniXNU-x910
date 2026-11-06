@@ -142,7 +142,9 @@ static void blSet(int level) {
     io_service_t s = backlightService();
     if (!s) { report(@"bl: no backlight service"); return; }
     NSDictionary *props = @{@"brightness": @(level), @"FadePeriod": @0};
-    kern_return_t kr = IORegistryEntrySetCFProperties(s, (__bridge CFTypeRef)props);
+    // Not in the iOS SDK headers (it is in IOKit's export list): looked up at run time.
+    kern_return_t (*setProps)(io_registry_entry_t, CFTypeRef) = dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperties");
+    kern_return_t kr = setProps ? setProps(s, (__bridge CFTypeRef)props) : 0xdead;
     report(@"bl %d -> %x", level, kr);
     IOObjectRelease(s);
 }
