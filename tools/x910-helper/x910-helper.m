@@ -13,6 +13,7 @@
 //   bksset <0..1>             BKSDisplayBrightnessSet, as the Control Center slider does
 //   bkswatch <s> [forward]    poll BKSDisplayBrightnessGetCurrent for <s> seconds, report changes; with 'forward', set the panel level too
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
+//   alive <name>              report the pids whose process name starts with <name> (16 characters), or none
 //   log <text>                a line in the report
 // Touches are dispatched into the HID event system (IOHIDEventSystemClient of the admin type: entitlement
 // com.apple.private.hid.client.admin) as display-integrated digitizer events, the way the on-screen touch tester apps do; backboardd
@@ -123,6 +124,24 @@ static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
 }
 
 #include <sys/sysctl.h>
+
+// apps1 sweep: whether a process whose short name (p_comm, 16 characters) starts with <name> is running, e.g. after open-fbs, so a
+// launch that dies at once is told from one that stays.
+static void alive(NSString *name) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t len = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0)) { report(@"alive %@: sysctl failed", name); return; }
+    len += 32 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *procs = malloc(len);
+    if (!procs || sysctl(mib, 3, procs, &len, NULL, 0)) { free(procs); report(@"alive %@: sysctl failed", name); return; }
+    const char *want = name.UTF8String;
+    const size_t wantLen = strlen(want) < MAXCOMLEN ? strlen(want) : MAXCOMLEN;
+    NSMutableArray *pids = [NSMutableArray array];
+    for (size_t i = 0; i < len / sizeof(struct kinfo_proc); ++i)
+        if (!strncmp(procs[i].kp_proc.p_comm, want, wantLen)) [pids addObject:@(procs[i].kp_proc.p_pid)];
+    free(procs);
+    report(@"alive %@ -> %@", name, pids.count ? [pids componentsJoinedByString:@","] : @"none");
+}
 
 static io_service_t backlightService(void) {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
@@ -275,6 +294,7 @@ int main(void) {
             } else if ([cmd isEqualToString:@"bksset"] && w.count > 1) { if (loadBks()) { pBksSet([w[1] floatValue], 1); report(@"bksset %.3f -> %.3f", [w[1] floatValue], pBksGet()); }
             } else if ([cmd isEqualToString:@"bkswatch"] && w.count > 1) { bksWatch((unsigned)[w[1] intValue], w.count > 2);
             } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
+            } else if ([cmd isEqualToString:@"alive"] && w.count > 1) { alive(w[1]);
             } else if ([cmd isEqualToString:@"press"] && w.count > 3) {
                 if (!hid) hid = loadHid();
                 if (hid) press([w[1] floatValue], [w[2] floatValue], (unsigned)[w[3] intValue]);
