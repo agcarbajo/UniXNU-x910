@@ -34,7 +34,10 @@ static const char lite_jobs[]=
  // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
+ "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd";
+// X910 cc1: siriactionsd stays enabled. It serves com.apple.siri.VoiceShortcuts.xpc, which INAppIntent needs to serialize a control's
+// App Intent; without it the Timer, Camera and Calculator controls crashed in WidgetKit at every boot ("Can't create CHSIntentReference",
+// 30 .ips each in Data) and Control Center showed them without icons.
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon off (no camera:
@@ -121,6 +124,9 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   if(written!=(user_ssize_t)piece){error=EIO;goto done;}
   sent+=piece;
  }
+ // X910 cc1: cut the tail explicitly; O_TRUNC through this path did not shorten files here (addon-truncate), and the policy shrinks.
+ {struct ftruncate_args cut={.fd=fd,.length=(off_t)strlen(policy)};
+  if((error=ftruncate(p,&cut,&result)))goto done;}
  struct fchown_args owner={.fd=fd,.uid=0,.gid=0};
  if((error=fchown(p,&owner,&result)))goto done;
  struct fchmod_args mode={.fd=fd,.mode=0644};
