@@ -71,12 +71,19 @@ static bool loadHid(void) {
 static IOHIDEventSystemClientRef gClient;
 static uint32_t gTouchCount;
 // One finger: eventMask bits range 1, touch 2, position 4; the parent's IsDisplayIntegrated field (digitizer type 11 << 16 | 0x19).
-static void finger(float x, float y, bool down, bool moving) {
-    if (!gClient) {
+// The admin client cannot be created before the HID event system is up (bl1/bl2: a script that touched at ~170 s after boot never
+// unlocked, while the same swipe at ~240 s did): creation is retried for up to two minutes.
+static bool ensureClient(void) {
+    for (unsigned tries = 0; !gClient && tries < 60; ++tries) {
         gClient = pClientCreateWithType(kCFAllocatorDefault, 0 /* admin */, NULL);
-        report(@"HID client %p", gClient);
-        if (!gClient) return;
+        if (gClient) {report(@"HID client %p after %u tries", gClient, tries); break;}
+        if (!tries) report(@"HID client not yet available, retrying");
+        sleep(2);
     }
+    return gClient != NULL;
+}
+static void finger(float x, float y, bool down, bool moving) {
+    if (!ensureClient()) return;
     const uint64_t now = mach_absolute_time();
     const uint32_t mask = (moving ? 4 : 0) | (down ? 3 : 2);
     IOHIDEventRef parent = pCreateDigitizerEvent(kCFAllocatorDefault, now, 3 /* hand */, 0, 0, mask, 0, x, y, 0, 0, 0, down, down, 0);
