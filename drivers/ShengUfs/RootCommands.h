@@ -3,8 +3,13 @@
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
 // X910 fork: X910Layout.h must already be included at file scope (NativeUfs.cpp, the host bridges); this include is then a no-op.
 #include "X910Layout.h"
+// X910 ufs1: IODelay() does not spin on this board (each 2 us poll became a scheduler wait: launchd's boot gap showed 20-46 k wakes/s
+// and storage-bound phases kept a P-core busy). A command now spins on the counter with yield for up to gUfsSpinTicks (300 us,
+// x910-ufs-spin-us), then waits in 50 us steps; x910-ufs-spin-us=0 keeps the old IODelay(2) poll.
+static uint64_t gUfsPollTicks = 39, gUfsSpinTicks = 5760;   // 2 us and 300 us at 19.2 MHz (NativeUfs.cpp ufsPollInit)
 struct HardwareTransferPort {
   uint64_t deadline;
+  uint64_t spinUntil = 0;
   uint32_t doorbell () { return read32 (gHost.hc, 0x58); }
   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
   uint32_t completedOcs () {
@@ -12,7 +17,17 @@ struct HardwareTransferPort {
     return *reinterpret_cast<volatile uint32_t *> (gHost.virt + 8) & 0xff;
   }
   bool expired () { return mach_absolute_time () >= deadline; }
-  void delay () { IODelay (2); }
+  void delay ()
+  {
+    if (!gUfsSpinTicks) { IODelay (2); return; }
+    const uint64_t now = mach_absolute_time ();
+    if (now < spinUntil) {
+      const uint64_t until = now + gUfsPollTicks;
+      while (mach_absolute_time () < until) __asm__ volatile ("yield");
+    } else {
+      IODelay (50);
+    }
+  }
 };
 
 static void putBe32 (uint8_t *at, uint32_t value)
@@ -81,6 +96,7 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
   hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence.
   HardwareTransferPort port;
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, &port.deadline);
+  port.spinUntil = mach_absolute_time () + gUfsSpinTicks;
   hostWrite (0x58, 1);
   UfsTransferPoll state;
   UfsTransferEnd end = pollUfsTransfer (port, state);

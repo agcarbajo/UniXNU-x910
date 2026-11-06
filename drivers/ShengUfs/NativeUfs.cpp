@@ -1066,8 +1066,16 @@ static void hostWrite (unsigned offset, uint32_t value)
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
 // the request list, wake the device from UFS-PowerDown and wait for LUN 0 to be ready.
 // `why` receives a short reason on failure.
+static void ufsPollInit (void)
+{
+  uint32_t us = 300;
+  PE_parse_boot_argn ("x910-ufs-spin-us", &us, sizeof (us));
+  nanoseconds_to_absolutetime (2000, &gUfsPollTicks);
+  nanoseconds_to_absolutetime (uint64_t (us) * 1000, &gUfsSpinTicks);
+}
 static bool hostBringUp (const char **why)
 {
+  ufsPollInit ();
   if (gHost.poisoned) {
     *why = "transport quarantined";
     return false;
@@ -1493,8 +1501,10 @@ static uint64_t gAheadTag[kAheadRuns];   // first LBA + 1; 0 is empty
 static unsigned gAheadNext = 0;
 __attribute__ ((unused)) static void x910AheadInit (void)
 {
-  uint32_t enabled = 0;
-  if (gAheadLock || !PE_parse_boot_argn ("x910-ufs-ahead", &enabled, sizeof (enabled)) || enabled != 1) return;
+  // X910 ufs1: read-ahead on by default (no room in the menus for the argument); x910-ufs-ahead=0 turns it off.
+  uint32_t enabled = 1;
+  PE_parse_boot_argn ("x910-ufs-ahead", &enabled, sizeof (enabled));
+  if (gAheadLock || enabled != 1) return;
   uint8_t *data = static_cast<uint8_t *> (IOMallocData (kAheadRuns * kAheadBlocks * 4096U));
   IOLock *lock = data ? IOLockAlloc () : nullptr;
   if (!lock) {

@@ -1,0 +1,20 @@
+X910 yt1: CoreAudio (AMCP Thread_Utilities::configure_thread_for_realtime in audiomxd) asks THREAD_TIME_CONSTRAINT_POLICY with
+computation = 1200000 host ticks, i.e. 50 ms on Apple's fixed 24 MHz timebase. On the SM8550 19.2 MHz counter that is 62.5 ms,
+above max_rt_quantum (50 ms = 960000 ticks), so thread_policy_set returns KERN_INVALID_ARGUMENT and the HAL IO thread of the audio
+server stays at normal priority (files3: 24 "thread_policy_set failed ... Cycle Size: 1638400 Thread Parameters: 1638400 1200000
+1638400"). Allow 65 ms so 24 MHz-scaled requests fit; nothing else changes.
+
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -87,8 +87,9 @@
+ 	min_rt_quantum = (uint32_t)abstime;
+ 
+-	/* maximum rt computation (50 ms) */
++	/* maximum rt computation (50 ms; X910: 65 ms, so the audio server's 1200000-tick request, 50 ms at Apple's 24 MHz
++	 * timebase, fits the 19.2 MHz counter) */
+ 	clock_interval_to_absolutetime_interval(
+-		50, 1000 * NSEC_PER_USEC, &abstime);
++		65, 1000 * NSEC_PER_USEC, &abstime);
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	max_rt_quantum = (uint32_t)abstime;
+ 
