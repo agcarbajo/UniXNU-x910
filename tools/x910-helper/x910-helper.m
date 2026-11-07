@@ -560,6 +560,20 @@ static void holdOrientation(int n, unsigned seconds) {
     for (;;) {sleep(30); setOrientation((uint8_t)n);}
 }
 
+// ci3: load a metallib with the system Metal device (the port's bridge) and report the library or the bridge's own refusal (Core Image only
+// logs "Failed to load 'ci_stdlib' Metal library"; the NSError carries nmb_last_error()). Function names count too.
+static void mtlLib(NSString *path) {
+    void *h = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
+    id (*createDevice)(void) = h ? (id (*)(void))dlsym(h, "MTLCreateSystemDefaultDevice") : NULL;
+    id dev = createDevice ? createDevice() : nil;
+    if (!dev) { report(@"mtllib: no device"); return; }
+    NSError *err = nil;
+    id lib = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, sel_registerName("newLibraryWithURL:error:"), [NSURL fileURLWithPath:path], &err);
+    NSArray *names = lib ? ((id (*)(id, SEL))objc_msgSend)(lib, sel_registerName("functionNames")) : nil;
+    report(@"mtllib %@ -> %@ functions %lu error %@", path.lastPathComponent, lib ? @"ok" : @"nil", (unsigned long)names.count,
+           err ? [err.localizedDescription substringToIndex:MIN(err.localizedDescription.length, (NSUInteger)600)] : @"-");
+}
+
 // gl1: OpenGL ES on this port (Geometry Dash's cocos2d-x died at launch on std::string(glGetString(GL_VENDOR)) = NULL, gd2; Core
 // Image's GL context is nil, ico2). In a spawned child: EAGLContext for ES3 and ES2, make it current, the GL strings and glGetError.
 static int glChild(void) {
@@ -698,6 +712,7 @@ int main(int argc, char **argv) {
                 void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
                 if (setOrientation) setOrientation([w[1] intValue]);
                 report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+            } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { mtlLib(w[1]);
             } else if ([cmd isEqualToString:@"gltest"]) { glTest();
             } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
                 gTouchSender = [w[1] isEqualToString:@"fixed"] ? 0x8000000817319375ULL : 0; report(@"touch sender -> %#llx", touchSender());
