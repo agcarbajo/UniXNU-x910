@@ -574,6 +574,31 @@ static void mtlLib(NSString *path) {
            err ? [err.localizedDescription substringToIndex:MIN(err.localizedDescription.length, (NSUInteger)600)] : @"-");
 }
 
+// ci4: a child of the helper runs args (its own stdout/stderr captured, whole output in Logs/x910-<tag>-<pid>.txt); ci3's in-process
+// mtllib got the helper killed by jetsam (launchd's 6 MB inactive limit for daemons) as soon as Metal loaded.
+static void spawnReport(NSString *tag, NSArray<NSString *> *args) {
+    char me[PATH_MAX]; uint32_t n = sizeof me;
+    if (_NSGetExecutablePath(me, &n)) { report(@"%@: no path", tag); return; }
+    int fds[2]; pipe(fds);
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+    char **argv = calloc(args.count + 2, sizeof(char *)); argv[0] = me;
+    for (NSUInteger i = 0; i < args.count; i++) argv[i + 1] = (char *)args[i].UTF8String;
+    pid_t pid = 0; int rc = posix_spawn(&pid, me, &fa, NULL, argv, environ);
+    close(fds[1]);
+    NSMutableData *buf = [NSMutableData data]; char chunk[512]; ssize_t got;
+    while ((got = read(fds[0], chunk, sizeof chunk)) > 0 && buf.length < 262144) [buf appendBytes:chunk length:(NSUInteger)got];
+    close(fds[0]);
+    int st = 0; if (!rc) waitpid(pid, &st, 0);
+    NSString *how = WIFSIGNALED(st) ? [NSString stringWithFormat:@"signal %d", WTERMSIG(st)] : [NSString stringWithFormat:@"exit %d", WEXITSTATUS(st)];
+    [buf writeToFile:[NSString stringWithFormat:@"/private/var/mobile/Library/Logs/x910-%@-%d.txt", tag, pid] atomically:NO];
+    if (buf.length > 4096) [buf setLength:4096];
+    NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
+    report(@"%@ pid %d rc %d %@ | %@", tag, pid, rc, how, [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
+    posix_spawn_file_actions_destroy(&fa); free(argv);
+}
+
 // gl1: OpenGL ES on this port (Geometry Dash's cocos2d-x died at launch on std::string(glGetString(GL_VENDOR)) = NULL, gd2; Core
 // Image's GL context is nil, ico2). In a spawned child: EAGLContext for ES3 and ES2, make it current, the GL strings and glGetError.
 static int glChild(void) {
@@ -626,6 +651,7 @@ static void glTest(void) {
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
+    if (argc > 2 && !strcmp(argv[1], "--mtllib")) { @autoreleasepool { gReport = [NSFileHandle fileHandleWithStandardOutput]; mtlLib(@(argv[2])); } return 0; }
     @autoreleasepool {
         // The tweaks apply at every boot (the use menus have no room for another argument); x910-notweaks=1 turns them off.
         const bool tweaks = !bootArgHas("x910-notweaks=1"), tests = enabledByBootArgs();
@@ -712,7 +738,7 @@ int main(int argc, char **argv) {
                 void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
                 if (setOrientation) setOrientation([w[1] intValue]);
                 report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
-            } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { mtlLib(w[1]);
+            } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
             } else if ([cmd isEqualToString:@"gltest"]) { glTest();
             } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
                 gTouchSender = [w[1] isEqualToString:@"fixed"] ? 0x8000000817319375ULL : 0; report(@"touch sender -> %#llx", touchSender());
