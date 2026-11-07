@@ -736,6 +736,43 @@ static int devChild(const char *exe, const char *turnip) {
     return result;
 }
 
+// diag3: Metal's own path to the plugin, step by step, in a child with NMB_LOG_STDERR=1: the system default device and the device list,
+// then the bundle by hand (load, principal class, the publish file beside it, the image path dladdr gives the plugin) and its
+// initWithAcceleratorPort: on the IOAcceleratorES service.
+@protocol X910AccelInit
+- (id)initWithAcceleratorPort:(unsigned)port;
+@end
+static int mtlDevChild(const char *bundlePath) {
+    setenv("NMB_LOG_STDERR", "1", 1);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    @autoreleasepool {
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        printf("MTLCreateSystemDefaultDevice -> %s (%s)\n", d ? "DEVICE" : "nil", d ? d.name.UTF8String : "-");
+        NSArray *all = MTLCopyAllDevices();
+        printf("MTLCopyAllDevices -> %lu\n", (unsigned long)all.count);
+        NSString *path = @(bundlePath);
+        NSBundle *b = [NSBundle bundleWithPath:path];
+        NSError *err = nil;
+        BOOL loaded = [b loadAndReturnError:&err];
+        printf("bundle %s: %s load %d error %s principal %s\n", bundlePath, b ? "found" : "nil", loaded, err ? err.description.UTF8String : "-",
+               NSStringFromClass(b.principalClass).UTF8String ?: "-");
+        NSString *publish = [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+        printf("publish %s access %d\n", publish.UTF8String, access(publish.fileSystemRepresentation, R_OK));
+        void *sym = dlsym(RTLD_DEFAULT, "native_bridge_metal_open");
+        Dl_info info = {};
+        if (sym && dladdr(sym, &info)) printf("plugin image %s\n", info.dli_fname);
+        else printf("plugin image: native_bridge_metal_open not found\n");
+        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAcceleratorES"));
+        printf("IOAcceleratorES service %u\n", service);
+        Class cls = b.principalClass;
+        if (cls && service) {
+            id dev = [(id<X910AccelInit>)[cls alloc] initWithAcceleratorPort:service];
+            printf("initWithAcceleratorPort -> %s\n", dev ? [NSStringFromClass([dev class]) UTF8String] : "nil");
+        }
+    }
+    return 0;
+}
+
 @protocol X910EAGL
 - (instancetype)initWithAPI:(NSUInteger)api;
 @end
@@ -819,6 +856,19 @@ static void pathInfo(NSString *p) {
            r ? rp : "-", gr, gr == 0 ? gp : "-", ref.absoluteString, round.path, fileRes, volRes);
 }
 
+// gl6: where a sandboxed app kept a file (its container's UUID is not known here): every path under DIR, at most DEPTH levels down, whose
+// last component is NAME. Symbolic links are not followed.
+static void findName(NSString *dir, NSString *name, int depth) {
+    NSDirectoryEnumerator *e = [[NSFileManager defaultManager] enumeratorAtURL:[NSURL fileURLWithPath:dir] includingPropertiesForKeys:nil
+                                                                       options:0 errorHandler:^BOOL(NSURL *u, NSError *err) { return YES; }];
+    unsigned found = 0;
+    for (NSURL *u in e) {
+        if ((int)e.level > depth) { [e skipDescendants]; continue; }
+        if ([u.lastPathComponent isEqualToString:name]) { report(@"find %@", u.path); if (++found >= 40) break; }
+    }
+    report(@"find %@ %@ depth %d: %u", dir, name, depth, found);
+}
+
 static bool gHid;
 // remote1: one script/remote command; false for "log end".
 static bool runLine(NSString *line) {
@@ -891,6 +941,8 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
         } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
         } else if ([cmd isEqualToString:@"gltest"]) { glTest();
+        } else if ([cmd isEqualToString:@"find"] && w.count > 3) { findName(w[1], w[2], [w[3] intValue]);
+        } else if ([cmd isEqualToString:@"mtldev"] && w.count > 1) { spawnReport(@"mtldev", @[@"--mtldev", w[1]]);
         } else if ([cmd isEqualToString:@"devtest"] && w.count > 2) { spawnReport(@"devtest", @[@"--devtest", w[1], w[2]]);
         } else if ([cmd isEqualToString:@"pathinfo"] && w.count > 1) { pathInfo([line substringFromIndex:9]);
         } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
@@ -1007,6 +1059,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
     if (argc > 3 && !strcmp(argv[1], "--devtest")) return devChild(argv[2], argv[3]);
+    if (argc > 2 && !strcmp(argv[1], "--mtldev")) return mtlDevChild(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "--cibundle")) return ciBundleChild();
     if (argc > 2 && !strcmp(argv[1], "--mtllib")) { @autoreleasepool { gReport = [NSFileHandle fileHandleWithStandardOutput]; mtlLib(@(argv[2])); } return 0; }
     @autoreleasepool {
