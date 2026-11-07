@@ -527,6 +527,8 @@ static void holdOrientation(int n, unsigned seconds) {
     unsigned sets = 0;
     for (CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); CFAbsoluteTimeGetCurrent() - t0 < seconds; sleep(5)) {setOrientation((uint8_t)n); ++sets;}
     report(@"orientation %d held for %u s (%u sets), now %d", n, seconds, sets, getOrientation ? getOrientation() : -1);
+    // use10: then every 30 s for good (a restarted backboardd starts unrotated; there is no accelerometer yet).
+    for (;;) {sleep(30); setOrientation((uint8_t)n);}
 }
 
 int main(int argc, char **argv) {
