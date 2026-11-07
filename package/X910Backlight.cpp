@@ -229,6 +229,25 @@ class X910Backlight : public IOService {
         OSSafeReleaseNULL(it); OSSafeReleaseNULL(props);
         node->release();
     }
+    // bl10: CoreBrightness's display (DisplayCreateWithCapabilitiesAndID) asks the backlight for its calibration
+    // ([CBBacklightNode getBacklightCalibration:] -> getBacklightCalibrationParser: reads "backlight-calibration-parameters", a dictionary of
+    // lMaxProduct, lMidProduct, lMinProduct, lMaxPanel, lMidPanel, lMinPanel in 16.16 nits plus an optional milliAmps2NitsScaleFactor).
+    // Real iPads get it from DCP. Without it the fallback reads the display's nits table before it exists: bl9 (r40, CoreBrightness out of
+    // VM mode) crashed backboardd at 102 s (`ldr s2,[x8]`, x8 = 0, DisplayCreateWithCapabilitiesAndID+0x448) and launchd rebooted
+    // userspace. Max = the user-accessible maximum this driver maps to DCS 2047, mid 140 nits (LmidProduct of iPad17,3's /backlight),
+    // min 2 nits (DCS level ~4 at 1000 nits).
+    void publishCalibration() {
+        if (getProperty("backlight-calibration-parameters")) return;
+        const uint32_t maxNits = (uint32_t)gMaxNits16, midNits = 140u << 16, minNits = 2u << 16;
+        const struct {const char *key; uint32_t value;} entries[6] = {{"lMaxProduct", maxNits}, {"lMidProduct", midNits},
+            {"lMinProduct", minNits}, {"lMaxPanel", maxNits}, {"lMidPanel", midNits}, {"lMinPanel", minNits}};
+        OSDictionary *calibration = OSDictionary::withCapacity(6);
+        if (!calibration) return;
+        for (const auto &e : entries)
+            if (OSNumber *n = OSNumber::withNumber((unsigned long long)e.value, 32)) {calibration->setObject(e.key, n); n->release();}
+        setProperty("backlight-calibration-parameters", calibration);
+        calibration->release();
+    }
 public:
     bool startBacklight() {
         loop = IOWorkLoop::workLoop();
@@ -248,6 +267,7 @@ public:
         if (control == 1 && impersonate()) {setProperty("NativeSandboxGrantProcess", "backboardd"); setProperty("backlight-control", true);}
         const bool impersonated = control == 1 && gAppleClass;
         copyNodeProperties();
+        publishCalibration();
         publish(level);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
