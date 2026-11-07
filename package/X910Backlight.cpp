@@ -62,6 +62,7 @@ uint64_t gMaxNits16 = 1000ull << 16;
 // luminance 7.7/95/155/219 at DCS 128/512/1024/2047), CoreBrightness's slider spans 2..~1000 nits with 140 at its middle; a straight line
 // over 1000 nits left the middle dim (DCS ~286), one over 500 saturated from 0.7 of the slider. level = 2047 * (nits / max)^0.75 keeps
 // the whole slider useful and the middle readable (140 nits -> ~470, 38 -> ~176, 493 -> ~1200).
+constexpr uint64_t kLowLevel = 64;
 static uint64_t isqrt64(uint64_t x) {
     uint64_t r = 0, bit = 1ull << 62;
     while (bit > x) bit >>= 2;
@@ -75,7 +76,8 @@ static uint64_t nitsToLevel(uint64_t nits16) {
     const uint64_t s = isqrt64(f << 20);                      // x^0.5 in Q20
     const uint64_t q = isqrt64(s << 20);                      // x^0.25 in Q20
     const uint64_t p = (s * q) >> 20;                         // x^0.75 in Q20
-    return (p * kMaxLevel + (1u << 19)) >> 20;
+    // bl13: a floor for the slider's lower fifth (use12t: 0.05-0.2 gave DCS 19-47, the panel nearly dark below ~100).
+    return kLowLevel + ((p * (kMaxLevel - kLowLevel) + (1u << 19)) >> 20);
 }
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
