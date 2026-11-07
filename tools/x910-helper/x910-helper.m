@@ -608,6 +608,41 @@ static int ciBundleChild(void) {
     }
 }
 
+// ci6: the Home button as a keyboard event (consumer page 0x0c, Menu 0x40): rotation does not touch buttons, so it reaches the Home
+// Screen where synthetic swipes do nothing (CA_MAIN_DISPLAY_ORIENTATION=1, rot3/rot4).
+static void homeButton(void) {
+    if (!loadHid() || !ensureClient()) return;
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    IOHIDEventRef (*createKey)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t) =
+        h ? (IOHIDEventRef (*)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t))dlsym(h, "IOHIDEventCreateKeyboardEvent") : NULL;
+    if (!createKey) { report(@"homebutton: no IOHIDEventCreateKeyboardEvent"); return; }
+    for (int down = 1; down >= 0; --down) {
+        IOHIDEventRef e = createKey(kCFAllocatorDefault, mach_absolute_time(), 0x0c, 0x40, (Boolean)down, 0);
+        if (!e) continue;
+        if (pSetSenderID) pSetSenderID(e, 0x8000000817319376ULL);
+        pDispatchEvent(gClient, e);
+        CFRelease(e);
+        usleep(80000);
+    }
+    report(@"homebutton sent");
+}
+// ci6: SIGTERM to every process named (p_comm prefix) — iconservicesagent re-renders after iconpurge; launchd restarts it on demand.
+static void killProc(NSString *name) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL}; size_t len = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0)) return;
+    len += 32 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *procs = malloc(len);
+    if (!procs || sysctl(mib, 3, procs, &len, NULL, 0)) { free(procs); return; }
+    const char *want = name.UTF8String; const size_t wantLen = strlen(want) < MAXCOMLEN ? strlen(want) : MAXCOMLEN;
+    NSMutableArray *killed = [NSMutableArray array];
+    for (size_t i = 0; i < len / sizeof(struct kinfo_proc); ++i)
+        if (!strncmp(procs[i].kp_proc.p_comm, want, wantLen) && procs[i].kp_proc.p_pid != getpid()) {
+            kill(procs[i].kp_proc.p_pid, SIGTERM); [killed addObject:@(procs[i].kp_proc.p_pid)];
+        }
+    free(procs);
+    report(@"killproc %@ -> %@", name, killed.count ? [killed componentsJoinedByString:@","] : @"none");
+}
+
 // ci4: a child of the helper runs args (its own stdout/stderr captured, whole output in Logs/x910-<tag>-<pid>.txt); ci3's in-process
 // mtllib got the helper killed by jetsam (launchd's 6 MB inactive limit for daemons) as soon as Metal loaded.
 static void spawnReport(NSString *tag, NSArray<NSString *> *args) {
@@ -773,6 +808,8 @@ int main(int argc, char **argv) {
                 void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
                 if (setOrientation) setOrientation([w[1] intValue]);
                 report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+            } else if ([cmd isEqualToString:@"homebutton"]) { homeButton();
+            } else if ([cmd isEqualToString:@"killproc"] && w.count > 1) { killProc(w[1]);
             } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
             } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
             } else if ([cmd isEqualToString:@"gltest"]) { glTest();
