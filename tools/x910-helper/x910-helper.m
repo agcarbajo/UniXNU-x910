@@ -557,8 +557,58 @@ static void holdOrientation(int n, unsigned seconds) {
     for (;;) {sleep(30); setOrientation((uint8_t)n);}
 }
 
+// gl1: OpenGL ES on this port (Geometry Dash's cocos2d-x died at launch on std::string(glGetString(GL_VENDOR)) = NULL, gd2; Core
+// Image's GL context is nil, ico2). In a spawned child: EAGLContext for ES3 and ES2, make it current, the GL strings and glGetError.
+static int glChild(void) {
+    @autoreleasepool {
+        void *h = dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW);
+        printf("OpenGLES %s\n", h ? "loaded" : dlerror());
+        Class EAGL = NSClassFromString(@"EAGLContext");
+        if (!EAGL) { printf("no EAGLContext class\n"); return 2; }
+        const unsigned char *(*glGetStringP)(unsigned) = h ? (const unsigned char *(*)(unsigned))dlsym(h, "glGetString") : NULL;
+        unsigned (*glGetErrorP)(void) = h ? (unsigned (*)(void))dlsym(h, "glGetError") : NULL;
+        int rc = 3;
+        for (int api = 3; api >= 2; --api) {
+            id ctx = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([EAGL alloc], sel_registerName("initWithAPI:"), (NSUInteger)api);
+            printf("ES%d ctx %s\n", api, ctx ? [[ctx description] UTF8String] : "nil");
+            fflush(stdout);
+            if (!ctx) continue;
+            BOOL cur = ((BOOL (*)(id, SEL, id))objc_msgSend)(EAGL, sel_registerName("setCurrentContext:"), ctx);
+            printf("ES%d current %d\n", api, cur);
+            if (glGetStringP) {
+                const unsigned names[4] = {0x1F00, 0x1F01, 0x1F02, 0x8B8C};
+                for (unsigned i = 0; i < 4; ++i) { const unsigned char *str = glGetStringP(names[i]); printf("ES%d 0x%x = %s\n", api, names[i], str ? (const char *)str : "(null)"); }
+            }
+            if (glGetErrorP) printf("ES%d glGetError 0x%x\n", api, glGetErrorP());
+            fflush(stdout);
+            rc = 0;
+        }
+        return rc;
+    }
+}
+static void glTest(void) {
+    char me[PATH_MAX]; uint32_t n = sizeof me;
+    if (_NSGetExecutablePath(me, &n)) { report(@"gltest: no path"); return; }
+    int fds[2]; pipe(fds);
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+    char *argv[] = {me, "--gltest", "x", NULL};
+    pid_t pid = 0; int rc = posix_spawn(&pid, me, &fa, NULL, argv, environ);
+    close(fds[1]);
+    NSMutableData *buf = [NSMutableData data]; char chunk[512]; ssize_t got;
+    while ((got = read(fds[0], chunk, sizeof chunk)) > 0 && buf.length < 8192) [buf appendBytes:chunk length:(NSUInteger)got];
+    close(fds[0]);
+    int st = 0; if (!rc) waitpid(pid, &st, 0);
+    NSString *how = WIFSIGNALED(st) ? [NSString stringWithFormat:@"signal %d", WTERMSIG(st)] : [NSString stringWithFormat:@"exit %d", WEXITSTATUS(st)];
+    NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
+    report(@"gltest pid %d rc %d %@ | %@", pid, rc, how, [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
+    posix_spawn_file_actions_destroy(&fa);
+}
+
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
+    if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
     @autoreleasepool {
         // The tweaks apply at every boot (the use menus have no room for another argument); x910-notweaks=1 turns them off.
         const bool tweaks = !bootArgHas("x910-notweaks=1"), tests = enabledByBootArgs();
@@ -645,6 +695,7 @@ int main(int argc, char **argv) {
                 void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
                 if (setOrientation) setOrientation([w[1] intValue]);
                 report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+            } else if ([cmd isEqualToString:@"gltest"]) { glTest();
             } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
                 gTouchSender = [w[1] isEqualToString:@"fixed"] ? 0x8000000817319375ULL : 0; report(@"touch sender -> %#llx", touchSender());
             } else if ([cmd isEqualToString:@"touchrot"] && w.count > 1) { gTouchRot = [w[1] intValue] & 3; report(@"touchrot %d", gTouchRot);
