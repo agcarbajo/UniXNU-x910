@@ -58,8 +58,25 @@ constexpr uint32_t kDmaLowPower = 1u << 26, kDmaFromMemory = 1u << 28, kDmaDone 
 constexpr uint32_t kMaxLevel = 0x7ff, kMinOn = 16, kStepMs = 16, kDoneWaitUs = 20000, kPollUs = 100, kMaxNits = 600;
 // bl9: the panel maximum in 16.16 nits for brightness-nits, from /backlight user-accessible-max-nits (1000 nits on iPad17,3).
 uint64_t gMaxNits16 = 1000ull << 16;
-// bl11: the X910 panel maximum outside HBM, 16.16 nits.
-constexpr uint32_t kX910PanelNits16 = 500u << 16;
+// bl12: CoreBrightness's nits (16.16) to the panel's DCS 0x51 level. The panel's light is about linear in the level (bl13: camera
+// luminance 7.7/95/155/219 at DCS 128/512/1024/2047), CoreBrightness's slider spans 2..~1000 nits with 140 at its middle; a straight line
+// over 1000 nits left the middle dim (DCS ~286), one over 500 saturated from 0.7 of the slider. level = 2047 * (nits / max)^0.75 keeps
+// the whole slider useful and the middle readable (140 nits -> ~470, 38 -> ~176, 493 -> ~1200).
+static uint64_t isqrt64(uint64_t x) {
+    uint64_t r = 0, bit = 1ull << 62;
+    while (bit > x) bit >>= 2;
+    while (bit) { if (x >= r + bit) {x -= r + bit; r = (r >> 1) + bit;} else r >>= 1; bit >>= 2; }
+    return r;
+}
+static uint64_t nitsToLevel(uint64_t nits16) {
+    if (!nits16) return 0;
+    if (nits16 >= gMaxNits16) return kMaxLevel;
+    const uint64_t f = (nits16 << 20) / gMaxNits16;          // x in Q20
+    const uint64_t s = isqrt64(f << 20);                      // x^0.5 in Q20
+    const uint64_t q = isqrt64(s << 20);                      // x^0.25 in Q20
+    const uint64_t p = (s * q) >> 20;                         // x^0.75 in Q20
+    return (p * kMaxLevel + (1u << 19)) >> 20;
+}
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gDsi;
@@ -215,10 +232,6 @@ class X910Backlight : public IOService {
         // 1000: with 1000 CoreBrightness's 140 nits default came out at DCS ~286 (14 %), very dim (use10t). The service publishes the
         // panel's own maximum before the node is copied (copied keys never replace one already set), and the calibration and the
         // nits-to-DCS mapping use it.
-        {
-            const uint32_t nits16 = kX910PanelNits16;
-            if (OSData *max = OSData::withBytes(&nits16, sizeof nits16)) {setProperty("user-accessible-max-nits", max); max->release();}
-        }
         IORegistryEntry *node = IORegistryEntry::fromPath("/backlight", IORegistryEntry::getPlane("IODeviceTree"));
         if (!node) {native_backlight_stats[15] = -1; return;}
         OSDictionary *props = node->dictionaryWithProperties();
@@ -235,7 +248,8 @@ class X910Backlight : public IOService {
             OSData *max = OSDynamicCast(OSData, props->getObject("user-accessible-max-nits"));
             uint32_t v = 0;
             if (max && max->getLength() >= 4) {memcpy(&v, max->getBytesNoCopy(), 4); if (v >= (16u << 16)) gMaxNits16 = v;}
-            if (gMaxNits16 > kX910PanelNits16) gMaxNits16 = kX910PanelNits16;   // bl11
+            // bl12: no cap here any more: CoreBrightness's slider still asks up to ~1000 nits (bl13 sweep: slider 0.7 -> 493 nits), so a
+            // 500-nit maximum saturated the panel from ~0.7 of the slider (owner: "from half the slider it is already at max").
         }
         OSSafeReleaseNULL(it); OSSafeReleaseNULL(props);
         node->release();
@@ -297,7 +311,7 @@ public:
             // bl9: CoreBrightness (Display.m) sends signed 16.16 nits; scaled over the panel maximum, rounded, never 0 for a lit panel.
             const int32_t raw = (int32_t)nits->unsigned32BitValue();
             const uint64_t v = raw > 0 ? (uint64_t)raw : 0;
-            uint64_t lvl = v >= gMaxNits16 ? kMaxLevel : (v * kMaxLevel + gMaxNits16 / 2) / gMaxNits16;
+            uint64_t lvl = nitsToLevel(v);
             if (v && !lvl) lvl = 1;
             OSNumber *level = OSNumber::withNumber(lvl, 32);
             if (level) {dictionary->setObject("brightness", level); level->release();}
