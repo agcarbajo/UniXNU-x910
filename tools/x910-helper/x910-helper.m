@@ -29,6 +29,10 @@
 #include <mach/mach_time.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #import <CoreImage/CoreImage.h>
@@ -52,12 +56,14 @@ static void (*pSetSenderID)(IOHIDEventRef, uint64_t);
 static void (*pDispatchEvent)(IOHIDEventSystemClientRef, IOHIDEventRef);
 
 static NSFileHandle *gReport;
+static int gRemoteFd = -1;   // remote1: the connected client while it runs a command (report lines go to it too)
 static void report(NSString *format, ...) {
     va_list args; va_start(args, format);
     NSString *text = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
     NSString *line = [NSString stringWithFormat:@"X910HELPER %.1f %@\n", [[NSDate date] timeIntervalSince1970], text];
     @synchronized (gReport) {   // log1: the log stream reports from its own queue
+        if (gRemoteFd >= 0) { NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(gRemoteFd, d.bytes, d.length); }
         [gReport writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
         [gReport synchronizeFile];
     }
@@ -717,6 +723,186 @@ static void glTest(void) {
     posix_spawn_file_actions_destroy(&fa);
 }
 
+static bool gHid;
+// remote1: one script/remote command; false for "log end".
+static bool runLine(NSString *line) {
+        NSArray<NSString *> *w = [line componentsSeparatedByString:@" "];
+        NSString *cmd = w[0];
+        if ([cmd isEqualToString:@"sleep"] && w.count > 1) { sleep((unsigned)[w[1] intValue]); }
+        else if ([cmd isEqualToString:@"log"]) { report(@"%@", [line substringFromIndex:4]); if ([line isEqualToString:@"log end"]) return false; }   // bl4: a rewritten script kept the old file's tail
+        else if ([cmd isEqualToString:@"open-app"] && w.count > 1) {
+            id ws = workspace();
+            BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openApplicationWithBundleID:) withObject:w[1]] : NO;
+            report(@"open-app %@ -> %d", w[1], ok);
+        } else if ([cmd isEqualToString:@"open-fbs"] && w.count > 1) {
+            // FrontBoard's own launch request (entitlement com.apple.frontboard.launchapplications), as SpringBoard's clients use it.
+            dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
+            Class svc = NSClassFromString(@"FBSSystemService");
+            id service = svc ? [svc performSelector:@selector(sharedService)] : nil;
+            if (!service) { report(@"FBSSystemService missing"); return true; }
+            __block NSString *outcome = @"pending";
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            void (^result)(NSError *) = ^(NSError *error) { outcome = error ? [error description] : @"ok"; dispatch_semaphore_signal(done); };
+            NSDictionary *options = @{@"__UnlockDevice": @YES, @"__PromptUnlockDevice": @YES};
+            SEL sel = NSSelectorFromString(@"openApplication:options:withResult:");
+            if ([service respondsToSelector:sel]) {
+                NSMethodSignature *sig = [service methodSignatureForSelector:sel];
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setTarget:service]; [inv setSelector:sel];
+                NSString *bundle = w[1]; id block = [result copy];
+                [inv setArgument:&bundle atIndex:2]; [inv setArgument:&options atIndex:3]; [inv setArgument:&block atIndex:4];
+                [inv invoke];
+                dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+            } else outcome = @"no openApplication:options:withResult:";
+            report(@"open-fbs %@ -> %@", w[1], outcome);
+        } else if ([cmd isEqualToString:@"open-url"] && w.count > 1) {
+            id ws = workspace();
+            NSURL *url = [NSURL URLWithString:w[1]];
+            BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openURL:) withObject:url] : NO;
+            report(@"open-url %@ -> %d", w[1], ok);
+        } else if ([cmd isEqualToString:@"tap"] && w.count > 2) {
+            if (!gHid) gHid = loadHid();
+            if (gHid) tap([w[1] floatValue], [w[2] floatValue]);
+        } else if ([cmd isEqualToString:@"bl"] && w.count > 1) { blSet([w[1] intValue]);
+        } else if ([cmd isEqualToString:@"sound"] && w.count > 1) {
+            void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
+            void (*play)(uint32_t) = at ? dlsym(at, "AudioServicesPlaySystemSound") : NULL;
+            if (play) play((uint32_t)[w[1] intValue]);
+            report(@"sound %@ -> %d", w[1], play != NULL);
+        } else if ([cmd isEqualToString:@"bks"]) { if (loadBks()) report(@"bks %.3f", pBksGet());
+        } else if ([cmd isEqualToString:@"bksset"] && w.count > 1) { if (loadBks()) { pBksSet([w[1] floatValue], 1); report(@"bksset %.3f -> %.3f", [w[1] floatValue], pBksGet()); }
+        } else if ([cmd isEqualToString:@"bkswatch"] && w.count > 1) { bksWatch((unsigned)[w[1] intValue], w.count > 2);
+        } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
+        } else if ([cmd isEqualToString:@"alive"] && w.count > 1) { alive(w[1]);
+        } else if ([cmd isEqualToString:@"unlock"]) { unlockDevice();
+        } else if (([cmd isEqualToString:@"oslog"] || [cmd isEqualToString:@"oslogbg"]) && w.count > 2) {
+            unsigned flags = 0x100; int most = 300;
+            if (w.count > 3) flags = (unsigned)strtoul(w[3].UTF8String, NULL, 16);
+            if (w.count > 4) most = [w[4] intValue];
+            oslogFor((unsigned)[w[1] intValue], w[2], flags, most, [cmd isEqualToString:@"oslogbg"]);
+        } else if ([cmd isEqualToString:@"orient"] && w.count > 1) {
+            // rot1: backboardd's automation SPI (entitlement com.apple.backboardd.setDeviceOrientation): device orientation 1 portrait,
+            // 3 landscapeLeft (home on the right), 4 landscapeRight. With CA_MAIN_DISPLAY_ORIENTATION=1 on backboardd the display is
+            // portrait-native and the UI turns to landscape on 3 (or 4), as a real iPad turned on its side.
+            void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+            void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
+            if (setOrientation) setOrientation([w[1] intValue]);
+            report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+        } else if ([cmd isEqualToString:@"homebutton"]) { homeButton();
+        } else if ([cmd isEqualToString:@"killproc"] && w.count > 1) { killProc(w[1]);
+        } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
+        } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
+        } else if ([cmd isEqualToString:@"gltest"]) { glTest();
+        } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
+            gTouchSender = [w[1] isEqualToString:@"fixed"] ? 0x8000000817319375ULL : 0; report(@"touch sender -> %#llx", touchSender());
+        } else if ([cmd isEqualToString:@"touchrot"] && w.count > 1) { gTouchRot = [w[1] intValue] & 3; report(@"touchrot %d", gTouchRot);
+        } else if ([cmd isEqualToString:@"orientwait"] && w.count > 1) {
+            // rot2: set the device orientation every 2 s until backboardd reports it (the first sets can land before
+            // backboardd's HID orientation manager exists), for at most [s] seconds (default 120).
+            void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+            void (*setOrientation)(uint8_t) = h ? (void (*)(uint8_t))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
+            int (*getOrientation)(void) = h ? (int (*)(void))dlsym(h, "BKHIDServicesGetCurrentDeviceOrientation") : NULL;
+            if (!setOrientation || !getOrientation) { report(@"orientwait: no symbol"); return true; }
+            const int want = [w[1] intValue], most = w.count > 2 ? [w[2] intValue] : 120;
+            int now = -1, tries = 0;
+            for (CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); CFAbsoluteTimeGetCurrent() - t0 < most; ) {
+                setOrientation((uint8_t)want); tries++; usleep(300000);
+                if ((now = getOrientation()) == want) break;
+                sleep(2);
+            }
+            report(@"orientwait %d -> now %d after %d tries", want, now, tries);
+        } else if ([cmd isEqualToString:@"press"] && w.count > 3) {
+            if (!gHid) gHid = loadHid();
+            if (gHid) press([w[1] floatValue], [w[2] floatValue], (unsigned)[w[3] intValue]);
+        } else if ([cmd isEqualToString:@"swipe"] && w.count > 5) {
+            if (!gHid) gHid = loadHid();
+            if (gHid) swipe([w[1] floatValue], [w[2] floatValue], [w[3] floatValue], [w[4] floatValue], (unsigned)[w[5] intValue]);
+        } else if ([cmd isEqualToString:@"citest"] && w.count > 2) { ciTest(w[1], w[2]);
+        } else if ([cmd isEqualToString:@"icontest"] && w.count > 1) { iconTest(w[1]);
+        } else if ([cmd isEqualToString:@"envof"] && w.count > 1) { envOf(w[1]);
+        } else if ([cmd isEqualToString:@"iconls"]) { iconLs();
+        } else if ([cmd isEqualToString:@"iconpurge"]) { iconPurge();
+        } else report(@"unknown: %@", line);
+    return true;
+}
+
+// remote1 (owner's idea, 2026-11-07): control from the Mac over Wi-Fi once iPadOS is up. Only with etc/x910/remote (a random token made on
+// the Mac, never in the report): TCP 7910; the first line must be the token; then each line is a script command (its report lines come
+// back, then "END"), or "cat <path>" ("OK <bytes>" + the bytes), "ls <path>", "ip", "quit". One client at a time.
+static NSString *ipList(void) {
+    struct ifaddrs *ifs = NULL; NSMutableArray *a = [NSMutableArray array];
+    if (!getifaddrs(&ifs)) {
+        for (struct ifaddrs *i = ifs; i; i = i->ifa_next)
+            if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && strcmp(i->ifa_name, "lo0")) {
+                char b[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, b, sizeof b);
+                [a addObject:[NSString stringWithFormat:@"%s=%s", i->ifa_name, b]];
+            }
+        freeifaddrs(ifs);
+    }
+    return a.count ? [a componentsJoinedByString:@" "] : @"none";
+}
+static void sendAll(int fd, const void *p, size_t n) { const char *c = p; while (n) { ssize_t w = write(fd, c, n); if (w <= 0) return; c += w; n -= (size_t)w; } }
+static void sendText(int fd, NSString *t) { NSData *d = [t dataUsingEncoding:NSUTF8StringEncoding]; sendAll(fd, d.bytes, d.length); }
+static void remoteClient(int c, NSString *token) {
+    FILE *in = fdopen(dup(c), "r");
+    if (!in) return;
+    char *buf = NULL; size_t cap = 0; ssize_t got;
+    bool authed = false;
+    while ((got = getline(&buf, &cap, in)) > 0) {
+        NSString *line = [[[NSString alloc] initWithBytes:buf length:(NSUInteger)got encoding:NSUTF8StringEncoding]
+                          stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!authed) {
+            if (line.length != token.length || ![line isEqualToString:token]) { sendText(c, @"DENIED\n"); report(@"remote: denied a client"); break; }
+            authed = true; sendText(c, [NSString stringWithFormat:@"X910 remote ready %@\n", ipList()]); report(@"remote: client authenticated");
+            continue;
+        }
+        if (!line.length) continue;
+        if ([line isEqualToString:@"quit"]) break;
+        @autoreleasepool {
+            if ([line hasPrefix:@"cat "]) {
+                NSData *d = [NSData dataWithContentsOfFile:[line substringFromIndex:4] options:NSDataReadingMappedIfSafe error:nil];
+                if (d && d.length <= 256u * 1024 * 1024) { sendText(c, [NSString stringWithFormat:@"OK %lu\n", (unsigned long)d.length]); sendAll(c, d.bytes, d.length); }
+                else sendText(c, @"ERR cannot read\n");
+            } else if ([line hasPrefix:@"ls "]) {
+                NSString *dir = [line substringFromIndex:3]; NSMutableString *out = [NSMutableString string];
+                for (NSString *n in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
+                    NSDictionary *at = [[NSFileManager defaultManager] attributesOfItemAtPath:[dir stringByAppendingPathComponent:n] error:nil];
+                    [out appendFormat:@"%@ %@ %@\n", at.fileType == NSFileTypeDirectory ? @"d" : @"-", at[NSFileSize] ?: @0, n];
+                }
+                [out appendString:@"END\n"]; sendText(c, out);
+            } else if ([line isEqualToString:@"ip"]) {
+                sendText(c, [ipList() stringByAppendingString:@"\nEND\n"]);
+            } else {
+                @synchronized (gReport) { gRemoteFd = c; }
+                runLine(line);
+                @synchronized (gReport) { gRemoteFd = -1; }
+                sendText(c, @"END\n");
+            }
+        }
+    }
+    free(buf); fclose(in);
+}
+static bool startRemote(void) {
+    NSString *token = [[NSString stringWithContentsOfFile:@"/private/var/ngpu/etc/x910/remote" encoding:NSUTF8StringEncoding error:nil]
+                       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (token.length < 16) return false;
+    dispatch_async(dispatch_queue_create("x910.remote", DISPATCH_QUEUE_SERIAL), ^{
+        int s = socket(AF_INET, SOCK_STREAM, 0); int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in a = {0}; a.sin_len = sizeof a; a.sin_family = AF_INET; a.sin_port = htons(7910); a.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4)) { report(@"remote: socket/bind/listen errno %d", errno); if (s >= 0) close(s); return; }
+        report(@"remote: listening on 7910 (%@)", ipList());
+        for (;;) {
+            int c = accept(s, NULL, NULL);
+            if (c < 0) { if (errno != EINTR) sleep(1); continue; }
+            int on = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+            remoteClient(c, token);
+            close(c);
+        }
+    });
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
@@ -737,114 +923,19 @@ int main(int argc, char **argv) {
         report(@"start uid %d pid %d", getuid(), getpid());
         if (tweaks) applyTweaks();
         const int orientation = bootOrientation();
-        if (!tests) { importFiles(); if (orientation) holdOrientation(orientation, 300); return 0; }
+        const bool remote = startRemote();
+        if (!tests) { importFiles(); if (orientation) holdOrientation(orientation, 300); if (remote) for (;;) pause(); return 0; }
         if (orientation) dispatch_async(dispatch_get_global_queue(0, 0), ^{ holdOrientation(orientation, 300); });
         dispatch_async(dispatch_get_global_queue(0, 0), ^{ importFiles(); });
         NSString *script = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"helper.txt"] encoding:NSUTF8StringEncoding error:nil];
         if (!script) { report(@"no script"); return 0; }
-        bool hid = false;
         for (NSString *raw in [script componentsSeparatedByString:@"\n"]) {
             NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
             if (!line.length || [line hasPrefix:@"#"]) continue;
-            NSArray<NSString *> *w = [line componentsSeparatedByString:@" "];
-            NSString *cmd = w[0];
-            if ([cmd isEqualToString:@"sleep"] && w.count > 1) { sleep((unsigned)[w[1] intValue]); }
-            else if ([cmd isEqualToString:@"log"]) { report(@"%@", [line substringFromIndex:4]); if ([line isEqualToString:@"log end"]) break; }   // bl4: a rewritten script kept the old file's tail
-            else if ([cmd isEqualToString:@"open-app"] && w.count > 1) {
-                id ws = workspace();
-                BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openApplicationWithBundleID:) withObject:w[1]] : NO;
-                report(@"open-app %@ -> %d", w[1], ok);
-            } else if ([cmd isEqualToString:@"open-fbs"] && w.count > 1) {
-                // FrontBoard's own launch request (entitlement com.apple.frontboard.launchapplications), as SpringBoard's clients use it.
-                dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
-                Class svc = NSClassFromString(@"FBSSystemService");
-                id service = svc ? [svc performSelector:@selector(sharedService)] : nil;
-                if (!service) { report(@"FBSSystemService missing"); continue; }
-                __block NSString *outcome = @"pending";
-                dispatch_semaphore_t done = dispatch_semaphore_create(0);
-                void (^result)(NSError *) = ^(NSError *error) { outcome = error ? [error description] : @"ok"; dispatch_semaphore_signal(done); };
-                NSDictionary *options = @{@"__UnlockDevice": @YES, @"__PromptUnlockDevice": @YES};
-                SEL sel = NSSelectorFromString(@"openApplication:options:withResult:");
-                if ([service respondsToSelector:sel]) {
-                    NSMethodSignature *sig = [service methodSignatureForSelector:sel];
-                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                    [inv setTarget:service]; [inv setSelector:sel];
-                    NSString *bundle = w[1]; id block = [result copy];
-                    [inv setArgument:&bundle atIndex:2]; [inv setArgument:&options atIndex:3]; [inv setArgument:&block atIndex:4];
-                    [inv invoke];
-                    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
-                } else outcome = @"no openApplication:options:withResult:";
-                report(@"open-fbs %@ -> %@", w[1], outcome);
-            } else if ([cmd isEqualToString:@"open-url"] && w.count > 1) {
-                id ws = workspace();
-                NSURL *url = [NSURL URLWithString:w[1]];
-                BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openURL:) withObject:url] : NO;
-                report(@"open-url %@ -> %d", w[1], ok);
-            } else if ([cmd isEqualToString:@"tap"] && w.count > 2) {
-                if (!hid) hid = loadHid();
-                if (hid) tap([w[1] floatValue], [w[2] floatValue]);
-            } else if ([cmd isEqualToString:@"bl"] && w.count > 1) { blSet([w[1] intValue]);
-            } else if ([cmd isEqualToString:@"sound"] && w.count > 1) {
-                void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
-                void (*play)(uint32_t) = at ? dlsym(at, "AudioServicesPlaySystemSound") : NULL;
-                if (play) play((uint32_t)[w[1] intValue]);
-                report(@"sound %@ -> %d", w[1], play != NULL);
-            } else if ([cmd isEqualToString:@"bks"]) { if (loadBks()) report(@"bks %.3f", pBksGet());
-            } else if ([cmd isEqualToString:@"bksset"] && w.count > 1) { if (loadBks()) { pBksSet([w[1] floatValue], 1); report(@"bksset %.3f -> %.3f", [w[1] floatValue], pBksGet()); }
-            } else if ([cmd isEqualToString:@"bkswatch"] && w.count > 1) { bksWatch((unsigned)[w[1] intValue], w.count > 2);
-            } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
-            } else if ([cmd isEqualToString:@"alive"] && w.count > 1) { alive(w[1]);
-            } else if ([cmd isEqualToString:@"unlock"]) { unlockDevice();
-            } else if (([cmd isEqualToString:@"oslog"] || [cmd isEqualToString:@"oslogbg"]) && w.count > 2) {
-                unsigned flags = 0x100; int most = 300;
-                if (w.count > 3) flags = (unsigned)strtoul(w[3].UTF8String, NULL, 16);
-                if (w.count > 4) most = [w[4] intValue];
-                oslogFor((unsigned)[w[1] intValue], w[2], flags, most, [cmd isEqualToString:@"oslogbg"]);
-            } else if ([cmd isEqualToString:@"orient"] && w.count > 1) {
-                // rot1: backboardd's automation SPI (entitlement com.apple.backboardd.setDeviceOrientation): device orientation 1 portrait,
-                // 3 landscapeLeft (home on the right), 4 landscapeRight. With CA_MAIN_DISPLAY_ORIENTATION=1 on backboardd the display is
-                // portrait-native and the UI turns to landscape on 3 (or 4), as a real iPad turned on its side.
-                void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
-                void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
-                if (setOrientation) setOrientation([w[1] intValue]);
-                report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
-            } else if ([cmd isEqualToString:@"homebutton"]) { homeButton();
-            } else if ([cmd isEqualToString:@"killproc"] && w.count > 1) { killProc(w[1]);
-            } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
-            } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
-            } else if ([cmd isEqualToString:@"gltest"]) { glTest();
-            } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
-                gTouchSender = [w[1] isEqualToString:@"fixed"] ? 0x8000000817319375ULL : 0; report(@"touch sender -> %#llx", touchSender());
-            } else if ([cmd isEqualToString:@"touchrot"] && w.count > 1) { gTouchRot = [w[1] intValue] & 3; report(@"touchrot %d", gTouchRot);
-            } else if ([cmd isEqualToString:@"orientwait"] && w.count > 1) {
-                // rot2: set the device orientation every 2 s until backboardd reports it (the first sets can land before
-                // backboardd's HID orientation manager exists), for at most [s] seconds (default 120).
-                void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
-                void (*setOrientation)(uint8_t) = h ? (void (*)(uint8_t))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
-                int (*getOrientation)(void) = h ? (int (*)(void))dlsym(h, "BKHIDServicesGetCurrentDeviceOrientation") : NULL;
-                if (!setOrientation || !getOrientation) { report(@"orientwait: no symbol"); continue; }
-                const int want = [w[1] intValue], most = w.count > 2 ? [w[2] intValue] : 120;
-                int now = -1, tries = 0;
-                for (CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); CFAbsoluteTimeGetCurrent() - t0 < most; ) {
-                    setOrientation((uint8_t)want); tries++; usleep(300000);
-                    if ((now = getOrientation()) == want) break;
-                    sleep(2);
-                }
-                report(@"orientwait %d -> now %d after %d tries", want, now, tries);
-            } else if ([cmd isEqualToString:@"press"] && w.count > 3) {
-                if (!hid) hid = loadHid();
-                if (hid) press([w[1] floatValue], [w[2] floatValue], (unsigned)[w[3] intValue]);
-            } else if ([cmd isEqualToString:@"swipe"] && w.count > 5) {
-                if (!hid) hid = loadHid();
-                if (hid) swipe([w[1] floatValue], [w[2] floatValue], [w[3] floatValue], [w[4] floatValue], (unsigned)[w[5] intValue]);
-            } else if ([cmd isEqualToString:@"citest"] && w.count > 2) { ciTest(w[1], w[2]);
-            } else if ([cmd isEqualToString:@"icontest"] && w.count > 1) { iconTest(w[1]);
-            } else if ([cmd isEqualToString:@"envof"] && w.count > 1) { envOf(w[1]);
-            } else if ([cmd isEqualToString:@"iconls"]) { iconLs();
-            } else if ([cmd isEqualToString:@"iconpurge"]) { iconPurge();
-            } else report(@"unknown: %@", line);
+            if (!runLine(line)) break;
         }
         report(@"end");
+        if (remote) for (;;) pause();   // remote1: the server outlives the test script
     }
     return 0;
 }
