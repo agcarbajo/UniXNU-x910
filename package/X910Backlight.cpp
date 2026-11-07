@@ -58,6 +58,8 @@ constexpr uint32_t kDmaLowPower = 1u << 26, kDmaFromMemory = 1u << 28, kDmaDone 
 constexpr uint32_t kMaxLevel = 0x7ff, kMinOn = 16, kStepMs = 16, kDoneWaitUs = 20000, kPollUs = 100, kMaxNits = 600;
 // bl9: the panel maximum in 16.16 nits for brightness-nits, from /backlight user-accessible-max-nits (1000 nits on iPad17,3).
 uint64_t gMaxNits16 = 1000ull << 16;
+// bl11: the X910 panel maximum outside HBM, 16.16 nits.
+constexpr uint32_t kX910PanelNits16 = 500u << 16;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gDsi;
@@ -209,6 +211,14 @@ class X910Backlight : public IOService {
     // service on the platform expert, so the node's properties (OSData, as the nub shows them) are copied onto it. CoreBrightness RE,
     // docs/ipados27-x910-plan.md. Counted in native_backlight_stats[15].
     void copyNodeProperties() {
+        // bl11: the X910 panel (Samsung ANA38407 OLED) gives about 500 nits at DCS 0x7ff outside HBM, while iPad17,3's /backlight says
+        // 1000: with 1000 CoreBrightness's 140 nits default came out at DCS ~286 (14 %), very dim (use10t). The service publishes the
+        // panel's own maximum before the node is copied (copied keys never replace one already set), and the calibration and the
+        // nits-to-DCS mapping use it.
+        {
+            const uint32_t nits16 = kX910PanelNits16;
+            if (OSData *max = OSData::withBytes(&nits16, sizeof nits16)) {setProperty("user-accessible-max-nits", max); max->release();}
+        }
         IORegistryEntry *node = IORegistryEntry::fromPath("/backlight", IORegistryEntry::getPlane("IODeviceTree"));
         if (!node) {native_backlight_stats[15] = -1; return;}
         OSDictionary *props = node->dictionaryWithProperties();
@@ -225,6 +235,7 @@ class X910Backlight : public IOService {
             OSData *max = OSDynamicCast(OSData, props->getObject("user-accessible-max-nits"));
             uint32_t v = 0;
             if (max && max->getLength() >= 4) {memcpy(&v, max->getBytesNoCopy(), 4); if (v >= (16u << 16)) gMaxNits16 = v;}
+            if (gMaxNits16 > kX910PanelNits16) gMaxNits16 = kX910PanelNits16;   // bl11
         }
         OSSafeReleaseNULL(it); OSSafeReleaseNULL(props);
         node->release();
