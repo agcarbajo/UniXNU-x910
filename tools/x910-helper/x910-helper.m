@@ -698,6 +698,44 @@ static void spawnReport(NSString *tag, NSArray<NSString *> *args) {
     posix_spawn_file_actions_destroy(&fa); free(argv);
 }
 
+// diag1: opens a Metal device from a given build of the plugin and Turnip, in a child (the system's own plugin stays the known-good one): the
+// plugin's native_bridge_metal_open with NMB_LOG_STDERR=1, then a queue and an empty command buffer. Finds which build breaks the device.
+#import <Metal/Metal.h>
+static int devChild(const char *exe, const char *turnip) {
+    setenv("NMB_LOG_STDERR", "1", 1);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    void *h = dlopen(exe, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { printf("dlopen %s: %s\n", exe, dlerror()); return 2; }
+    id (*openDevice)(const char *, const char *, uint64_t, void (*)(const char *, const char *)) =
+        (id (*)(const char *, const char *, uint64_t, void (*)(const char *, const char *)))dlsym(h, "native_bridge_metal_open");
+    const char *(*lastError)(void) = (const char *(*)(void))dlsym(h, "nmb_last_error");
+    if (!openDevice) { printf("no native_bridge_metal_open\n"); return 3; }
+    uint64_t registryID = 0;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    if (service) { IORegistryEntryGetRegistryEntryID(service, &registryID); IOObjectRelease(service); }
+    char cache[256]; snprintf(cache, sizeof cache, "/private/var/tmp/x910-devtest-%d", getpid()); mkdir(cache, 0700);
+    int result = 1;
+    @autoreleasepool {
+        uint64_t t0 = mach_absolute_time();
+        id<MTLDevice> device = openDevice(turnip, cache, registryID, NULL);
+        mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+        printf("open %s + %s -> %s in %llu ms; name %s; last error %s\n", exe, turnip, device ? "DEVICE" : "nil",
+               (unsigned long long)((mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000), device ? device.name.UTF8String : "-",
+               lastError ? lastError() : "?");
+        if (device) {
+            id<MTLCommandQueue> queue = [device newCommandQueue];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            [cb commit]; [cb waitUntilCompleted];
+            printf("queue %s; empty command buffer status %ld error %s; GL: descriptor queue %s, framebuffer bits %lu\n", queue ? "ok" : "nil",
+                   (long)cb.status, cb.error ? cb.error.description.UTF8String : "-",
+                   [device respondsToSelector:@selector(newCommandQueueWithDescriptor:)] ? "yes" : "no",
+                   [device respondsToSelector:@selector(maxFramebufferStorageBits)] ? ((unsigned long (*)(id, SEL))objc_msgSend)(device, @selector(maxFramebufferStorageBits)) : 0ul);
+            result = 0;
+        }
+    }
+    return result;
+}
+
 @protocol X910EAGL
 - (instancetype)initWithAPI:(NSUInteger)api;
 @end
@@ -750,6 +788,35 @@ static void glTest(void) {
     NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
     report(@"gltest pid %d rc %d %@ | %@", pid, rc, how, [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
     posix_spawn_file_actions_destroy(&fa);
+}
+
+// wid2: how a path and its file ID resolve through the /Applications union layers (LaunchServices records bundles by volume and file ID
+// and finds a plug-in's containing app from them): stat, statfs, getattrlist IDs, fsgetpath back from them, realpath, F_GETPATH and
+// CoreFoundation's file reference URL round trip.
+#include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/fsgetpath.h>
+static void pathInfo(NSString *p) {
+    const char *path = p.fileSystemRepresentation;
+    struct stat st = {}; int sr = stat(path, &st);
+    struct statfs sf = {}; int fr = statfs(path, &sf);
+    struct attrlist al = {ATTR_BIT_MAP_COUNT, 0, ATTR_CMN_DEVID | ATTR_CMN_FSID | ATTR_CMN_OBJID | ATTR_CMN_FILEID, 0, 0, 0, 0};
+    struct __attribute__((packed)) { uint32_t len; dev_t dev; fsid_t fsid; fsobj_id_t obj; uint64_t fileid; } a = {};
+    int ar = getattrlist(path, &al, &a, sizeof a, 0);
+    char back1[1024] = "", back2[1024] = "", rp[1024] = "", gp[1024] = "";
+    fsid_t afsid = a.fsid; ssize_t b1 = ar ? -2 : fsgetpath(back1, sizeof back1, &afsid, a.fileid);
+    fsid_t sfsid = sf.f_fsid; ssize_t b2 = fr ? -2 : fsgetpath(back2, sizeof back2, &sfsid, (uint64_t)st.st_ino);
+    char *r = realpath(path, rp);
+    int fd = open(path, O_RDONLY); int gr = fd >= 0 ? fcntl(fd, F_GETPATH, gp) : -2; if (fd >= 0) close(fd);
+    NSURL *url = [NSURL fileURLWithPath:p]; NSURL *ref = [url fileReferenceURL]; NSURL *round = [ref filePathURL];
+    id fileRes = nil, volRes = nil; [url getResourceValue:&fileRes forKey:NSURLFileResourceIdentifierKey error:nil];
+    [url getResourceValue:&volRes forKey:NSURLVolumeIdentifierKey error:nil];
+    report(@"pathinfo %@: stat %d dev %#x ino %llu | statfs %d fsid %#x:%#x on %s from %s type %s flags %#x | attr %d devid %#x fsid %#x:%#x objid %u.%u fileid %llu"
+           @" | fsgetpath(attr) %zd %s | fsgetpath(statfs,ino) %zd %s | realpath %s | F_GETPATH %d %s | ref %@ -> %@ | fileres %@ volres %@",
+           p, sr, (unsigned)st.st_dev, (unsigned long long)st.st_ino, fr, (unsigned)sf.f_fsid.val[0], (unsigned)sf.f_fsid.val[1], sf.f_mntonname,
+           sf.f_mntfromname, sf.f_fstypename, (unsigned)sf.f_flags, ar, (unsigned)a.dev, (unsigned)a.fsid.val[0], (unsigned)a.fsid.val[1],
+           a.obj.fid_objno, a.obj.fid_generation, (unsigned long long)a.fileid, b1, b1 > 0 ? back1 : "-", b2, b2 > 0 ? back2 : "-",
+           r ? rp : "-", gr, gr == 0 ? gp : "-", ref.absoluteString, round.path, fileRes, volRes);
 }
 
 static bool gHid;
@@ -824,6 +891,8 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
         } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
         } else if ([cmd isEqualToString:@"gltest"]) { glTest();
+        } else if ([cmd isEqualToString:@"devtest"] && w.count > 2) { spawnReport(@"devtest", @[@"--devtest", w[1], w[2]]);
+        } else if ([cmd isEqualToString:@"pathinfo"] && w.count > 1) { pathInfo([line substringFromIndex:9]);
         } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
             gTouchSender = [w[1] isEqualToString:@"fixed"] ? 0x8000000817319375ULL : 0; report(@"touch sender -> %#llx", touchSender());
         } else if ([cmd isEqualToString:@"touchrot"] && w.count > 1) { gTouchRot = [w[1] intValue] & 3; report(@"touchrot %d", gTouchRot);
@@ -937,6 +1006,7 @@ static bool startRemote(void) {
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
+    if (argc > 3 && !strcmp(argv[1], "--devtest")) return devChild(argv[2], argv[3]);
     if (argc > 1 && !strcmp(argv[1], "--cibundle")) return ciBundleChild();
     if (argc > 2 && !strcmp(argv[1], "--mtllib")) { @autoreleasepool { gReport = [NSFileHandle fileHandleWithStandardOutput]; mtlLib(@(argv[2])); } return 0; }
     @autoreleasepool {
