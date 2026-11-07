@@ -1799,10 +1799,20 @@ volatile uint32_t native_gpu_dcvs[15];
 // 5 touch boost, 6 wake boost, 7 raised to the floor, 8 the vote failed.
 volatile uint64_t native_gpu_dcvs_log[256][2];
 volatile uint32_t native_gpu_dcvs_log_count;
+// X910 lat2: the governor at its idle floor sleeps on this event; the first GPU submission after it wakes it (NativeAdrenoSubmit::submit
+// calls native_gpu_dcvs_kick under the publish lock), so the first frame of an animation is voted up within the HFI round trip instead
+// of up to one window (8/16 ms) later at the 348 MHz floor. Only arms while idle: one wakeup per idle period, votes stay on this thread.
+// [0] wakeups by a submission.
+volatile uint32_t native_gpu_dcvs_kicks;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 // perf1: the compositor's flips (NativeLegacyDisplay direct scanout) and the GPU submits (NativeAdrenoUserClient method 5).
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+}
+static volatile uint32_t gDcvsIdleArmed;
+static int gDcvsWake;
+extern "C" void native_gpu_dcvs_kick(void) {
+    if (__atomic_exchange_n(&gDcvsIdleArmed, 0u, __ATOMIC_ACQ_REL)) {native_gpu_dcvs_kicks = native_gpu_dcvs_kicks + 1; thread_wakeup((event_t)&gDcvsWake);}
 }
 uint64_t gpuBusyTicks() {
     ShengGmuIo &io = gColdDevice.io;
@@ -1869,7 +1879,7 @@ void gpuPerfTick(uint64_t busyTicks) {
 // the change log: the frame floor. All votes stay on this thread (one HFI sender).
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
-    const bool frameAware = bootArg("sheng-gpu-dcvs", 0) == 2;
+    const bool frameAware = bootArg("sheng-gpu-dcvs", 0) >= 2;   // 3 = 2 plus the display's producer-scoped fence (NativeLegacyDisplay)
     const unsigned hispeedPct = frameAware ? bootArg("sheng-gpu-dcvs-hispeed-pct", 60) : 85;
     const unsigned periodMs = frameAware ? bootArg("sheng-gpu-dcvs-period-ms", 8) : 16;
     const uint64_t idleNs = (uint64_t)(frameAware ? bootArg("sheng-gpu-dcvs-idle-ms", 300) : 80) * 1000000ull;
@@ -1899,7 +1909,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     bool idle = false;
     const bool tracePerf=bootArg("sheng-gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
-        IOSleep(periodMs ? periodMs : 1);
+        assert_wait_timeout((event_t)&gDcvsWake, THREAD_UNINT, periodMs ? periodMs : 1, NSEC_PER_MSEC);
+        const bool kicked = thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED;
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -1909,7 +1920,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         lastBusy = busy; lastT = t;
         if (!ns) continue;
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
-        const bool active = busyNs > 0 || gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR);
+        const bool active = kicked || busyNs > 0 || gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR);
         const uint64_t need = busyNs * kGpuMHz[cur] * 2 / ns;
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
         unsigned want = cur, reason = 0;
@@ -1963,6 +1974,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             down = 0;
         }
+        __atomic_store_n(&gDcvsIdleArmed, idle ? 1u : 0u, __ATOMIC_RELEASE);
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
             for (unsigned l = 1; l <= kGpuTop; ++l) {native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}
