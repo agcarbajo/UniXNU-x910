@@ -92,6 +92,32 @@ static uint32_t gTouchCount;
 // One finger: eventMask bits range 1, touch 2, position 4; the parent's IsDisplayIntegrated field (digitizer type 11 << 16 | 0x19).
 // The admin client cannot be created before the HID event system is up (bl1/bl2: a script that touched at ~170 s after boot never
 // unlocked, while the same swipe at ~240 s did): creation is retried for up to two minutes.
+// rot4: the sender of the synthetic touches. backboardd rotates a digitizer's points by the GraphicsOrientation it keeps for that
+// sender (com.apple.backboardd BKDigitizerPersistentServiceProperties: page 13, display <builtin>); a made-up sender gets no transform,
+// so in the rotated canvas (CA_MAIN_DISPLAY_ORIENTATION=1) rot2/rot3's swipes and long press did nothing whatever the mapping. The
+// touch screen's own IOHIDEventService (PrimaryUsagePage 0x0d, DisplayIntegrated) is used when found; touchsender fixed reverts.
+static uint64_t gTouchSender;
+static uint64_t touchSender(void) {
+    if (gTouchSender) return gTouchSender;
+    uint64_t found = 0;
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDEventService"), &it) == KERN_SUCCESS) {
+        for (io_service_t s; !found && (s = IOIteratorNext(it)); IOObjectRelease(s)) {
+            CFTypeRef page = IORegistryEntryCreateCFProperty(s, CFSTR("PrimaryUsagePage"), kCFAllocatorDefault, 0);
+            CFTypeRef integrated = IORegistryEntryCreateCFProperty(s, CFSTR("DisplayIntegrated"), kCFAllocatorDefault, 0);
+            int v = 0;
+            if (page && CFGetTypeID(page) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)page, kCFNumberIntType, &v);
+            const bool touchscreen = v == 0x0d && integrated && CFGetTypeID(integrated) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)integrated);
+            if (touchscreen) IORegistryEntryGetRegistryEntryID(s, &found);
+            if (page) CFRelease(page);
+            if (integrated) CFRelease(integrated);
+        }
+        IOObjectRelease(it);
+    }
+    gTouchSender = found ? found : 0x8000000817319375ULL;
+    report(@"touch sender %#llx (%@)", gTouchSender, found ? @"the touch screen's service" : @"fixed");
+    return gTouchSender;
+}
 static bool ensureClient(void) {
     for (unsigned tries = 0; !gClient && tries < 60; ++tries) {
         gClient = pClientCreateWithType(kCFAllocatorDefault, 0 /* admin */, NULL);
@@ -117,7 +143,7 @@ static void finger(float x, float y, bool down, bool moving) {
     IOHIDEventRef child = pCreateFingerEvent(kCFAllocatorDefault, now, 1, 2, mask, x, y, 0, 0, 0, down, down, 0);
     if (!parent || !child) { report(@"event creation failed"); return; }
     pSetIntegerValue(parent, (11u << 16) | 0x19, 1);
-    if (pSetSenderID) pSetSenderID(parent, 0x8000000817319375ULL);
+    if (pSetSenderID) pSetSenderID(parent, touchSender());
     pAppendEvent(parent, child, 0);
     pDispatchEvent(gClient, parent);
     CFRelease(child); CFRelease(parent);
@@ -619,6 +645,8 @@ int main(int argc, char **argv) {
                 void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
                 if (setOrientation) setOrientation([w[1] intValue]);
                 report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+            } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
+                gTouchSender = [w[1] isEqualToString:@"fixed"] ? 0x8000000817319375ULL : 0; report(@"touch sender -> %#llx", touchSender());
             } else if ([cmd isEqualToString:@"touchrot"] && w.count > 1) { gTouchRot = [w[1] intValue] & 3; report(@"touchrot %d", gTouchRot);
             } else if ([cmd isEqualToString:@"orientwait"] && w.count > 1) {
                 // rot2: set the device orientation every 2 s until backboardd reports it (the first sets can land before
