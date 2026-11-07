@@ -29,6 +29,7 @@
 #include <mach/mach_time.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
+extern int reboot(int);   /* fast1: <sys/reboot.h> is not in the iOS SDK */
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -614,6 +615,29 @@ static int ciBundleChild(void) {
     }
 }
 
+// fast1: the rounds slept 200-240 s before the first action (SpringBoard's lock screen comes up at ~150-230 s); waitready polls
+// SBSGetScreenLockStatus until SpringBoard answers locked (then 3 s more), at most [s] seconds.
+static void waitReady(unsigned most) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+    BOOL (*lockStatus)(BOOL *) = h ? (BOOL (*)(BOOL *))dlsym(h, "SBSGetScreenLockStatus") : NULL;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); BOOL passcode = NO, locked = NO;
+    while (lockStatus && CFAbsoluteTimeGetCurrent() - t0 < most) {
+        locked = lockStatus(&passcode);
+        if (locked) break;
+        sleep(3);
+    }
+    sleep(3);
+    report(@"waitready -> locked %d after %.0f s", locked, CFAbsoluteTimeGetCurrent() - t0);
+}
+// fast1: end the round as soon as its script is done: a reboot returns the tablet to TWRP (the loader's misc arm), instead of waiting
+// for the watchdog ping (600-720 s).
+static void rebootNow(void) {
+    report(@"reboot now");
+    sync(); sleep(1);
+    int rc = reboot(0);
+    report(@"reboot returned %d errno %d", rc, errno);
+}
+
 // ci6: the Home button as a keyboard event (consumer page 0x0c, Menu 0x40): rotation does not touch buttons, so it reaches the Home
 // Screen where synthetic swipes do nothing (CA_MAIN_DISPLAY_ORIENTATION=1, rot3/rot4).
 static void homeButton(void) {
@@ -788,6 +812,8 @@ static bool runLine(NSString *line) {
             void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
             if (setOrientation) setOrientation([w[1] intValue]);
             report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+        } else if ([cmd isEqualToString:@"waitready"]) { waitReady(w.count > 1 ? (unsigned)[w[1] intValue] : 300);
+        } else if ([cmd isEqualToString:@"reboot"]) { rebootNow();
         } else if ([cmd isEqualToString:@"homebutton"]) { homeButton();
         } else if ([cmd isEqualToString:@"killproc"] && w.count > 1) { killProc(w[1]);
         } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
