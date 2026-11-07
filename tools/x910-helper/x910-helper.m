@@ -698,6 +698,9 @@ static void spawnReport(NSString *tag, NSArray<NSString *> *args) {
     posix_spawn_file_actions_destroy(&fa); free(argv);
 }
 
+@protocol X910EAGL
+- (instancetype)initWithAPI:(NSUInteger)api;
+@end
 // gl1: OpenGL ES on this port (Geometry Dash's cocos2d-x died at launch on std::string(glGetString(GL_VENDOR)) = NULL, gd2; Core
 // Image's GL context is nil, ico2). In a spawned child: EAGLContext for ES3 and ES2, make it current, the GL strings and glGetError.
 static int glChild(void) {
@@ -710,7 +713,9 @@ static int glChild(void) {
         unsigned (*glGetErrorP)(void) = h ? (unsigned (*)(void))dlsym(h, "glGetError") : NULL;
         int rc = 3;
         for (int api = 3; api >= 2; --api) {
-            id ctx = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([EAGL alloc], sel_registerName("initWithAPI:"), (NSUInteger)api);
+            // gl-re F0: through a declared init (X910EAGL below) so ARC knows init consumed the allocation; the cast objc_msgSend released
+            // the freed object again when init failed (the SIGSEGV of gl1).
+            id ctx = [(id<X910EAGL>)[EAGL alloc] initWithAPI:(NSUInteger)api];
             printf("ES%d ctx %s\n", api, ctx ? [[ctx description] UTF8String] : "nil");
             fflush(stdout);
             if (!ctx) continue;
