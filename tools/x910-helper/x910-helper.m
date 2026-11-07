@@ -450,10 +450,13 @@ static void ciTest(NSString *mode, NSString *envSpec) {
     pid_t pid = 0; int rc = posix_spawn(&pid, me, &fa, NULL, argv, envp);
     close(fds[1]);
     NSMutableData *buf = [NSMutableData data]; char chunk[512]; ssize_t got;
-    while ((got = read(fds[0], chunk, sizeof chunk)) > 0 && buf.length < 4096) [buf appendBytes:chunk length:(NSUInteger)got];
+    while ((got = read(fds[0], chunk, sizeof chunk)) > 0 && buf.length < 262144) [buf appendBytes:chunk length:(NSUInteger)got];
     close(fds[0]);
     int st = 0; if (!rc) waitpid(pid, &st, 0);
     NSString *how = WIFSIGNALED(st) ? [NSString stringWithFormat:@"signal %d", WTERMSIG(st)] : [NSString stringWithFormat:@"exit %d", WEXITSTATUS(st)];
+    // ci2: the child's whole output (with SHENG_LOG_GPU=1 the Metal bridge's own messages) in Logs/x910-citest-<pid>.txt
+    [buf writeToFile:[NSString stringWithFormat:@"/private/var/mobile/Library/Logs/x910-citest-%d.txt", pid] atomically:NO];
+    if (buf.length > 4096) [buf setLength:4096];
     NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
     // the driver log of the child, if it compiled anything: /var/mobile/Library/Caches/org.unixnu.metal/pipelines-<pid>.log
     report(@"citest %@ env %@ pid %d rc %d %@ | %@", mode, envSpec, pid, rc, how, [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
