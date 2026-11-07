@@ -20,3 +20,4 @@ zzzzzzzzzzzzzzz-x910-addon-truncate.patch
 zzzzzzzzzzzzzzzz-x910-vmm-user.patch
 zzzzzzzzzzzzzzzzz-x910-rt-quantum.patch
 zzzzzzzzzzzzzzzzzz-x910-el0-nojop.patch
+zzzzzzzzzzzzzzzzzzz-x910-union-readdir-eof.patch

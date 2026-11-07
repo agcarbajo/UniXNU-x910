@@ -1,0 +1,31 @@
+X910 union-eof: getdirentries64 passes the EOF hint to userspace and Libc readdir stops on it, so the zero-byte read that
+moves a union directory descriptor to the directory below (unionread) never happened: CoreImage.framework (present in both the
+mounted system and the volume below) listed only its upper half, NSBundle found no ci_*.metallib and Core Image failed to load its
+kernel libraries (blank Settings icons). While a directory lies below, the end of the upper one is not reported as the end.
+
+diff -ruN a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c	2026-11-07 11:53:35
++++ b/bsd/vfs/vfs_syscalls.c	2026-11-07 11:53:35
+@@ -11178,6 +11178,22 @@
+ 	}
+ 
+ #if CONFIG_UNION_MOUNTS
++	/*
++	 * X910 union-eof: getdirentries64 hands the EOF hint to userspace and Libc's readdir stops on it, so the zero-byte read
++	 * that moves the descriptor to the directory below (unionread) never came: a directory present in both the mounted system
++	 * and the volume below listed only its upper half (CoreImage.framework without its ci_*.metallib: Core Image "Failed to
++	 * load 'ci_stdlib' Metal library", blank Settings icons). While a directory lies below, the end of the upper one is not the end.
++	 */
++	if (*eofflag && (user_ssize_t)bufsize != uio_resid(auio) && (vp->v_mount->mnt_flag & MNT_UNION)) {
++		vnode_t lvp;
++
++		if (lookup_traverse_union(vp, &lvp, &context) == 0) {
++			if (vnode_isdir(lvp)) {
++				*eofflag = 0;
++			}
++			vnode_put(lvp);
++		}
++	}
+ 	if ((user_ssize_t)bufsize == uio_resid(auio) &&
+ 	    (vp->v_mount->mnt_flag & MNT_UNION)) {
+ 		vnode_t uvp;
