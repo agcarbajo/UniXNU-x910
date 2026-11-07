@@ -29,6 +29,8 @@
 #include <mach/mach_time.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/message.h>
@@ -574,6 +576,38 @@ static void mtlLib(NSString *path) {
            err ? [err.localizedDescription substringToIndex:MIN(err.localizedDescription.length, (NSUInteger)600)] : @"-");
 }
 
+// ci5: why Core Image says "Failed to load 'ci_stdlib' Metal library" (ci-re NOTES §6): its loader is
+// [[NSBundle bundleForClass:CIKernelLibrary] URLForResource:name withExtension:@"metallib"] then newLibraryWithURL:error:. In a child:
+// the bundle, each URL, the queue's device, CI's own loader, and how many ci_* a readdir of the framework (a union of two volumes) shows.
+static int ciBundleChild(void) {
+    @autoreleasepool {
+        dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_NOW);
+        Class K = NSClassFromString(@"CIKernelLibrary");
+        NSBundle *b = K ? [NSBundle bundleForClass:K] : nil;
+        printf("bundle %s\n", b.bundlePath.UTF8String ?: "(nil)");
+        for (NSString *n in @[@"ci_stdlib", @"ci_filters", @"ci_stdlib_stitchable", @"CoreImage", @"default"])
+            printf("url %s %s\n", n.UTF8String, [b URLForResource:n withExtension:@"metallib"].path.UTF8String ?: "(nil)");
+        void *h = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
+        id (*createDevice)(void) = h ? (id (*)(void))dlsym(h, "MTLCreateSystemDefaultDevice") : NULL;
+        id dev = createDevice ? createDevice() : nil;
+        id q = dev ? ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue")) : nil;
+        id qd = q ? ((id (*)(id, SEL))objc_msgSend)(q, sel_registerName("device")) : nil;
+        printf("dev %p queue %p queue.device %p\n", (__bridge void *)dev, (__bridge void *)q, (__bridge void *)qd);
+        fflush(stdout);
+        if (K && qd) {
+            id lib = ((id (*)(id, SEL, id, id))objc_msgSend)(K, sel_registerName("internalLibraryWithName:device:"), @"ci_stdlib", qd);
+            printf("internalLibraryWithName ci_stdlib -> %p\n", (__bridge void *)lib);
+        }
+        DIR *dp = opendir("/System/Library/Frameworks/CoreImage.framework"); int all = 0, ci = 0; struct dirent *e;
+        while (dp && (e = readdir(dp))) { all++; if (!strncmp(e->d_name, "ci_", 3)) ci++; }
+        if (dp) closedir(dp);
+        printf("readdir %d entries, %d ci_*\n", all, ci);
+        struct stat st; printf("stat ci_stdlib.metallib %d\n", stat("/System/Library/Frameworks/CoreImage.framework/ci_stdlib.metallib", &st));
+        fflush(stdout);
+        return 0;
+    }
+}
+
 // ci4: a child of the helper runs args (its own stdout/stderr captured, whole output in Logs/x910-<tag>-<pid>.txt); ci3's in-process
 // mtllib got the helper killed by jetsam (launchd's 6 MB inactive limit for daemons) as soon as Metal loaded.
 static void spawnReport(NSString *tag, NSArray<NSString *> *args) {
@@ -651,6 +685,7 @@ static void glTest(void) {
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
+    if (argc > 1 && !strcmp(argv[1], "--cibundle")) return ciBundleChild();
     if (argc > 2 && !strcmp(argv[1], "--mtllib")) { @autoreleasepool { gReport = [NSFileHandle fileHandleWithStandardOutput]; mtlLib(@(argv[2])); } return 0; }
     @autoreleasepool {
         // The tweaks apply at every boot (the use menus have no room for another argument); x910-notweaks=1 turns them off.
@@ -738,6 +773,7 @@ int main(int argc, char **argv) {
                 void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
                 if (setOrientation) setOrientation([w[1] intValue]);
                 report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+            } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
             } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
             } else if ([cmd isEqualToString:@"gltest"]) { glTest();
             } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
