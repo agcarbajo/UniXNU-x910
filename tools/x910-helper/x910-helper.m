@@ -15,6 +15,7 @@
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
 //   oslog <s> <names> [flags] [max]  live unified-log lines of the processes named (comma list, image name contains), flags hex (0x100)
 //   orient <n>                BKSHIDServicesSetDeviceOrientationForAutomation(n): 1 portrait, 3/4 landscape (rot1)
+//   orientwait <n> [s]        orient <n> every 2 s until BKHIDServicesGetCurrentDeviceOrientation() == n (rot2)
 //   unlock                    unlock the screen (SpringBoard's own unlock, then edge swipes), checking the lock state after each try
 //   alive <name>              report the pids whose process name starts with <name> (16 characters), or none
 //   log <text>                a line in the report
@@ -27,6 +28,13 @@
 #include <mach/mach_time.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
+#import <objc/message.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
 
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
 typedef struct __IOHIDEvent *IOHIDEventRef;
@@ -365,7 +373,139 @@ static void unlockDevice(void) {
         report(@"unlock attempt %d (%@): locked %d", attempt, how, locked);
     }
 }
-int main(void) {
+// ico2 (icons-missing front F2): citest <def|sw|gl> <env|->  the CoreUI icon rasterizer's CIContext sequence in a spawned child;
+// icontest <a,b,...> com.apple.graphic-icon.<a> through iconservicesagent (PNGs in Logs/x910-icons); envof <name> CI_/FORCE_ env;
+// iconls / iconpurge the IconServices store (root only).
+// Child: the exact CoreUI icon-rasterizer sequence ([[CIContext alloc] init] + CIAppleSmithGossettScale + createCGImage,
+// CoreUI 0x1bb595264..0x1bb595364 in 24A446), or the two alternative backends.
+static int ciChild(const char *mode) {
+    @autoreleasepool {
+        NSDictionary *opt = nil;
+        if (!strcmp(mode, "sw")) opt = @{@"software_renderer": @2};            // initWithOptions 0x1a580df88: intValue == 2 -> SW context
+        else if (!strcmp(mode, "gl")) opt = @{@"kCIContextUseMetalRenderer": @NO};
+        CIContext *ctx = opt ? [CIContext contextWithOptions:opt] : [[CIContext alloc] init];
+        printf("ctx %s\n", ctx ? ctx.description.UTF8String : "nil");
+        fflush(stdout);
+        if (!ctx) return 2;
+        CIImage *in = [[CIImage imageWithColor:[CIColor colorWithRed:1 green:1 blue:1]] imageByCroppingToRect:CGRectMake(0, 0, 174, 174)];
+        CIFilter *f = [CIFilter filterWithName:@"CIAppleSmithGossettScale"];
+        if (!f) { printf("no CIAppleSmithGossettScale\n"); return 3; }
+        [f setValue:in forKey:kCIInputImageKey];
+        [f setValue:@(58.0 / 174.0) forKey:kCIInputScaleKey];
+        CIImage *out = f.outputImage;
+        CGImageRef cg = [ctx createCGImage:out fromRect:out.extent];
+        if (!cg) { printf("createCGImage nil\n"); return 4; }
+        printf("cg %zux%zu\n", CGImageGetWidth(cg), CGImageGetHeight(cg));
+        CGImageRelease(cg);
+        return 0;
+    }
+}
+
+static void ciTest(NSString *mode, NSString *envSpec) {
+    char me[PATH_MAX]; uint32_t n = sizeof me;
+    if (_NSGetExecutablePath(me, &n)) { report(@"citest: no path"); return; }
+    NSMutableArray<NSString *> *env = [NSMutableArray array];
+    for (char **e = environ; *e; e++) if (strncmp(*e, "CI_", 3)) [env addObject:@(*e)];
+    if (![envSpec isEqualToString:@"-"]) [env addObjectsFromArray:[envSpec componentsSeparatedByString:@";"]];
+    char **envp = calloc(env.count + 1, sizeof(char *));
+    for (NSUInteger i = 0; i < env.count; i++) envp[i] = (char *)env[i].UTF8String;
+    int fds[2]; pipe(fds);
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+    char *argv[] = {me, "--citest", (char *)mode.UTF8String, NULL};
+    pid_t pid = 0; int rc = posix_spawn(&pid, me, &fa, NULL, argv, envp);
+    close(fds[1]);
+    NSMutableData *buf = [NSMutableData data]; char chunk[512]; ssize_t got;
+    while ((got = read(fds[0], chunk, sizeof chunk)) > 0 && buf.length < 4096) [buf appendBytes:chunk length:(NSUInteger)got];
+    close(fds[0]);
+    int st = 0; if (!rc) waitpid(pid, &st, 0);
+    NSString *how = WIFSIGNALED(st) ? [NSString stringWithFormat:@"signal %d", WTERMSIG(st)] : [NSString stringWithFormat:@"exit %d", WEXITSTATUS(st)];
+    NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
+    // the driver log of the child, if it compiled anything: /var/mobile/Library/Caches/org.unixnu.metal/pipelines-<pid>.log
+    report(@"citest %@ env %@ pid %d rc %d %@ | %@", mode, envSpec, pid, rc, how, [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
+    posix_spawn_file_actions_destroy(&fa); free(envp);
+}
+
+static void iconTest(NSString *list) {
+    dlopen("/System/Library/PrivateFrameworks/IconServices.framework/IconServices", RTLD_NOW);
+    Class TypeIcon = NSClassFromString(@"ISTypeIcon"), Desc = NSClassFromString(@"ISImageDescriptor");
+    if (!TypeIcon || !Desc) { report(@"icontest: IconServices classes missing"); return; }
+    id desc = ((id (*)(id, SEL, CGSize, CGFloat))objc_msgSend)([Desc alloc], sel_registerName("initWithSize:scale:"), CGSizeMake(29, 29), 2.0);
+    NSString *dir = @"/private/var/mobile/Library/Logs/x910-icons";
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *name in [list componentsSeparatedByString:@","]) {
+        @autoreleasepool {
+            NSString *uti = [@"com.apple.graphic-icon." stringByAppendingString:name];
+            id icon = ((id (*)(id, SEL, id))objc_msgSend)([TypeIcon alloc], sel_registerName("initWithType:"), uti);
+            CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+            id img = icon ? ((id (*)(id, SEL, id))objc_msgSend)(icon, sel_registerName("prepareImageForDescriptor:"), desc) : nil;
+            double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+            CGImageRef cg = [img respondsToSelector:sel_registerName("CGImage")] ? ((CGImageRef (*)(id, SEL))objc_msgSend)(img, sel_registerName("CGImage")) : NULL;
+            size_t w = cg ? CGImageGetWidth(cg) : 0, h = cg ? CGImageGetHeight(cg) : 0;
+            unsigned long opaque = 0, white = 0;
+            if (cg && w && h) {
+                uint8_t *px = calloc(w * h, 4);
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef c = CGBitmapContextCreate(px, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+                CGContextDrawImage(c, CGRectMake(0, 0, w, h), cg);
+                for (size_t i = 0; i < w * h; i++) {
+                    const uint8_t *p = px + 4 * i;
+                    if (p[3] > 200) { opaque++; if (p[0] > 230 && p[1] > 230 && p[2] > 230) white++; }   // white = the glyph
+                }
+                CGContextRelease(c); CGColorSpaceRelease(cs); free(px);
+                NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingFormat:@"/%@.png", name]];
+                CGImageDestinationRef d = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL);
+                if (d) { CGImageDestinationAddImage(d, cg, NULL); CGImageDestinationFinalize(d); CFRelease(d); }
+            }
+            // IFPlaceholderImage = the agent produced nothing; opaque>0 && white==0 = enclosure without glyph
+            report(@"icon %@ %@ %zux%zu opaque %lu white %lu %.0f ms", name, img ? NSStringFromClass([img class]) : @"nil", w, h, opaque, white, ms);
+        }
+    }
+}
+
+static void envOf(NSString *name) {   // the CI_/FORCE_ environment of the processes named (p_comm prefix, as alive); root for other uids
+    int mib0[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL}; size_t len = 0;
+    if (sysctl(mib0, 3, NULL, &len, NULL, 0)) { report(@"envof %@: sysctl failed", name); return; }
+    len += 32 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *procs = malloc(len);
+    if (!procs || sysctl(mib0, 3, procs, &len, NULL, 0)) { free(procs); report(@"envof %@: sysctl failed", name); return; }
+    const char *want = name.UTF8String; const size_t wantLen = strlen(want) < MAXCOMLEN ? strlen(want) : MAXCOMLEN;
+    for (size_t i = 0; i < len / sizeof(struct kinfo_proc); ++i) {
+        if (strncmp(procs[i].kp_proc.p_comm, want, wantLen)) continue;
+        const pid_t pid = procs[i].kp_proc.p_pid;
+        int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid}; size_t sz = 0;
+        if (sysctl(mib, 3, NULL, &sz, NULL, 0) || !sz) { report(@"envof %@ %d: sysctl errno %d", name, pid, errno); continue; }
+        char *b = malloc(sz);
+        if (sysctl(mib, 3, b, &sz, NULL, 0)) { report(@"envof %@ %d: sysctl errno %d", name, pid, errno); free(b); continue; }
+        int argc = *(int *)b; char *p = b + sizeof(int), *end = b + sz;
+        p += strlen(p); while (p < end && !*p) p++;                       // exec path + padding
+        for (int a = 0; a < argc && p < end; a++) p += strlen(p) + 1;    // argv
+        NSMutableArray *vars = [NSMutableArray array];
+        while (p < end && *p) { if (!strncmp(p, "CI_", 3) || !strncmp(p, "FORCE_", 6)) [vars addObject:@(p)]; p += strlen(p) + 1; }
+        report(@"envof %@ %d: %@", name, pid, vars.count ? [vars componentsJoinedByString:@" "] : @"(no CI_/FORCE_ vars)");
+        free(b);
+    }
+    free(procs);
+}
+
+static NSString *const kIconStore = @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library";
+static void iconLs(void) {
+    NSDirectoryEnumerator *e = [[NSFileManager defaultManager] enumeratorAtPath:kIconStore];
+    int k = 0; for (NSString *f in e) { if (k++ > 60) break; report(@"iconls %@ %@", f, e.fileAttributes[NSFileSize]); }
+    if (!k) report(@"iconls: empty or unreadable");
+}
+static void iconPurge(void) {   // root; only the Caches subtree (the store), then the agent reopens an empty store on demand
+    NSString *caches = [kIconStore stringByAppendingPathComponent:@"Caches"];
+    NSError *err = nil;
+    for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:caches error:&err] ?: @[]) {
+        BOOL ok = [[NSFileManager defaultManager] removeItemAtPath:[caches stringByAppendingPathComponent:f] error:&err];
+        report(@"iconpurge %@ %d %@", f, ok, ok ? @"" : err.localizedDescription);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
     @autoreleasepool {
         // The tweaks apply at every boot (the use menus have no room for another argument); x910-notweaks=1 turns them off.
         const bool tweaks = !bootArgHas("x910-notweaks=1"), tests = enabledByBootArgs();
@@ -450,12 +590,32 @@ int main(void) {
                 void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
                 if (setOrientation) setOrientation([w[1] intValue]);
                 report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+            } else if ([cmd isEqualToString:@"orientwait"] && w.count > 1) {
+                // rot2: set the device orientation every 2 s until backboardd reports it (the first sets can land before
+                // backboardd's HID orientation manager exists), for at most [s] seconds (default 120).
+                void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+                void (*setOrientation)(uint8_t) = h ? (void (*)(uint8_t))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
+                int (*getOrientation)(void) = h ? (int (*)(void))dlsym(h, "BKHIDServicesGetCurrentDeviceOrientation") : NULL;
+                if (!setOrientation || !getOrientation) { report(@"orientwait: no symbol"); continue; }
+                const int want = [w[1] intValue], most = w.count > 2 ? [w[2] intValue] : 120;
+                int now = -1, tries = 0;
+                for (CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); CFAbsoluteTimeGetCurrent() - t0 < most; ) {
+                    setOrientation((uint8_t)want); tries++; usleep(300000);
+                    if ((now = getOrientation()) == want) break;
+                    sleep(2);
+                }
+                report(@"orientwait %d -> now %d after %d tries", want, now, tries);
             } else if ([cmd isEqualToString:@"press"] && w.count > 3) {
                 if (!hid) hid = loadHid();
                 if (hid) press([w[1] floatValue], [w[2] floatValue], (unsigned)[w[3] intValue]);
             } else if ([cmd isEqualToString:@"swipe"] && w.count > 5) {
                 if (!hid) hid = loadHid();
                 if (hid) swipe([w[1] floatValue], [w[2] floatValue], [w[3] floatValue], [w[4] floatValue], (unsigned)[w[5] intValue]);
+            } else if ([cmd isEqualToString:@"citest"] && w.count > 2) { ciTest(w[1], w[2]);
+            } else if ([cmd isEqualToString:@"icontest"] && w.count > 1) { iconTest(w[1]);
+            } else if ([cmd isEqualToString:@"envof"] && w.count > 1) { envOf(w[1]);
+            } else if ([cmd isEqualToString:@"iconls"]) { iconLs();
+            } else if ([cmd isEqualToString:@"iconpurge"]) { iconPurge();
             } else report(@"unknown: %@", line);
         }
         report(@"end");
