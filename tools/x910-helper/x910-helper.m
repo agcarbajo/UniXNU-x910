@@ -773,11 +773,143 @@ static int mtlDevChild(const char *bundlePath) {
     return 0;
 }
 
+// prof1: a CPU sampler for the render server (where does backboardd's frame time go?). In a child: task_for_pid, the image list
+// (dyld_all_image_infos: shared cache base and every image's load address and path), then every 1/HZ s the PC and LR of each thread
+// that is running, with its thread ID; thread names once. Lines: "cache BASE", "img ADDR PATH", "name TID NAME", "s TICK TID PC LR".
+// Symbolized on the Mac (rounds/prof/symbolize.py).
+#include <mach/mach.h>
+#include <mach-o/dyld_images.h>
+extern kern_return_t task_read_for_pid(mach_port_t target_tport, int pid, mach_port_t *t);
+static pid_t pidByName(const char *want) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t len = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0)) return 0;
+    len += 32 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *procs = malloc(len);
+    pid_t found = 0;
+    if (procs && !sysctl(mib, 3, procs, &len, NULL, 0))
+        for (size_t i = 0; i < len / sizeof(struct kinfo_proc); ++i)
+            if (!strncmp(procs[i].kp_proc.p_comm, want, MAXCOMLEN)) { found = procs[i].kp_proc.p_pid; break; }
+    free(procs);
+    return found;
+}
+static bool readRemote(mach_port_t task, uint64_t at, void *out, size_t size) {
+    vm_size_t got = 0;
+    return vm_read_overwrite(task, (vm_address_t)at, size, (vm_address_t)out, &got) == KERN_SUCCESS && got == size;
+}
+static int sampleChild(const char *name, int seconds, int hz, const char *outPath) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    pid_t pid = pidByName(name);
+    if (!pid) { printf("sample: no %s\n", name); return 2; }
+    // A platform process's control port is refused (prof1: task_for_pid(backboardd) 5); its read port is enough to read threads and memory.
+    mach_port_t task = MACH_PORT_NULL;
+    kern_return_t kr = task_read_for_pid(mach_task_self(), pid, &task);
+    if (kr != KERN_SUCCESS) {
+        kern_return_t kr2 = task_for_pid(mach_task_self(), pid, &task);
+        if (kr2 != KERN_SUCCESS) { printf("sample: task_read_for_pid(%d) %d, task_for_pid %d\n", pid, kr, kr2); return 3; }
+    }
+    FILE *f = fopen(outPath, "w");
+    if (!f) { printf("sample: cannot write %s\n", outPath); return 4; }
+    struct task_dyld_info di; mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
+    unsigned images = 0;
+    if (task_info(task, TASK_DYLD_INFO, (task_info_t)&di, &count) == KERN_SUCCESS) {
+        struct dyld_all_image_infos all;
+        if (readRemote(task, di.all_image_info_addr, &all, sizeof all)) {
+            fprintf(f, "cache %llx\n", (unsigned long long)all.sharedCacheBaseAddress);
+            for (uint32_t i = 0; i < all.infoArrayCount && i < 4096; ++i) {
+                struct dyld_image_info info;
+                if (!readRemote(task, (uint64_t)all.infoArray + i * sizeof info, &info, sizeof info)) break;
+                char path[512] = {};
+                for (size_t k = 0; k < sizeof path - 1; k += 64) {
+                    if (!readRemote(task, (uint64_t)info.imageFilePath + k, path + k, 64)) break;
+                    if (memchr(path + k, 0, 64)) break;
+                }
+                fprintf(f, "img %llx %s\n", (unsigned long long)info.imageLoadAddress, path); images++;
+            }
+        }
+    }
+    const int ticks = seconds * hz;
+    unsigned long samples = 0;
+    NSMutableSet *named = [NSMutableSet set];
+    for (int t = 0; t < ticks; ++t) {
+        thread_act_array_t threads; mach_msg_type_number_t n = 0;
+        if (task_threads(task, &threads, &n) != KERN_SUCCESS) break;
+        for (mach_msg_type_number_t i = 0; i < n; ++i) {
+            thread_identifier_info_data_t ident; mach_msg_type_number_t ic = THREAD_IDENTIFIER_INFO_COUNT;
+            uint64_t tid = thread_info(threads[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &ic) == KERN_SUCCESS ? ident.thread_id : 0;
+            thread_extended_info_data_t ext; mach_msg_type_number_t ec = THREAD_EXTENDED_INFO_COUNT;
+            if (thread_info(threads[i], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &ec) == KERN_SUCCESS) {
+                if (![named containsObject:@(tid)]) { [named addObject:@(tid)]; fprintf(f, "name %llu %s\n", (unsigned long long)tid, ext.pth_name); }
+                if (ext.pth_run_state != TH_STATE_RUNNING) { mach_port_deallocate(mach_task_self(), threads[i]); continue; }
+            }
+            arm_thread_state64_t st; mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+            if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sc) == KERN_SUCCESS) {
+                fprintf(f, "s %d %llu %llx %llx\n", t, (unsigned long long)tid, (unsigned long long)arm_thread_state64_get_pc(st),
+                        (unsigned long long)arm_thread_state64_get_lr(st));
+                samples++;
+            }
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)threads, n * sizeof(thread_act_t));
+        usleep(1000000 / hz);
+    }
+    fclose(f);
+    printf("sample %s pid %d: %u images, %lu samples over %d ticks -> %s\n", name, pid, images, samples, ticks, outPath);
+    return 0;
+}
+
 @protocol X910EAGL
 - (instancetype)initWithAPI:(NSUInteger)api;
 @end
 // gl1: OpenGL ES on this port (Geometry Dash's cocos2d-x died at launch on std::string(glGetString(GL_VENDOR)) = NULL, gd2; Core
 // Image's GL context is nil, ico2). In a spawned child: EAGLContext for ES3 and ES2, make it current, the GL strings and glGetError.
+// gl7: Geometry Dash logged "Failed to make complete framebuffer object 0x8CDD" (GL_FRAMEBUFFER_UNSUPPORTED). The framebuffers cocos2d
+// makes, one at a time, with glCheckFramebufferStatus for each: a colour renderbuffer, with packed depth-stencil, with depth 16, a colour
+// texture, and a colour renderbuffer from a CAEAGLLayer drawable (renderbufferStorage:fromDrawable:).
+#define GLES_SILENCE_DEPRECATION 1
+#import <QuartzCore/QuartzCore.h>
+#import <OpenGLES/EAGLDrawable.h>
+static void fboChecks(void *h, id ctx) {
+    void (*genF)(int, unsigned *) = (void (*)(int, unsigned *))dlsym(h, "glGenFramebuffers");
+    void (*bindF)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym(h, "glBindFramebuffer");
+    void (*genR)(int, unsigned *) = (void (*)(int, unsigned *))dlsym(h, "glGenRenderbuffers");
+    void (*bindR)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym(h, "glBindRenderbuffer");
+    void (*storR)(unsigned, unsigned, int, int) = (void (*)(unsigned, unsigned, int, int))dlsym(h, "glRenderbufferStorage");
+    void (*attR)(unsigned, unsigned, unsigned, unsigned) = (void (*)(unsigned, unsigned, unsigned, unsigned))dlsym(h, "glFramebufferRenderbuffer");
+    unsigned (*status)(unsigned) = (unsigned (*)(unsigned))dlsym(h, "glCheckFramebufferStatus");
+    void (*genT)(int, unsigned *) = (void (*)(int, unsigned *))dlsym(h, "glGenTextures");
+    void (*bindT)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym(h, "glBindTexture");
+    void (*texImg)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *) =
+        (void (*)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *))dlsym(h, "glTexImage2D");
+    void (*attT)(unsigned, unsigned, unsigned, unsigned, int) = (void (*)(unsigned, unsigned, unsigned, unsigned, int))dlsym(h, "glFramebufferTexture2D");
+    unsigned (*err)(void) = (unsigned (*)(void))dlsym(h, "glGetError");
+    if (!genF || !bindF || !genR || !bindR || !storR || !attR || !status || !genT || !bindT || !texImg || !attT || !err) { printf("fbo: missing GL entry points\n"); return; }
+    enum { FB = 0x8D40, RB = 0x8D41, COLOR0 = 0x8CE0, DEPTH = 0x8D00, STENCIL = 0x8D20, RGBA8 = 0x8058, D24S8 = 0x88F0, D16 = 0x81A5, T2D = 0x0DE1 };
+    const char *names[4] = {"rgba8", "rgba8+d24s8", "rgba8+d16", "tex-rgba"};
+    const unsigned depths[4] = {0, D24S8, D16, 0};
+    for (int i = 0; i < 4; ++i) {
+        unsigned fb = 0, rb = 0, db = 0, tex = 0;
+        genF(1, &fb); bindF(FB, fb);
+        if (i == 3) { genT(1, &tex); bindT(T2D, tex); texImg(T2D, 0, 0x1908, 256, 256, 0, 0x1908, 0x1401, NULL); attT(FB, COLOR0, T2D, tex, 0); }
+        else { genR(1, &rb); bindR(RB, rb); storR(RB, RGBA8, 256, 256); attR(FB, COLOR0, RB, rb); }
+        if (depths[i]) {
+            genR(1, &db); bindR(RB, db); storR(RB, depths[i], 256, 256); attR(FB, DEPTH, RB, db);
+            if (depths[i] == D24S8) attR(FB, STENCIL, RB, db);
+        }
+        printf("fbo %s: status 0x%x error 0x%x\n", names[i], status(FB), err());
+    }
+    // A drawable, as an app's CAEAGLLayer gives one.
+    CAEAGLLayer *layer = [CAEAGLLayer layer];
+    layer.bounds = CGRectMake(0, 0, 320, 240);
+    layer.drawableProperties = @{kEAGLDrawablePropertyRetainedBacking: @NO, kEAGLDrawablePropertyColorFormat: kEAGLColorFormatRGBA8};
+    unsigned fb = 0, rb = 0;
+    genF(1, &fb); bindF(FB, fb); genR(1, &rb); bindR(RB, rb);
+    BOOL ok = ((BOOL (*)(id, SEL, unsigned long, id))objc_msgSend)(ctx, sel_registerName("renderbufferStorage:fromDrawable:"), (unsigned long)RB, layer);
+    attR(FB, COLOR0, RB, rb);
+    printf("fbo drawable: storage %d status 0x%x error 0x%x\n", ok, status(FB), err());
+    fflush(stdout);
+}
+
 static int glChild(void) {
     @autoreleasepool {
         void *h = dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW);
@@ -801,6 +933,7 @@ static int glChild(void) {
                 for (unsigned i = 0; i < 4; ++i) { const unsigned char *str = glGetStringP(names[i]); printf("ES%d 0x%x = %s\n", api, names[i], str ? (const char *)str : "(null)"); }
             }
             if (glGetErrorP) printf("ES%d glGetError 0x%x\n", api, glGetErrorP());
+            if (api == 2) fboChecks(h, ctx);
             fflush(stdout);
             rc = 0;
         }
@@ -941,6 +1074,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
         } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
         } else if ([cmd isEqualToString:@"gltest"]) { glTest();
+        } else if ([cmd isEqualToString:@"sample"] && w.count > 4) { spawnReport(@"sample", @[@"--sample", w[1], w[2], w[3], w[4]]);
         } else if ([cmd isEqualToString:@"find"] && w.count > 3) { findName(w[1], w[2], [w[3] intValue]);
         } else if ([cmd isEqualToString:@"mtldev"] && w.count > 1) { spawnReport(@"mtldev", @[@"--mtldev", w[1]]);
         } else if ([cmd isEqualToString:@"devtest"] && w.count > 2) { spawnReport(@"devtest", @[@"--devtest", w[1], w[2]]);
@@ -1060,6 +1194,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
     if (argc > 3 && !strcmp(argv[1], "--devtest")) return devChild(argv[2], argv[3]);
     if (argc > 2 && !strcmp(argv[1], "--mtldev")) return mtlDevChild(argv[2]);
+    if (argc > 5 && !strcmp(argv[1], "--sample")) { @autoreleasepool { return sampleChild(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5]); } }
     if (argc > 1 && !strcmp(argv[1], "--cibundle")) return ciBundleChild();
     if (argc > 2 && !strcmp(argv[1], "--mtllib")) { @autoreleasepool { gReport = [NSFileHandle fileHandleWithStandardOutput]; mtlLib(@(argv[2])); } return 0; }
     @autoreleasepool {
