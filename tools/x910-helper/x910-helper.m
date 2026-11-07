@@ -16,6 +16,7 @@
 //   oslog <s> <names> [flags] [max]  live unified-log lines of the processes named (comma list, image name contains), flags hex (0x100)
 //   orient <n>                BKSHIDServicesSetDeviceOrientationForAutomation(n): 1 portrait, 3/4 landscape (rot1)
 //   orientwait <n> [s]        orient <n> every 2 s until BKHIDServicesGetCurrentDeviceOrientation() == n (rot2)
+//   touchrot <k>              rotate later touch coordinates (rot3; see finger())
 //   unlock                    unlock the screen (SpringBoard's own unlock, then edge swipes), checking the lock state after each try
 //   alive <name>              report the pids whose process name starts with <name> (16 characters), or none
 //   log <text>                a line in the report
@@ -100,8 +101,14 @@ static bool ensureClient(void) {
     }
     return gClient != NULL;
 }
+// rot3: with CA_MAIN_DISPLAY_ORIENTATION=1 the real touch screen's events are rotated by backboardd for its display, but the helper's
+// (fixed sender ID, no display association) arrive in the portrait canvas frame: rot2's swipes and long press did nothing. touchrot <k>
+// maps the script's coordinates (as seen on the landscape panel) before dispatch: 1 (x,y)->(y,1-x), 2 (1-y,x), 3 (1-x,1-y), 0 none.
+static int gTouchRot;
 static void finger(float x, float y, bool down, bool moving) {
     if (!ensureClient()) return;
+    {const float u = x, v = y;
+     if (gTouchRot == 1) {x = v; y = 1 - u;} else if (gTouchRot == 2) {x = 1 - v; y = u;} else if (gTouchRot == 3) {x = 1 - u; y = 1 - v;}}
     const uint64_t now = mach_absolute_time();
     // touch2: digitizer event mask = what changed (1 range, 2 touch, 4 position): touch down and lift both change range and touch (3),
     // a move only the position (4). The old masks (move 7, lift 2) left the contact in range and the lock screen never took the swipe.
@@ -504,6 +511,24 @@ static void iconPurge(void) {   // root; only the Caches subtree (the store), th
     }
 }
 
+// rot3: the use state's landscape: with etc/x910/orientation (a digit, 4 = LandscapeRight with CA_MAIN_DISPLAY_ORIENTATION=1 on backboardd)
+// the device orientation is sent every 5 s for `seconds`. rot2: a set at the helper's start (~90 s, before SpringBoard) reported success
+// but the lock screen stayed sideways until the next set at ~240 s, so it is repeated until SpringBoard has surely taken it.
+static int bootOrientation(void) {
+    NSString *text = [NSString stringWithContentsOfFile:@"/private/var/ngpu/etc/x910/orientation" encoding:NSUTF8StringEncoding error:nil];
+    const int n = text ? [text intValue] : 0;
+    return n >= 1 && n <= 4 ? n : 0;
+}
+static void holdOrientation(int n, unsigned seconds) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+    void (*setOrientation)(uint8_t) = h ? (void (*)(uint8_t))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
+    int (*getOrientation)(void) = h ? (int (*)(void))dlsym(h, "BKHIDServicesGetCurrentDeviceOrientation") : NULL;
+    if (!setOrientation) { report(@"orientation: no symbol"); return; }
+    unsigned sets = 0;
+    for (CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); CFAbsoluteTimeGetCurrent() - t0 < seconds; sleep(5)) {setOrientation((uint8_t)n); ++sets;}
+    report(@"orientation %d held for %u s (%u sets), now %d", n, seconds, sets, getOrientation ? getOrientation() : -1);
+}
+
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
     @autoreleasepool {
@@ -520,7 +545,9 @@ int main(int argc, char **argv) {
         [gReport seekToEndOfFile];
         report(@"start uid %d pid %d", getuid(), getpid());
         if (tweaks) applyTweaks();
-        if (!tests) { importFiles(); return 0; }
+        const int orientation = bootOrientation();
+        if (!tests) { importFiles(); if (orientation) holdOrientation(orientation, 300); return 0; }
+        if (orientation) dispatch_async(dispatch_get_global_queue(0, 0), ^{ holdOrientation(orientation, 300); });
         dispatch_async(dispatch_get_global_queue(0, 0), ^{ importFiles(); });
         NSString *script = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"helper.txt"] encoding:NSUTF8StringEncoding error:nil];
         if (!script) { report(@"no script"); return 0; }
@@ -590,6 +617,7 @@ int main(int argc, char **argv) {
                 void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
                 if (setOrientation) setOrientation([w[1] intValue]);
                 report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+            } else if ([cmd isEqualToString:@"touchrot"] && w.count > 1) { gTouchRot = [w[1] intValue] & 3; report(@"touchrot %d", gTouchRot);
             } else if ([cmd isEqualToString:@"orientwait"] && w.count > 1) {
                 // rot2: set the device orientation every 2 s until backboardd reports it (the first sets can land before
                 // backboardd's HID orientation manager exists), for at most [s] seconds (default 120).
