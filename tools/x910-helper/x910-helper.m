@@ -858,6 +858,52 @@ static int sampleChild(const char *name, int seconds, int hz, const char *outPat
     return 0;
 }
 
+// prof2: the task ports of a platform process are refused even to root with the entitlements (glp2: task_read_for_pid -1,
+// task_for_pid 5), so backboardd is sampled with stackshots (root + com.apple.private.stackshot): every 1/HZ s one kcdata stackshot of
+// that pid, its first with the image load info. Records: "SSHT", tick (u32), mach time (u64), size (u32), then the kcdata bytes.
+typedef struct stackshot_config stackshot_config_t;
+extern stackshot_config_t *stackshot_config_create(void);
+extern int stackshot_config_set_pid(stackshot_config_t *, int);
+extern int stackshot_config_set_flags(stackshot_config_t *, uint64_t);
+extern int stackshot_capture_with_config(stackshot_config_t *);
+extern void *stackshot_config_get_stackshot_buffer(stackshot_config_t *);
+extern uint32_t stackshot_config_get_stackshot_size(stackshot_config_t *);
+extern int stackshot_config_dealloc_buffer(stackshot_config_t *);
+extern int stackshot_config_dealloc(stackshot_config_t *);
+static int sshotChild(const char *name, int seconds, int hz, const char *outPath) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    pid_t pid = pidByName(name);
+    if (!pid) { printf("sshot: no %s\n", name); return 2; }
+    FILE *f = fopen(outPath, "wb");
+    if (!f) { printf("sshot: cannot write %s\n", outPath); return 4; }
+    const uint64_t kcdata = 0x10000, loadinfo = 0x02, noIO = 0x800000;
+    unsigned shots = 0, failed = 0; int lastErr = 0; uint64_t bytes = 0, spent = 0;
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    for (int t = 0; t < seconds * hz; ++t) {
+        stackshot_config_t *c = stackshot_config_create();
+        if (!c) break;
+        stackshot_config_set_pid(c, pid);
+        stackshot_config_set_flags(c, kcdata | noIO | (shots == 0 ? loadinfo : 0));
+        const uint64_t t0 = mach_absolute_time();
+        int err = stackshot_capture_with_config(c);
+        const uint64_t now = mach_absolute_time(); spent += now - t0;
+        if (err) { failed++; lastErr = err; }
+        else {
+            uint32_t size = stackshot_config_get_stackshot_size(c);
+            const void *buf = stackshot_config_get_stackshot_buffer(c);
+            uint32_t tick = (uint32_t)t;
+            fwrite("SSHT", 1, 4, f); fwrite(&tick, 4, 1, f); fwrite(&now, 8, 1, f); fwrite(&size, 4, 1, f); fwrite(buf, 1, size, f);
+            shots++; bytes += size;
+        }
+        stackshot_config_dealloc(c);
+        usleep(1000000 / hz);
+    }
+    fclose(f);
+    printf("sshot %s pid %d: %u shots (%llu bytes, %llu us each), %u failed (last %d) -> %s\n", name, pid, shots, (unsigned long long)bytes,
+           shots ? (unsigned long long)(spent * tb.numer / tb.denom / 1000 / (shots + failed)) : 0ULL, failed, lastErr, outPath);
+    return shots ? 0 : 5;
+}
+
 @protocol X910EAGL
 - (instancetype)initWithAPI:(NSUInteger)api;
 @end
@@ -910,7 +956,38 @@ static void fboChecks(void *h, id ctx) {
     fflush(stdout);
 }
 
+// gl12: a whole GL draw in the child: ES2 context, a 64x64 RGBA8 framebuffer cleared blue, a GLSL program drawing a red triangle over
+// the centre, then glReadPixels of the centre and a corner (expected red and blue), with the plugin's refusals on stderr.
+#import <OpenGLES/ES2/gl.h>
+static void glDrawCheck(void) {
+    GLuint fb = 0, rb = 0; glGenFramebuffers(1, &fb); glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glGenRenderbuffers(1, &rb); glBindRenderbuffer(GL_RENDERBUFFER, rb); glRenderbufferStorage(GL_RENDERBUFFER, 0x8058, 64, 64);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    printf("draw: fbo status 0x%x\n", glCheckFramebufferStatus(GL_FRAMEBUFFER));
+    glViewport(0, 0, 64, 64); glClearColor(0, 0, 1, 1); glClear(GL_COLOR_BUFFER_BIT);
+    const char *vs = "attribute vec4 p; void main() { gl_Position = p; }";
+    const char *fs = "precision mediump float; uniform vec4 c; void main() { gl_FragColor = c; }";
+    GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(v, 1, &vs, NULL); glCompileShader(v); glShaderSource(f, 1, &fs, NULL); glCompileShader(f);
+    GLint ok = 0; char log[512] = "";
+    glGetShaderiv(v, GL_COMPILE_STATUS, &ok); if (!ok) { glGetShaderInfoLog(v, sizeof log, NULL, log); printf("draw: VS %s\n", log); }
+    glGetShaderiv(f, GL_COMPILE_STATUS, &ok); if (!ok) { glGetShaderInfoLog(f, sizeof log, NULL, log); printf("draw: FS %s\n", log); }
+    GLuint prog = glCreateProgram(); glAttachShader(prog, v); glAttachShader(prog, f); glBindAttribLocation(prog, 0, "p"); glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok); printf("draw: link %d\n", ok);
+    glUseProgram(prog); glUniform4f(glGetUniformLocation(prog, "c"), 1, 0, 0, 1);
+    const GLfloat tri[] = {-0.5f, -0.5f, 0, 1, 0.5f, -0.5f, 0, 1, 0, 0.5f, 0, 1};
+    GLuint vb = 0; glGenBuffers(1, &vb); glBindBuffer(GL_ARRAY_BUFFER, vb); glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    GLubyte centre[4] = {}, corner[4] = {};
+    glReadPixels(32, 28, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, centre); glReadPixels(1, 62, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
+    printf("draw: centre %u,%u,%u,%u corner %u,%u,%u,%u error 0x%x\n", centre[0], centre[1], centre[2], centre[3], corner[0], corner[1],
+           corner[2], corner[3], glGetError());
+    fflush(stdout);
+}
+
 static int glChild(void) {
+    setenv("NMB_LOG_STDERR", "1", 1);
     @autoreleasepool {
         void *h = dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW);
         printf("OpenGLES %s\n", h ? "loaded" : dlerror());
@@ -933,7 +1010,7 @@ static int glChild(void) {
                 for (unsigned i = 0; i < 4; ++i) { const unsigned char *str = glGetStringP(names[i]); printf("ES%d 0x%x = %s\n", api, names[i], str ? (const char *)str : "(null)"); }
             }
             if (glGetErrorP) printf("ES%d glGetError 0x%x\n", api, glGetErrorP());
-            if (api == 2) fboChecks(h, ctx);
+            if (api == 2) { fboChecks(h, ctx); glDrawCheck(); }
             fflush(stdout);
             rc = 0;
         }
@@ -1074,6 +1151,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
         } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
         } else if ([cmd isEqualToString:@"gltest"]) { glTest();
+        } else if ([cmd isEqualToString:@"sshot"] && w.count > 4) { spawnReport(@"sshot", @[@"--sshot", w[1], w[2], w[3], w[4]]);
         } else if ([cmd isEqualToString:@"sample"] && w.count > 4) { spawnReport(@"sample", @[@"--sample", w[1], w[2], w[3], w[4]]);
         } else if ([cmd isEqualToString:@"find"] && w.count > 3) { findName(w[1], w[2], [w[3] intValue]);
         } else if ([cmd isEqualToString:@"mtldev"] && w.count > 1) { spawnReport(@"mtldev", @[@"--mtldev", w[1]]);
@@ -1194,6 +1272,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
     if (argc > 3 && !strcmp(argv[1], "--devtest")) return devChild(argv[2], argv[3]);
     if (argc > 2 && !strcmp(argv[1], "--mtldev")) return mtlDevChild(argv[2]);
+    if (argc > 5 && !strcmp(argv[1], "--sshot")) return sshotChild(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5]);
     if (argc > 5 && !strcmp(argv[1], "--sample")) { @autoreleasepool { return sampleChild(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5]); } }
     if (argc > 1 && !strcmp(argv[1], "--cibundle")) return ciBundleChild();
     if (argc > 2 && !strcmp(argv[1], "--mtllib")) { @autoreleasepool { gReport = [NSFileHandle fileHandleWithStandardOutput]; mtlLib(@(argv[2])); } return 0; }
