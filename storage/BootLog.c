@@ -184,6 +184,10 @@ extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t x910_battery_diag[16] __attribute__((weak_import));
+extern volatile int32_t x910_bt_stats[16] __attribute__((weak_import));
+extern char x910_bt_text[96] __attribute__((weak_import));
+extern volatile int32_t x910_fastrpc_stats[16] __attribute__((weak_import));
+extern char x910_fastrpc_text[96] __attribute__((weak_import));
 extern char native_ufs_dpu_streams[8][48] __attribute__((weak_import));
 extern volatile uint32_t x910_adsp_step[8] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
@@ -1407,6 +1411,28 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              x910_battery_diag[12], x910_battery_diag[13], x910_battery_diag[14], x910_battery_diag[15]);
     at = put(out, at, cap, row, sizeof row);
   }
+  // bt1 (package/X910Bluetooth.cpp, x910-bt): stage, GCC 0x52010, S6 CBCR, RCG CMD/CFG, SE FW revision, QUP version, TLMM 81/76, bytes for the
+  // version request and Read Local Version, FIFO depths, S/M IRQ seen, divider|oversampling<<8, ms to the first byte; then the bytes in hex.
+  if (&x910_bt_stats && x910_bt_stats[0]) {
+    char row[240];
+    snprintf(row, sizeof row, "[bt] st=%d vote=%x cbcr=%x rcg=%x/%x fw=%x qup=%x pins=%x/%x rxv=%d rxr=%d fifo=%x sirq=%x mirq=%x div=%x first=%d",
+             x910_bt_stats[0], x910_bt_stats[1], x910_bt_stats[2], x910_bt_stats[3], x910_bt_stats[4], x910_bt_stats[5], x910_bt_stats[6],
+             x910_bt_stats[7], x910_bt_stats[8], x910_bt_stats[9], x910_bt_stats[10], x910_bt_stats[11], x910_bt_stats[12], x910_bt_stats[13],
+             x910_bt_stats[14], x910_bt_stats[15]);
+    at = put(out, at, cap, row, sizeof row);
+    if (&x910_bt_text && x910_bt_text[0]) {snprintf(row, sizeof row, "[bt] %.95s", x910_bt_text); at = put(out, at, cap, row, sizeof row);}
+  }
+  // rot1 (package/X910FastRpc.cpp, x910-fastrpc): stage, channel ups/downs, messages in, last length, SMMU result, attach return value, ms to
+  // the answer, buffer address, sends refused, other messages, last first word, context sent/answered; then the first messages in hex.
+  if (&x910_fastrpc_stats && x910_fastrpc_stats[0]) {
+    char row[240];
+    snprintf(row, sizeof row, "[fastrpc] st=%d up=%d down=%d in=%d len=%d smmu=%x ret=%d ms=%d pa=%x refused=%d other=%d w0=%x ctx=%x/%x",
+             x910_fastrpc_stats[0], x910_fastrpc_stats[1], x910_fastrpc_stats[2], x910_fastrpc_stats[3], x910_fastrpc_stats[4],
+             x910_fastrpc_stats[5], x910_fastrpc_stats[6], x910_fastrpc_stats[7], x910_fastrpc_stats[8], x910_fastrpc_stats[9],
+             x910_fastrpc_stats[10], x910_fastrpc_stats[11], x910_fastrpc_stats[12], x910_fastrpc_stats[13]);
+    at = put(out, at, cap, row, sizeof row);
+    if (&x910_fastrpc_text && x910_fastrpc_text[0]) {snprintf(row, sizeof row, "[fastrpc] %.95s", x910_fastrpc_text); at = put(out, at, cap, row, sizeof row);}
+  }
   // Speaker playback (AudioProbe.cpp): stage (70 done; negative: the failing step), last DSP status, DSP answers, buffer map handle,
   // buffers sent and returned, amplifiers identified / PLL locked / reporting errors (bit per amplifier), SMMU result, the two I2C engines,
   // last opcode, I2C failures, DFS level 0 kHz, ms to playing; then per amplifier: device id, revision, EINT1, EINT2.
@@ -1785,7 +1811,7 @@ static const struct {const char *prefix; uint8_t group;} log_tags[] = {
   {"wifi", LogWifi},
   // X910 audio1: the IPC router/locator row belongs to the audio DSP bring-up here (log-wifi floods the page); [amp]/[amp2] are the
   // CS35L45 rows (X910Speakers.cpp).
-  {"audio", LogAudio}, {"mic", LogAudio}, {"amp", LogAudio}, {"adsp", LogAudio}, {"qrtr", LogAudio},
+  {"audio", LogAudio}, {"mic", LogAudio}, {"amp", LogAudio}, {"adsp", LogAudio}, {"qrtr", LogAudio}, {"bt]", LogAudio}, {"fastrpc", LogAudio}, {"ssc", LogAudio},
   {"touch", LogInput}, {"hid", LogInput},
   {"battery", LogPower}, {"charger", LogPower}, {"clocks", LogPower}, {"cpu", LogPower},
 };

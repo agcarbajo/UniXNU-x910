@@ -721,11 +721,9 @@ void gpuIrq(void *) {
         // Completing a switch takes the submission mutex. Even its unlock can
         // wake a waiter and use the interrupted thread's turnstile state.
         if (gPreemptCall) thread_call_enter(gPreemptCall);
-    } else if ((status & (1u << 20)) && gPreemptCall && gPreemptWanted) {
-        // perf11: a fence (CP_CACHE_FLUSH_TS) with two rings: the same pass decides whether the CP should now move to the other ring (the
-        // loaded one went idle while the other holds work), instead of waiting for the next driver call of some process.
-        thread_call_enter(gPreemptCall);
     }
+    // perf13: a pass from every fence interrupt (to move the CP to the other ring when the loaded one went idle) was tried in r55 and
+    // made frames slower (perf13b); switches are again driven by the submissions, waits and retirements only.
     thread_wakeup(event_t(&gIrqCount));
 }
 bool cpFence(const uint32_t *words, size_t count) {

@@ -672,6 +672,24 @@ static void waitReady(unsigned most) {
 }
 // fast1: end the round as soon as its script is done: a reboot returns the tablet to TWRP (the loader's misc arm), instead of waiting
 // for the watchdog ping (600-720 s).
+// a11y1 (2026-11-08): the two Accessibility switches that change how much the render server draws, set as Settings does
+// (libAccessibility): `a11y rt 0|1` Reduce Transparency (EnhanceBackgroundContrast: solid materials instead of blurred glass) and
+// `a11y rm 0|1` Reduce Motion (cross-fades instead of zooms); `a11y` alone reports both.
+static void a11ySet(NSString *which, int value) {
+    void *h = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
+    if (!h) { report(@"a11y no libAccessibility"); return; }
+    typedef unsigned char (*Get)(void); typedef void (*Set)(unsigned char);
+    Get rtGet = (Get)dlsym(h, "_AXSEnhanceBackgroundContrastEnabled"), rmGet = (Get)dlsym(h, "_AXSReduceMotionEnabled");
+    Set rtSet = (Set)dlsym(h, "_AXSSetEnhanceBackgroundContrastEnabled"), rmSet = (Set)dlsym(h, "_AXSSetReduceMotionEnabled");
+    if (which && value >= 0) {
+        if ([which isEqualToString:@"rt"] && rtSet) rtSet(value ? 1 : 0);
+        else if ([which isEqualToString:@"rm"] && rmSet) rmSet(value ? 1 : 0);
+        else { report(@"a11y unknown %@", which); return; }
+        usleep(300000);
+    }
+    report(@"a11y reduce-transparency %d reduce-motion %d (uid %d)", rtGet ? rtGet() : -1, rmGet ? rmGet() : -1, getuid());
+}
+
 static void rebootNow(void) {
     report(@"reboot now");
     sync(); sleep(1);
@@ -1303,6 +1321,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"mem"]) { memReport(w.count > 1 ? [w[1] intValue] : 12);
         } else if ([cmd isEqualToString:@"waitready"]) { waitReady(w.count > 1 ? (unsigned)[w[1] intValue] : 300);
         } else if ([cmd isEqualToString:@"reboot"]) { rebootNow();
+        } else if ([cmd isEqualToString:@"a11y"]) { a11ySet(w.count > 2 ? w[1] : nil, w.count > 2 ? [w[2] intValue] : -1);
         } else if ([cmd isEqualToString:@"homebutton"]) { homeButton();
         } else if ([cmd isEqualToString:@"killproc"] && w.count > 1) { killProc(w[1]);
         } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);

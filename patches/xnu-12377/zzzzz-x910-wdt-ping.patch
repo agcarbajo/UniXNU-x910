@@ -2,7 +2,7 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 5bc65a1..fb84fa5 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -567,10 +567,51 @@ native_mobile_graphics_load_probe(void)
+@@ -567,10 +567,59 @@ native_mobile_graphics_load_probe(void)
  }
  #endif
  
@@ -22,10 +22,18 @@ index 5bc65a1..fb84fa5 100644
 +	    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
 +	return x0;
 +}
++/*
++ * reboot1 (2026-11-08): a kernel reboot (reboot_kernel sets system_inshutdown) that hangs after killing the processes (perf17b: ~4 min
++ * on a black screen) must not be kept alive by these pings: once the shutdown has begun they go on for at most 120 s more.
++ */
 +static void
 +x910_wdt_ping_thread(__unused void *arg, __unused wait_result_t wr)
 +{
++	uint32_t shutdown_waited = 0;
 +	for (uint32_t waited = 0; waited < x910_wdt_ping_seconds; waited += 10) {
++		if (get_system_inshutdown() && (shutdown_waited += 10) > 120) {
++			break;
++		}
 +		(void)x910_wdt_smc(0x86000007);
 +		x910_wdt_pings++;
 +		IOSleep(10000);
@@ -36,7 +44,7 @@ index 5bc65a1..fb84fa5 100644
 +{
 +	uint32_t seconds = 0;
 +	thread_t thread;
-+	if (!PE_parse_boot_argn("x910-wdt-ping", &seconds, sizeof(seconds)) || seconds < 10 || seconds > 1800) {
++	if (!PE_parse_boot_argn("x910-wdt-ping", &seconds, sizeof(seconds)) || seconds < 10 || seconds > 86400) {
 +		return;
 +	}
 +	x910_wdt_ping_seconds = seconds;

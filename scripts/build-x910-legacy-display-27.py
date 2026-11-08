@@ -586,6 +586,12 @@ adsp_objects.append(board_dir / 'DdrVoteProbe.o')
 # amp1: the CS35L45 speaker amplifiers on hub I2C SE6 (x910-amp=1..3), with the battery driver's GeniI2c.
 compile_cpp(ROOT / 'kits/x910/X910Speakers.cpp', board_dir / 'X910Speakers.o')
 adsp_objects.append(board_dir / 'X910Speakers.o')
+# bt1: the WCN7850 Bluetooth UART probe (x910-bt=1 read only, =2 power, UART on QUP SE14, HCI version requests).
+compile_cpp(ROOT / 'kits/x910/X910Bluetooth.cpp', board_dir / 'X910Bluetooth.o')
+adsp_objects.append(board_dir / 'X910Bluetooth.o')
+# rot1: FastRPC to the audio DSP (x910-fastrpc=1 channel only, =2 SMMU bypass + sensors domain attach), toward auto-rotation.
+compile_cpp(ROOT / 'kits/x910/X910FastRpc.cpp', board_dir / 'X910FastRpc.o')
+adsp_objects.append(board_dir / 'X910FastRpc.o')
 # clk1: the measured core clock (x910-cpu-clock=1).
 compile_cpp(ROOT / 'kits/x910/X910CpuClockProbe.cpp', board_dir / 'X910CpuClockProbe.o')
 adsp_objects.append(board_dir / 'X910CpuClockProbe.o')
