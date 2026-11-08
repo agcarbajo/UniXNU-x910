@@ -17,6 +17,7 @@
 //   orient <n>                BKSHIDServicesSetDeviceOrientationForAutomation(n): 1 portrait, 3/4 landscape (rot1)
 //   orientwait <n> [s]        orient <n> every 2 s until BKHIDServicesGetCurrentDeviceOrientation() == n (rot2)
 //   touchrot <k>              rotate later touch coordinates (rot3; see finger())
+//   regapps                   register the owner's apps (/private/var/ngpu/apps) with LaunchServices (apps4)
 //   unlock                    unlock the screen (SpringBoard's own unlock, then edge swipes), checking the lock state after each try
 //   alive <name>              report the pids whose process name starts with <name> (16 characters), or none
 //   log <text>                a line in the report
@@ -1081,6 +1082,75 @@ static void findName(NSString *dir, NSString *name, int depth) {
 
 static bool gHid;
 // remote1: one script/remote command; false for "log end".
+
+// apps4: the owner's apps (the addon's apps/, in Data at /private/var/ngpu/apps) registered with LaunchServices as system apps with their
+// data containers, as uicache does, so no union over /Applications or CoreServices is needed: with x910-apps=1 the staged apps'
+// widgets lost their app, with =2 Geometry Dash was launched but never came to the foreground (its display link never fired), and a
+// bind over a staged app's directory (=3) was not registered (LaunchServices found the covered bundle by file ID). The kernel drops
+// LaunchServices' store at every boot, so this runs at every helper start once etc/x910/register-apps exists (and as `regapps`).
+static NSDictionary *codeEntitlements(NSString *executable) {
+    typedef int32_t (*CreateFn)(CFURLRef, uint32_t, CFDictionaryRef, CFTypeRef *);
+    typedef int32_t (*InfoFn)(CFTypeRef, uint32_t, CFDictionaryRef *);
+    void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
+    CreateFn create = sec ? (CreateFn)dlsym(sec, "SecStaticCodeCreateWithPathAndAttributes") : NULL;
+    InfoFn info = sec ? (InfoFn)dlsym(sec, "SecCodeCopySigningInformation") : NULL;
+    CFStringRef *key = sec ? (CFStringRef *)dlsym(sec, "kSecCodeInfoEntitlementsDict") : NULL;
+    if (!create || !info || !key) return nil;
+    CFTypeRef code = NULL; CFDictionaryRef signing = NULL; NSDictionary *result = nil;
+    if (create((__bridge CFURLRef)[NSURL fileURLWithPath:executable], 0, NULL, &code) == 0 && code &&
+        info(code, 1u << 1 /* kSecCSSigningInformation */, &signing) == 0 && signing) {
+        id ents = ((__bridge NSDictionary *)signing)[(__bridge NSString *)*key];
+        if ([ents isKindOfClass:[NSDictionary class]]) result = ents;
+    }
+    if (signing) CFRelease(signing);
+    if (code) CFRelease(code);
+    return result;
+}
+static void registerOwnerApps(void) {
+    NSString *root = @"/private/var/ngpu/apps";
+    Class wsClass = NSClassFromString(@"LSApplicationWorkspace"), proxyClass = NSClassFromString(@"LSApplicationProxy");
+    dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
+    Class containerClass = NSClassFromString(@"MCMAppDataContainer");
+    if (!wsClass || !proxyClass) { report(@"regapps: no LaunchServices classes"); return; }
+    id ws = ((id (*)(Class, SEL))objc_msgSend)(wsClass, sel_registerName("defaultWorkspace"));
+    SEL proxyFor = sel_registerName("applicationProxyForIdentifier:");
+    unsigned waited = 0;
+    for (; waited < 180; ++waited) {   // lsd rebuilds its database after boot: wait until Settings is in it
+        id p = ((id (*)(Class, SEL, NSString *))objc_msgSend)(proxyClass, proxyFor, @"com.apple.Preferences");
+        if (p && [[p valueForKey:@"isInstalled"] boolValue]) break;
+        sleep(1);
+    }
+    for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil]) {
+        if (![name hasSuffix:@".app"]) continue;
+        NSString *path = [root stringByAppendingPathComponent:name];
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+        NSString *bid = plist[@"CFBundleIdentifier"], *exe = plist[@"CFBundleExecutable"];
+        if (!bid || !exe) { report(@"regapps %@: no identifier or executable", name); continue; }
+        NSString *container = nil; NSError *error = nil; BOOL existed = NO;
+        if (containerClass) {
+            id c = ((id (*)(Class, SEL, NSString *, BOOL, BOOL *, NSError **))objc_msgSend)(containerClass,
+                sel_registerName("containerWithIdentifier:createIfNecessary:existed:error:"), bid, YES, &existed, &error);
+            container = [[c valueForKey:@"url"] path];
+        }
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        d[@"ApplicationType"] = @"System"; d[@"CFBundleIdentifier"] = bid; d[@"CodeInfoIdentifier"] = bid;
+        d[@"CompatibilityState"] = @0; d[@"IsDeletable"] = @NO; d[@"Path"] = path; d[@"IsAdHocSigned"] = @YES;
+        d[@"SignerOrganization"] = @"Apple Inc."; d[@"SignerIdentity"] = @"Apple iPhone OS Application Signing";
+        d[@"SignatureVersion"] = @132352; d[@"LSInstallType"] = @1; d[@"HasMIDBasedSINF"] = @0; d[@"MissingSINF"] = @0;
+        d[@"FamilyID"] = @0; d[@"IsOnDemandInstallCapable"] = @0;
+        NSDictionary *ents = codeEntitlements([path stringByAppendingPathComponent:exe]);
+        if (ents) { d[@"Entitlements"] = ents; if (ents[@"com.apple.developer.team-identifier"]) d[@"TeamIdentifier"] = ents[@"com.apple.developer.team-identifier"]; }
+        if (container) {
+            d[@"Container"] = container; d[@"IsContainerized"] = @YES;
+            d[@"EnvironmentVariables"] = @{@"CFFIXED_USER_HOME": container, @"HOME": container, @"TMPDIR": [container stringByAppendingPathComponent:@"tmp"]};
+        }
+        const BOOL ok = ((BOOL (*)(id, SEL, NSDictionary *))objc_msgSend)(ws, sel_registerName("registerApplicationDictionary:"), d);
+        id proxy = ((id (*)(Class, SEL, NSString *))objc_msgSend)(proxyClass, proxyFor, bid);
+        report(@"regapps %@ (%@) -> %d after %u s; container %@ (existed %d%@%@); entitlements %lu; installed %@", bid, path, ok, waited,
+               container ?: @"-", existed, error ? @", " : @"", error ? error.localizedDescription : @"", (unsigned long)ents.count,
+               [proxy valueForKey:@"isInstalled"]);
+    }
+}
 static bool runLine(NSString *line) {
         NSArray<NSString *> *w = [line componentsSeparatedByString:@" "];
         NSString *cmd = w[0];
@@ -1184,6 +1254,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"citest"] && w.count > 2) { ciTest(w[1], w[2]);
         } else if ([cmd isEqualToString:@"icontest"] && w.count > 1) { iconTest(w[1]);
         } else if ([cmd isEqualToString:@"envof"] && w.count > 1) { envOf(w[1]);
+        } else if ([cmd isEqualToString:@"regapps"]) { registerOwnerApps();
         } else if ([cmd isEqualToString:@"iconls"]) { iconLs();
         } else if ([cmd isEqualToString:@"iconpurge"]) { iconPurge();
         } else report(@"unknown: %@", line);
@@ -1292,6 +1363,8 @@ int main(int argc, char **argv) {
         if (tweaks) applyTweaks();
         const int orientation = bootOrientation();
         const bool remote = startRemote();
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"register-apps"]])
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{ registerOwnerApps(); });
         if (!tests) { importFiles(); if (orientation) holdOrientation(orientation, 300); if (remote) for (;;) pause(); return 0; }
         if (orientation) dispatch_async(dispatch_get_global_queue(0, 0), ^{ holdOrientation(orientation, 300); });
         dispatch_async(dispatch_get_global_queue(0, 0), ^{ importFiles(); });

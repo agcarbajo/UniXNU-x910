@@ -18,6 +18,8 @@
 <key>com.apple.backboardd.setDeviceOrientation</key><true/>
 <key>com.apple.backboard.displaybrightness</key><true/>
 <key>com.apple.private.logging.stream</key><true/>
+<key>com.apple.lsapplicationworkspace.rebuildappdatabases</key><true/>
+<key>com.apple.private.MobileContainerManager.allowed</key><true/>
 <key>com.apple.private.logging.diagnostic</key><true/>
 <key>com.apple.private.logging.admin</key><true/>
 <key>com.apple.security.iokit-user-client-class</key><array><string>IOSurfaceRootUserClient</string><string>AGXDeviceUserClient</string><string>IOAccelDevice2</string><string>IOAccelSharedUserClient2</string></array>
