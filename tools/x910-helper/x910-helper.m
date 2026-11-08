@@ -1144,11 +1144,22 @@ static void registerOwnerApps(void) {
             d[@"Container"] = container; d[@"IsContainerized"] = @YES;
             d[@"EnvironmentVariables"] = @{@"CFFIXED_USER_HOME": container, @"HOME": container, @"TMPDIR": [container stringByAppendingPathComponent:@"tmp"]};
         }
-        const BOOL ok = ((BOOL (*)(id, SEL, NSDictionary *))objc_msgSend)(ws, sel_registerName("registerApplicationDictionary:"), d);
+        // apps4b: iPadOS 27's lsd refused the system-type dictionary (use15r: NO); try a user-type one, then the URL form.
+        BOOL ok = ((BOOL (*)(id, SEL, NSDictionary *))objc_msgSend)(ws, sel_registerName("registerApplicationDictionary:"), d);
+        const char *how = "system dictionary";
+        if (!ok) {
+            d[@"ApplicationType"] = @"User"; d[@"IsDeletable"] = @YES;
+            ok = ((BOOL (*)(id, SEL, NSDictionary *))objc_msgSend)(ws, sel_registerName("registerApplicationDictionary:"), d);
+            how = "user dictionary";
+        }
+        if (!ok && [ws respondsToSelector:sel_registerName("registerApplication:")]) {
+            ok = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(ws, sel_registerName("registerApplication:"), [NSURL fileURLWithPath:path]);
+            how = "URL";
+        }
         id proxy = ((id (*)(Class, SEL, NSString *))objc_msgSend)(proxyClass, proxyFor, bid);
-        report(@"regapps %@ (%@) -> %d after %u s; container %@ (existed %d%@%@); entitlements %lu; installed %@", bid, path, ok, waited,
-               container ?: @"-", existed, error ? @", " : @"", error ? error.localizedDescription : @"", (unsigned long)ents.count,
-               [proxy valueForKey:@"isInstalled"]);
+        report(@"regapps %@ (%@) -> %d (%s) after %u s; container %@ (existed %d%@%@); entitlements %lu; installed %@ type %@", bid, path, ok,
+               how, waited, container ?: @"-", existed, error ? @", " : @"", error ? error.localizedDescription : @"", (unsigned long)ents.count,
+               [proxy valueForKey:@"isInstalled"], [proxy valueForKey:@"applicationType"]);
     }
 }
 static bool runLine(NSString *line) {
@@ -1222,6 +1233,11 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
         } else if ([cmd isEqualToString:@"gltest"]) { glTest();
         } else if ([cmd isEqualToString:@"sshot"] && w.count > 4) { spawnReport(@"sshot", @[@"--sshot", w[1], w[2], w[3], w[4]]);
+        } else if ([cmd isEqualToString:@"sshotbg"] && w.count > 4) {
+            // perf10: the same stackshots in the background, so the remote client can drive the device (app opens) meanwhile.
+            NSArray *args = @[@"--sshot", w[1], w[2], w[3], w[4]];
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{ spawnReport(@"sshot", args); });
+            report(@"sshotbg %@ started", w[1]);
         } else if ([cmd isEqualToString:@"sample"] && w.count > 4) { spawnReport(@"sample", @[@"--sample", w[1], w[2], w[3], w[4]]);
         } else if ([cmd isEqualToString:@"find"] && w.count > 3) { findName(w[1], w[2], [w[3] intValue]);
         } else if ([cmd isEqualToString:@"mtldev"] && w.count > 1) { spawnReport(@"mtldev", @[@"--mtldev", w[1]]);
