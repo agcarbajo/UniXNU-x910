@@ -19,6 +19,11 @@
 <key>com.apple.backboard.displaybrightness</key><true/>
 <key>com.apple.private.logging.stream</key><true/>
 <key>com.apple.lsapplicationworkspace.rebuildappdatabases</key><true/>
+<key>com.apple.private.coreservices.can-perform-rebuild-registration</key><true/>
+<key>com.apple.private.coreservices.can-register-install-results</key><true/>
+<key>com.apple.private.coreservices.lsaw</key><true/>
+<key>com.apple.private.coreservices.canmaplsdatabase</key><true/>
+<key>com.apple.private.coreservices.can-send-install-notifications</key><true/>
 <key>com.apple.private.MobileContainerManager.allowed</key><true/>
 <key>com.apple.private.logging.diagnostic</key><true/>
 <key>com.apple.private.logging.admin</key><true/>
