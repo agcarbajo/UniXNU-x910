@@ -1,5 +1,5 @@
 X910 apps1: a second read-only union view over /Applications from the addon's apps/ directory (Data: /private/var/ngpu/apps), with
-boot-arg x910-apps=1 (x910-apps=2: over /System/Library/CoreServices instead, wid2), mounted after the Wi-Fi executables and before native_ls_store_drop, which makes lsd register whatever the union
+boot-arg x910-apps=1 (x910-apps=2: over /System/Library/CoreServices instead, wid2; x910-apps=3: Geometry Dash bound over /Applications/Measure.app, r51), mounted after the Wi-Fi executables and before native_ls_store_drop, which makes lsd register whatever the union
 shows at every boot (owner-staged-apps shows the OS's staged system apps the same way). The owner's own apps (ad hoc signed, their
 CDHashes in the owner trust module, as the Wi-Fi service) then appear on the Home Screen without installd. Nothing of Apple's is changed.
 
@@ -14,14 +14,40 @@ CDHashes in the owner trust module, as the Wi-Fi service) then appear on the Hom
  static void
  native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
      const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
-@@ -8692,6 +8694,25 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8692,6 +8694,51 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
  	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
  	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
 +	/* X910 apps1: the owner's apps (addon apps/, in Data) as one more union layer over /Applications; lsd registers them when its
 +	 * database is rebuilt below (native_ls_store_drop). Boot-arg x910-apps=1. */
 +	uint32_t owner_apps = 0;
-+	if (PE_parse_boot_argn("x910-apps", &owner_apps, sizeof(owner_apps)) && owner_apps == 2) {
++	(void)PE_parse_boot_argn("x910-apps", &owner_apps, sizeof(owner_apps));
++	if (owner_apps == 3) {
++		/* r51 apps3: under x910-apps=2 Geometry Dash (in /System/Library/CoreServices) was launched but never made foreground (its
++		 * display link never fired: a black screen with its music), and x910-apps=1 cost the staged apps' widgets. The owner's app
++		 * takes the place of a staged system app that cannot work on this tablet (Measure: ARKit), bound read-only over that app's
++		 * directory inside /Applications; not a union, so none of Measure's files or extensions show through. */
++		static const char gd_source[] = "/private/var/ngpu/apps/GeometryJump.app", gd_point[] = "/Applications/Measure.app";
++		vnode_t apps_probe = NULLVP;
++		native_gpu_addon6_stage = 1;
++		int apps_error = vnode_lookup(gd_source, 0, &apps_probe, vfs_context_current());
++		if (!apps_error) {
++			vnode_put(apps_probe);
++			apps_probe = NULLVP;
++			native_gpu_addon6_stage = 2;
++			apps_error = native_cryptex_os_bind(p, scratch, gd_source, gd_point, 0);
++			if (!apps_error) {
++				native_gpu_addon6_stage = 3;
++				apps_error = vnode_lookup("/Applications/Measure.app/GeometryJump", 0, &apps_probe, vfs_context_current());
++				if (!apps_error) {
++					vnode_put(apps_probe);
++					native_gpu_addon6_stage = 5;
++				}
++			}
++		}
++		native_gpu_addon6_status = apps_error;
++		printf("x910: owner app over Measure stage %d status %d\n", native_gpu_addon6_stage, native_gpu_addon6_status);
++	} else if (owner_apps == 2) {
 +		/* wid2: with x910-apps=1 two read-only views share the mount point /Applications (owner-staged-apps below this one) and the
 +		 * staged apps' widget extensions lost their containing app in LaunchServices (chronod: "LS doesn't have a containing bundle").
 +		 * x910-apps=2 puts the owner's apps over /System/Library/CoreServices instead, which lsd also registers. */
