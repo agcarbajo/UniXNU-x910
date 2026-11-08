@@ -1387,8 +1387,9 @@ void publishMetal() {
     // gl1 (gl-re NOTES): EAGLContext's _eagl_init matches IOAcceleratorES (this service) and libGFXShared's gfxInitializeLibrary loads
     // the OpenGL ES renderer named by IOGLESMetalBundleName (or IOGLESBundleName); without it no renderer, a nil context, and
     // glGetString(GL_VENDOR) = NULL (Geometry Dash died at launch on it). AppleMetalGLRenderer runs over MTLCreateSystemDefaultDevice,
-    // i.e. this port's Metal plugin. x910-gles=1 while the plugin lacks newCommandQueueWithDescriptor: and the GL-mode answers.
-    if (bootArg("x910-gles", 0) == 1) accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
+    // i.e. this port's Metal plugin. r50: on by default (the plugin draws OpenGL ES since gl19/gl20; Geometry Dash renders); x910-gles=0
+    // leaves it out. The use state's arguments are at the loader's 1023-byte limit.
+    if (bootArg("x910-gles", 1) == 1) accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
     gMetalStage = 4;
     if (!accelerator->attach(IOService::getPlatform())) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
     accelerator->registerService();

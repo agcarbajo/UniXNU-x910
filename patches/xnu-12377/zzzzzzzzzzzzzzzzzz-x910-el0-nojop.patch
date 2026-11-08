@@ -81,7 +81,7 @@ diff -ruN a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +/* X910 nojop1: boot-arg x910-el0-nojop=1 runs arm64 (non-arm64e) threads at EL0 with the PAC keys disabled, as Apple CPUs do (native
 + * PAC shares one key set between EL1 and every process and never disables it, so an arm64 image's unsigned pointers fail the arm64e
 + * system code's AUT*: Geometry Dash, the arm64 helper builds). Read by locore.s on every EL0 entry/return and by vm_shared_region.c. */
-+uint32_t native_pac_el0_nojop = 0;
++uint32_t native_pac_el0_nojop = 1;   /* r50: on by default (as Apple CPUs run arm64 apps); x910-el0-nojop=0 turns it off */
 +
  #if !defined(HAS_IPI)
  __dead2
