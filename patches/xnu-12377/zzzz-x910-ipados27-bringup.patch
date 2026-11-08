@@ -376,7 +376,7 @@ index 199a91b..7ccec6c 100644
  			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
  
  			/* dont' support interfaces that only make sense on a writable file system
-@@ -539,6 +538,80 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
+@@ -539,6 +538,64 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
  	return 0;
  }
  
@@ -389,7 +389,7 @@ index 199a91b..7ccec6c 100644
 + * outside the bound tree is not found.
 + */
 +static int
-+bindfs_vget_own(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t ctx)
++bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t ctx)
 +{
 +	struct bind_mount * bindm = MOUNTTOBINDMOUNT(mp);
 +	vnode_t lowervp = NULLVP;
@@ -438,26 +438,10 @@ index 199a91b..7ccec6c 100644
 +	return error;
 +}
 +
-+/*
-+ * r52 union2: an ID this mount's tree does not hold may be one of the view below a union mount (MNT_UNION over another bind mount:
-+ * x910-apps=1 over owner-staged-apps' /Applications). A directory listing of the union names the lower layer's entries with this
-+ * mount's volume, so LaunchServices recorded the staged apps' bundles here and could not resolve them back ("LS doesn't have a
-+ * containing bundle" for their widgets). Such an ID is looked up in the covered mount.
-+ */
-+static int
-+bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t ctx)
-+{
-+	int error = bindfs_vget_own(mp, ino, vpp, ctx);
-+	if (error && (vfs_flags(mp) & MNT_UNION) && mp->mnt_vnodecovered != NULLVP && vnode_mount(mp->mnt_vnodecovered) != mp) {
-+		error = VFS_VGET(vnode_mount(mp->mnt_vnodecovered), ino, vpp, ctx);
-+	}
-+	return error;
-+}
-+
  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
  
  const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
-@@ -552,6 +625,7 @@ struct vfsops bindfs_vfsops = {
+@@ -552,6 +609,7 @@ struct vfsops bindfs_vfsops = {
  	.vfs_root               = bindfs_root,
  	.vfs_getattr            = bindfs_vfs_getattr,
  	.vfs_sync               = bindfs_sync,
