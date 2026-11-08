@@ -26,8 +26,11 @@
 // treats them as the touch screen's. The report goes to /private/var/ngpu/etc/x910/helper.out (Data), each line prefixed X910HELPER,
 // so it can be found in the Data page store from TWRP without mounting anything.
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <mach/mach.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
 extern int reboot(int);   /* fast1: <sys/reboot.h> is not in the iOS SDK */
@@ -212,7 +215,14 @@ static void oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
         }
         if (seen <= 2) report(@"oslog entry type %x pid %d path@%zu %p", type, *(const int32_t *)((const char *)entry + 4), pathAt, path);
         if ((uintptr_t)path < 0x100000000ull || (uintptr_t)path > 0x7fffffffffffull) return true;   // not the expected layout
-        NSString *image = [@(path) lastPathComponent];
+        // perf12: some entries hold no path at that offset (a crash in strlen on 0x5d9b00000000 killed the helper mid-round): the bytes are
+        // copied with vm_read_overwrite (which fails on an unmapped address instead of faulting) and must look like an absolute path.
+        char pathCopy[256] = {};
+        vm_size_t got = 0;
+        const size_t room = 4096 - ((uintptr_t)path & 4095);
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)path, room < sizeof pathCopy - 1 ? room : sizeof pathCopy - 1,
+                              (vm_address_t)pathCopy, &got) != KERN_SUCCESS || pathCopy[0] != '/') return true;
+        NSString *image = [@(pathCopy) lastPathComponent];
         bool match = false;
         for (NSString *n in want) if (n.length && [image containsString:n]) { match = true; break; }
         if (!match || lines >= most) return true;
@@ -255,6 +265,36 @@ static void alive(NSString *name) {
         if (!strncmp(procs[i].kp_proc.p_comm, want, wantLen)) [pids addObject:@(procs[i].kp_proc.p_pid)];
     free(procs);
     report(@"alive %@ -> %@", name, pids.count ? [pids componentsJoinedByString:@","] : @"none");
+}
+
+// perf11: memory by process (phys_footprint from proc_pid_rusage, top N) and the system's page counts (vm_statistics64, 4 KiB pages
+// here): the owner's use15 session hit page shortage at ~10 min with backboardd at 3.2 GB resident and 4.6 GB wired.
+#include <sys/resource.h>
+extern int proc_listallpids(void *buffer, int buffersize);
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
+extern int proc_name(int pid, void *buffer, uint32_t buffersize);
+#include <mach/mach_host.h>
+static void memReport(int top) {
+    vm_statistics64_data_t vm = {}; mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    vm_size_t page = 0; host_page_size(mach_host_self(), &page);
+    const double mb = (double)page / 1048576.0;
+    NSMutableString *row = [NSMutableString stringWithFormat:@"mem free %.0f active %.0f inactive %.0f wired %.0f compressed %.0f speculative %.0f MB |",
+        vm.free_count * mb, vm.active_count * mb, vm.inactive_count * mb, vm.wire_count * mb, vm.compressor_page_count * mb, vm.speculative_count * mb];
+    int n = proc_listallpids(NULL, 0); if (n <= 0) { report(@"%@ no pids", row); return; }
+    pid_t *pids = calloc((size_t)n + 64, sizeof(pid_t)); n = proc_listallpids(pids, (int)((n + 64) * sizeof(pid_t)));
+    NSMutableArray *list = [NSMutableArray array];
+    for (int i = 0; i < n; i++) {
+        struct rusage_info_v4 ri = {};
+        if (proc_pid_rusage(pids[i], RUSAGE_INFO_V4, (rusage_info_t *)&ri)) continue;
+        char name[64] = ""; proc_name(pids[i], name, sizeof name);
+        [list addObject:@[@(ri.ri_phys_footprint), @(pids[i]), @(name)]];
+    }
+    free(pids);
+    [list sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {return [b[0] compare:a[0]];}];
+    for (int i = 0; i < (int)list.count && i < top; i++)
+        [row appendFormat:@" %@[%@] %.0f", list[i][2], list[i][1], [list[i][0] doubleValue] / 1048576.0];
+    report(@"%@", row);
 }
 
 static io_service_t backlightService(void) {
@@ -985,10 +1025,23 @@ static void glDrawCheck(void) {
     printf("draw: centre %u,%u,%u,%u corner %u,%u,%u,%u error 0x%x\n", centre[0], centre[1], centre[2], centre[3], corner[0], corner[1],
            corner[2], corner[3], glGetError());
     fflush(stdout);
+    // gd1: a wide line, as Geometry Dash draws in its levels (glLineWidth 4, GL_LINES across row 10, green). Plugin gl21 refused the
+    // whole command buffer and GL then waited forever in its next flush; the child's alarm turns such a hang into SIGALRM.
+    glLineWidth(4.0f); glUniform4f(glGetUniformLocation(prog, "c"), 0, 1, 0, 1);
+    const GLfloat line[] = {-1.0f, -0.6875f, 0, 1, 1.0f, -0.6875f, 0, 1};
+    glBufferData(GL_ARRAY_BUFFER, sizeof line, line, GL_STATIC_DRAW);
+    glDrawArrays(GL_LINES, 0, 2);
+    GLubyte on[4] = {}, off[4] = {};
+    glReadPixels(32, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, on); glReadPixels(32, 20, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, off);
+    printf("line: on %u,%u,%u,%u off %u,%u,%u,%u error 0x%x\n", on[0], on[1], on[2], on[3], off[0], off[1], off[2], off[3], glGetError());
+    glFinish();
+    printf("line: finished\n");
+    fflush(stdout);
 }
 
 static int glChild(void) {
     setenv("NMB_LOG_STDERR", "1", 1);
+    alarm(30);   // gd1: a GL wait that never ends shows as SIGALRM in the parent's report
     @autoreleasepool {
         void *h = dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW);
         printf("OpenGLES %s\n", h ? "loaded" : dlerror());
@@ -1225,6 +1278,29 @@ static bool runLine(NSString *line) {
             void (*setOrientation)(long) = h ? (void (*)(long))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
             if (setOrientation) setOrientation([w[1] intValue]);
             report(@"orient %d -> %@", [w[1] intValue], setOrientation ? @"sent" : @"no symbol");
+        } else if ([cmd isEqualToString:@"screeninfo"]) {
+            // What the display advertises to apps (Geometry Dash sets its frame target from the screen's maximum frames per second):
+            // every zero-argument numeric getter of CADisplay's main display whose name mentions rate, frame or fps, read through the runtime.
+            Class display = NSClassFromString(@"CADisplay");
+            id main = display ? [display performSelector:NSSelectorFromString(@"mainDisplay")] : nil;
+            NSMutableString *row = [NSMutableString stringWithFormat:@"screeninfo %@", main ? @"" : @"no CADisplay"];
+            for (Class c = main ? [main class] : Nil; c && c != [NSObject class]; c = class_getSuperclass(c)) {
+                unsigned n = 0; Method *methods = class_copyMethodList(c, &n);
+                for (unsigned i = 0; i < n; i++) {
+                    SEL sel = method_getName(methods[i]); NSString *name = NSStringFromSelector(sel);
+                    if ([name containsString:@":"] || method_getNumberOfArguments(methods[i]) != 2) continue;
+                    NSString *low = name.lowercaseString;
+                    if (![low containsString:@"rate"] && ![low containsString:@"frame"] && ![low containsString:@"fps"]) continue;
+                    char type[16] = {}; method_getReturnType(methods[i], type, sizeof type);
+                    if (type[0] == 'd') [row appendFormat:@" %@=%.3f", name, ((double (*)(id, SEL))objc_msgSend)(main, sel)];
+                    else if (type[0] == 'f') [row appendFormat:@" %@=%.3f", name, (double)((float (*)(id, SEL))objc_msgSend)(main, sel)];
+                    else if (strchr("qQiIlLsScCB", type[0])) [row appendFormat:@" %@=%lld", name, ((long long (*)(id, SEL))objc_msgSend)(main, sel)];
+                }
+                free(methods);
+            }
+            id mode = [main respondsToSelector:NSSelectorFromString(@"currentMode")] ? [main valueForKey:@"currentMode"] : nil;
+            report(@"%@ mode=%@", row, mode);
+        } else if ([cmd isEqualToString:@"mem"]) { memReport(w.count > 1 ? [w[1] intValue] : 12);
         } else if ([cmd isEqualToString:@"waitready"]) { waitReady(w.count > 1 ? (unsigned)[w[1] intValue] : 300);
         } else if ([cmd isEqualToString:@"reboot"]) { rebootNow();
         } else if ([cmd isEqualToString:@"homebutton"]) { homeButton();

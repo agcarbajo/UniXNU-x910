@@ -721,6 +721,10 @@ void gpuIrq(void *) {
         // Completing a switch takes the submission mutex. Even its unlock can
         // wake a waiter and use the interrupted thread's turnstile state.
         if (gPreemptCall) thread_call_enter(gPreemptCall);
+    } else if ((status & (1u << 20)) && gPreemptCall && gPreemptWanted) {
+        // perf11: a fence (CP_CACHE_FLUSH_TS) with two rings: the same pass decides whether the CP should now move to the other ring (the
+        // loaded one went idle while the other holds work), instead of waiting for the next driver call of some process.
+        thread_call_enter(gPreemptCall);
     }
     thread_wakeup(event_t(&gIrqCount));
 }
