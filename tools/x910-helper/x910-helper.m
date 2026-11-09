@@ -17,6 +17,7 @@
 //   orient <n>                BKSHIDServicesSetDeviceOrientationForAutomation(n): 1 portrait, 3/4 landscape (rot1)
 //   orientwait <n> [s]        orient <n> every 2 s until BKHIDServicesGetCurrentDeviceOrientation() == n (rot2)
 //   touchrot <k>              rotate later touch coordinates (rot3; see finger())
+//   sysctl NAME [VALUE]       read (or set, an int) a sysctl; vm.freeze_enabled is set 0 at every start
 //   regapps                   register the owner's apps (/private/var/ngpu/apps) with LaunchServices (apps4)
 //   unlock                    unlock the screen (SpringBoard's own unlock, then edge swipes), checking the lock state after each try
 //   alive <name>              report the pids whose process name starts with <name> (16 characters), or none
@@ -51,9 +52,11 @@ extern char **environ;
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
 typedef struct __IOHIDEvent *IOHIDEventRef;
 static IOHIDEventSystemClientRef (*pClientCreateWithType)(CFAllocatorRef, int, CFDictionaryRef);
-static IOHIDEventRef (*pCreateDigitizerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, float,
-                                              float, float, Boolean, Boolean, uint32_t);
-static IOHIDEventRef (*pCreateFingerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, float, float, float, float, float, Boolean,
+// gest2: IOHIDFloat is double on 64-bit. These were declared with float until 2026-11-09, so every synthetic tap and swipe passed its
+// coordinates in s registers that IOHIDFamily read as doubles (a denormal ~0): all of them landed at (0,0) (t1 touchlog).
+static IOHIDEventRef (*pCreateDigitizerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double, double,
+                                              double, double, Boolean, Boolean, uint32_t);
+static IOHIDEventRef (*pCreateFingerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, double, double, double, double, double, Boolean,
                                            Boolean, uint32_t);
 static void (*pAppendEvent)(IOHIDEventRef, IOHIDEventRef, uint32_t);
 static void (*pSetIntegerValue)(IOHIDEventRef, uint32_t, int);
@@ -144,6 +147,12 @@ static bool ensureClient(void) {
 // (fixed sender ID, no display association) arrive in the portrait canvas frame: rot2's swipes and long press did nothing. touchrot <k>
 // maps the script's coordinates (as seen on the landscape panel) before dispatch: 1 (x,y)->(y,1-x), 2 (1-y,x), 3 (1-x,1-y), 0 none.
 static int gTouchRot;
+static uint32_t gEdgeMask;
+// gest2: `liftlag <n>` repeats the last position n times (8 ms apart, mask without the position bit) before a swipe's lift, as the
+// GT9916 does on hardware (t1 touchlog: every real lift came one 7-12 ms frame after a frame with the finger frozen at its last position).
+static unsigned gLiftLag;
+static void finger(float x, float y, bool down, bool moving);
+static void stationary(float x, float y);
 static void finger(float x, float y, bool down, bool moving) {
     if (!ensureClient()) return;
     {const float u = x, v = y;
@@ -151,10 +160,28 @@ static void finger(float x, float y, bool down, bool moving) {
     const uint64_t now = mach_absolute_time();
     // touch2: digitizer event mask = what changed (1 range, 2 touch, 4 position): touch down and lift both change range and touch (3),
     // a move only the position (4). The old masks (move 7, lift 2) left the contact in range and the lock screen never took the swipe.
-    const uint32_t mask = moving ? 4 : 3;
+    // gest1: `edge 1` marks the contact as starting at a screen edge (kIOHIDDigitizerEventFromEdgeTip 0x800, what the kernel driver adds
+    // for real contacts that begin within ~3 mm of an edge): without it SpringBoard's home/switcher recognizers never begin.
+    const uint32_t mask = (moving ? 4 : 3) | gEdgeMask;
     IOHIDEventRef parent = pCreateDigitizerEvent(kCFAllocatorDefault, now, 3 /* hand */, 0, 0, mask, 0, x, y, 0, 0, 0, down, down, 0);
     IOHIDEventRef child = pCreateFingerEvent(kCFAllocatorDefault, now, 1, 2, mask, x, y, 0, 0, 0, down, down, 0);
     if (!parent || !child) { report(@"event creation failed"); return; }
+    pSetIntegerValue(parent, (11u << 16) | 0x19, 1);
+    if (pSetSenderID) pSetSenderID(parent, touchSender());
+    pAppendEvent(parent, child, 0);
+    pDispatchEvent(gClient, parent);
+    CFRelease(child); CFRelease(parent);
+    ++gTouchCount;
+}
+// One frame of a contact that stays where it was: touch and range held, no change bits (what the controller sends before a lift).
+static void stationary(float x, float y) {
+    if (!ensureClient()) return;
+    {const float u = x, v = y;
+     if (gTouchRot == 1) {x = v; y = 1 - u;} else if (gTouchRot == 2) {x = 1 - v; y = u;} else if (gTouchRot == 3) {x = 1 - u; y = 1 - v;}}
+    const uint64_t now = mach_absolute_time();
+    IOHIDEventRef parent = pCreateDigitizerEvent(kCFAllocatorDefault, now, 3, 0, 0, gEdgeMask, 0, x, y, 0, 0, 0, true, true, 0);
+    IOHIDEventRef child = pCreateFingerEvent(kCFAllocatorDefault, now, 1, 2, gEdgeMask, x, y, 0, 0, 0, true, true, 0);
+    if (!parent || !child) { report(@"event creation failed"); if (parent) CFRelease(parent); if (child) CFRelease(child); return; }
     pSetIntegerValue(parent, (11u << 16) | 0x19, 1);
     if (pSetSenderID) pSetSenderID(parent, touchSender());
     pAppendEvent(parent, child, 0);
@@ -180,11 +207,73 @@ static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
         finger(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, true, true);
         usleep(ms * 1000 / steps);
     }
+    for (unsigned i = 0; i < gLiftLag; ++i) {stationary(x2, y2); usleep(8000);}
     finger(x2, y2, false, false);
-    report(@"swipe %.3f %.3f -> %.3f %.3f %u ms (events %u)", x1, y1, x2, y2, ms, gTouchCount);
+    report(@"swipe %.3f %.3f -> %.3f %.3f %u ms liftlag %u (events %u)", x1, y1, x2, y2, ms, gLiftLag, gTouchCount);
+}
+
+// gest1: touchlog <s> <path>: every digitizer event the HID system receives (the kernel driver's and anyone else's) for <s> seconds, one
+// line each: time since start (us), sender id, the collection's event mask, then per finger: index, identity, mask, touch, range, x, y
+// (0..1, the driver's frame). Read with rounds/prof/touchlog.py: report intervals, jitter, path noise, edge flags of real swipes.
+static void (*pRegisterEventCallback)(IOHIDEventSystemClientRef, void (*)(void *, void *, void *, IOHIDEventRef), void *, void *);
+static void (*pScheduleWithRunLoop)(IOHIDEventSystemClientRef, CFRunLoopRef, CFStringRef);
+static void (*pUnscheduleFromRunLoop)(IOHIDEventSystemClientRef, CFRunLoopRef, CFStringRef);
+static uint32_t (*pGetType)(IOHIDEventRef);
+static uint64_t (*pGetTimeStamp)(IOHIDEventRef);
+static CFArrayRef (*pGetChildren)(IOHIDEventRef);
+static double (*pGetFloatValue)(IOHIDEventRef, uint32_t);
+static CFIndex (*pGetIntegerValue)(IOHIDEventRef, uint32_t);
+static uint64_t (*pGetSenderID)(IOHIDEventRef);
+static FILE *gTouchLog; static uint64_t gTouchLogStart; static unsigned gTouchLogEvents;
+static void touchLogEvent(void *target, void *refcon, void *sender, IOHIDEventRef event) {
+    (void)target; (void)refcon; (void)sender;
+    if (!gTouchLog || !event || pGetType(event) != 11) return;
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    const uint64_t t = pGetTimeStamp(event);
+    fprintf(gTouchLog, "%llu %llx %lx", (unsigned long long)((t - gTouchLogStart) * tb.numer / tb.denom / 1000),
+            (unsigned long long)(pGetSenderID ? pGetSenderID(event) : 0), (long)pGetIntegerValue(event, 0xB0007));
+    CFArrayRef children = pGetChildren(event);
+    const CFIndex n = children ? CFArrayGetCount(children) : 0;
+    fprintf(gTouchLog, " %ld", (long)n);
+    for (CFIndex i = 0; i < n; ++i) {
+        IOHIDEventRef c = (IOHIDEventRef)CFArrayGetValueAtIndex(children, i);
+        fprintf(gTouchLog, " | %ld %ld %lx %ld %ld %.5f %.5f", (long)pGetIntegerValue(c, 0xB0005), (long)pGetIntegerValue(c, 0xB0006),
+                (long)pGetIntegerValue(c, 0xB0007), (long)pGetIntegerValue(c, 0xB0009), (long)pGetIntegerValue(c, 0xB0008),
+                pGetFloatValue(c, 0xB0000), pGetFloatValue(c, 0xB0001));
+    }
+    if (!n) fprintf(gTouchLog, " | - - - %ld %ld %.5f %.5f", (long)pGetIntegerValue(event, 0xB0009), (long)pGetIntegerValue(event, 0xB0008),
+                    pGetFloatValue(event, 0xB0000), pGetFloatValue(event, 0xB0001));
+    fputc('\n', gTouchLog); gTouchLogEvents++;
+}
+static void touchLog(unsigned seconds, NSString *path) {
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    pRegisterEventCallback = dlsym(h, "IOHIDEventSystemClientRegisterEventCallback");
+    pScheduleWithRunLoop = dlsym(h, "IOHIDEventSystemClientScheduleWithRunLoop");
+    pUnscheduleFromRunLoop = dlsym(h, "IOHIDEventSystemClientUnscheduleFromRunLoop");
+    pGetType = dlsym(h, "IOHIDEventGetType"); pGetTimeStamp = dlsym(h, "IOHIDEventGetTimeStamp");
+    pGetChildren = dlsym(h, "IOHIDEventGetChildren"); pGetFloatValue = dlsym(h, "IOHIDEventGetFloatValue");
+    pGetIntegerValue = dlsym(h, "IOHIDEventGetIntegerValue"); pGetSenderID = dlsym(h, "IOHIDEventGetSenderID");
+    if (!pClientCreateWithType) pClientCreateWithType = dlsym(h, "IOHIDEventSystemClientCreateWithType");
+    if (!pRegisterEventCallback || !pScheduleWithRunLoop || !pGetType || !pGetTimeStamp || !pGetChildren || !pGetFloatValue || !pGetIntegerValue
+        || !pClientCreateWithType) { report(@"touchlog: HID symbols missing"); return; }
+    IOHIDEventSystemClientRef client = pClientCreateWithType(kCFAllocatorDefault, 1 /* monitor */, NULL);
+    if (!client) client = pClientCreateWithType(kCFAllocatorDefault, 0 /* admin */, NULL);
+    if (!client) { report(@"touchlog: no HID client"); return; }
+    gTouchLog = fopen(path.UTF8String, "w");
+    if (!gTouchLog) { report(@"touchlog: cannot open %@", path); CFRelease(client); return; }
+    setvbuf(gTouchLog, NULL, _IOLBF, 0);   // whole lines on disk: the file is read while it records
+    gTouchLogStart = mach_absolute_time(); gTouchLogEvents = 0;
+    pRegisterEventCallback(client, touchLogEvent, NULL, NULL);
+    pScheduleWithRunLoop(client, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+    report(@"touchlog: recording %u s into %@", seconds, path);
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false);
+    if (pUnscheduleFromRunLoop) pUnscheduleFromRunLoop(client, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+    FILE *f = gTouchLog; gTouchLog = NULL; fclose(f); CFRelease(client);
+    report(@"touchlog: %u digitizer events", gTouchLogEvents);
 }
 
 #include <sys/sysctl.h>
+static void sysctlInt(NSString *name, NSString *value);   // below main's helpers: vm.freeze_enabled off at start, `sysctl`
 
 // log1: live unified-log lines through libsystem_trace's private activity stream (the SPI lldb's DarwinLog uses: ActivityStreamSPI.h),
 // for the processes whose image path contains one of the comma-separated names, for <s> seconds, at most <max> lines. Entry layout:
@@ -208,20 +297,26 @@ static void oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
         seen++;
         // log2: iPadOS 27's entry holds the image UUID inline (16 bytes), so the path pointer is at +32 and the message at +56
         // (log1 read +24 and saw the UUID's second half); the older layout (+24 / +48) is still accepted.
-        size_t pathAt = 32, messageAt = 56;
-        const char *path = *(const char *const *)((const char *)entry + pathAt);
-        if ((uintptr_t)path < 0x100000000ull || (uintptr_t)path > 0x7fffffffffffull) {
-            pathAt = 24; messageAt = 48; path = *(const char *const *)((const char *)entry + pathAt);
+        // gest2 (t1: 0 lines of 390802, +24 held 0xa25a4c00000001): the first pointer among +24..+48 whose bytes read as an absolute
+        // path is the image path, and the message union starts 24 bytes after it (activity and parent ids) in every layout seen.
+        // perf12: some entries hold no path at all (a crash in strlen on 0x5d9b00000000 killed the helper mid-round): the bytes are
+        // copied with vm_read_overwrite (which fails on an unmapped address instead of faulting) and must look like an absolute path.
+        static const size_t kPathOffsets[] = {32, 24, 40, 48};
+        size_t pathAt = 0, messageAt = 0;
+        const char *path = NULL;
+        char pathCopy[256] = {};
+        for (size_t k = 0; k < sizeof kPathOffsets / sizeof kPathOffsets[0] && !pathAt; ++k) {
+            const char *candidate = *(const char *const *)((const char *)entry + kPathOffsets[k]);
+            if ((uintptr_t)candidate < 0x100000000ull || (uintptr_t)candidate > 0x7fffffffffffull) continue;
+            vm_size_t got = 0;
+            const size_t room = 4096 - ((uintptr_t)candidate & 4095);
+            memset(pathCopy, 0, sizeof pathCopy);
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)candidate, room < sizeof pathCopy - 1 ? room : sizeof pathCopy - 1,
+                                  (vm_address_t)pathCopy, &got) != KERN_SUCCESS || pathCopy[0] != '/') continue;
+            path = candidate; pathAt = kPathOffsets[k]; messageAt = pathAt + 24;
         }
         if (seen <= 2) report(@"oslog entry type %x pid %d path@%zu %p", type, *(const int32_t *)((const char *)entry + 4), pathAt, path);
-        if ((uintptr_t)path < 0x100000000ull || (uintptr_t)path > 0x7fffffffffffull) return true;   // not the expected layout
-        // perf12: some entries hold no path at that offset (a crash in strlen on 0x5d9b00000000 killed the helper mid-round): the bytes are
-        // copied with vm_read_overwrite (which fails on an unmapped address instead of faulting) and must look like an absolute path.
-        char pathCopy[256] = {};
-        vm_size_t got = 0;
-        const size_t room = 4096 - ((uintptr_t)path & 4095);
-        if (vm_read_overwrite(mach_task_self(), (vm_address_t)path, room < sizeof pathCopy - 1 ? room : sizeof pathCopy - 1,
-                              (vm_address_t)pathCopy, &got) != KERN_SUCCESS || pathCopy[0] != '/') return true;
+        if (!path) return true;
         NSString *image = [@(pathCopy) lastPathComponent];
         bool match = false;
         for (NSString *n in want) if (n.length && [image containsString:n]) { match = true; break; }
@@ -688,6 +783,80 @@ static void a11ySet(NSString *which, int value) {
         usleep(300000);
     }
     report(@"a11y reduce-transparency %d reduce-motion %d (uid %d)", rtGet ? rtGet() : -1, rmGet ? rmGet() : -1, getuid());
+}
+
+// perf19 (2026-11-08): what the system says of the display's frame rate. Geometry Dash 2.208 paces itself by UIScreen's
+// maximumFramesPerSecond (CADisableMinimumFrameDuration set) and ran at exactly 60 while the render server ran at 120: `dispinfo` prints
+// CADisplay's rate properties and its modes (KVC, each guarded), to see which source says 60.
+static NSString *kvc(id o, NSString *key) {
+    @try { id v = [o valueForKey:key]; return v ? [NSString stringWithFormat:@"%@", v] : @"nil"; }
+    @catch (NSException *e) { return @"-"; }
+}
+static void dispInfo(void) {
+    Class cls = NSClassFromString(@"CADisplay");
+    id main = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, NSSelectorFromString(@"mainDisplay")) : nil;
+    if (!main) { report(@"dispinfo no CADisplay main display"); return; }
+    NSMutableString *row = [NSMutableString string];
+    for (NSString *k in @[@"name", @"maximumFramesPerSecond", @"minimumFrameDuration", @"refreshRate", @"heartbeatRate", @"bounds",
+                           @"nativeSize", @"latency", @"preferredFramesPerSecond", @"processId", @"displayType"])
+        [row appendFormat:@" %@=%@", k, kvc(main, k)];
+    id mode = [main valueForKey:@"currentMode"];
+    [row appendFormat:@" | current %@x%@ %@ Hz", kvc(mode, @"width"), kvc(mode, @"height"), kvc(mode, @"refreshRate")];
+    NSArray *modes = nil;
+    @try { modes = [main valueForKey:@"availableModes"]; } @catch (NSException *e) {}
+    [row appendFormat:@" | modes %lu:", (unsigned long)modes.count];
+    for (id m in modes) [row appendFormat:@" %@x%@@%@", kvc(m, @"width"), kvc(m, @"height"), kvc(m, @"refreshRate")];
+    report(@"dispinfo%@", row);
+}
+
+// perf19 (2026-11-08): the rate a display link gets here. `dlrate [fps] [seconds]` makes a CADisplayLink on the main display
+// (CADisplay's own displayLinkWithTarget:selector:), asks preferredFrameRateRange {fps, fps, fps} (0: the default), runs it on a thread
+// of its own and reports the callbacks per second and the link's duration/targetTimestamp spacing: whether the system hands a client 120.
+@interface X910LinkCounter : NSObject
+@property(atomic) unsigned ticks;
+@property(atomic) double first, last, sumStep;
+@end
+@implementation X910LinkCounter
+- (void)tick:(id)link {
+    double ts = ((double (*)(id, SEL))objc_msgSend)(link, NSSelectorFromString(@"timestamp"));
+    if (!self.ticks) self.first = ts; else self.sumStep += ts - self.last;
+    self.last = ts; self.ticks = self.ticks + 1;
+}
+@end
+typedef struct { float minimum, maximum, preferred; } X910FrameRateRange;
+static NSString *dlRate(int fps, int seconds) {
+    if (seconds <= 0 || seconds > 20) seconds = 3;
+    Class linkClass = NSClassFromString(@"CADisplayLink");
+    SEL make = NSSelectorFromString(@"displayLinkWithTarget:selector:");
+    if (!linkClass || ![linkClass respondsToSelector:make]) return @"dlrate no CADisplayLink";
+    X910LinkCounter *counter = [X910LinkCounter new];
+    __block NSString *problem = nil;
+    __block BOOL made = NO;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    NSThread *thread = [[NSThread alloc] initWithBlock:^{
+        @try {
+            id link = ((id (*)(id, SEL, id, SEL))objc_msgSend)((id)linkClass, make, counter, @selector(tick:));
+            made = link != nil;
+            SEL range = NSSelectorFromString(@"setPreferredFrameRateRange:");
+            if (link && fps > 0 && [link respondsToSelector:range]) {
+                X910FrameRateRange r = {(float)fps, (float)fps, (float)fps};
+                ((void (*)(id, SEL, X910FrameRateRange))objc_msgSend)(link, range, r);
+            }
+            SEL add = NSSelectorFromString(@"addToRunLoop:forMode:");
+            if (link && [link respondsToSelector:add])
+                ((void (*)(id, SEL, id, id))objc_msgSend)(link, add, [NSRunLoop currentRunLoop], NSRunLoopCommonModes);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
+            if (link && [link respondsToSelector:@selector(invalidate)]) ((void (*)(id, SEL))objc_msgSend)(link, @selector(invalidate));
+        } @catch (NSException *e) {
+            problem = [NSString stringWithFormat:@"%@: %@", e.name, e.reason];
+        }
+        dispatch_semaphore_signal(done);
+    }];
+    [thread start];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds + 5) * NSEC_PER_SEC))) return @"dlrate timed out";
+    const unsigned n = counter.ticks;
+    return [NSString stringWithFormat:@"dlrate asked %d: %u callbacks in %d s = %.1f/s, mean step %.2f ms%@%@", fps, n, seconds, n / (double)seconds,
+           n > 1 ? 1000.0 * counter.sumStep / (n - 1) : 0.0, made ? @"" : @" (no link)", problem ? [@" " stringByAppendingString:problem] : @""];
 }
 
 static void rebootNow(void) {
@@ -1321,6 +1490,8 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"mem"]) { memReport(w.count > 1 ? [w[1] intValue] : 12);
         } else if ([cmd isEqualToString:@"waitready"]) { waitReady(w.count > 1 ? (unsigned)[w[1] intValue] : 300);
         } else if ([cmd isEqualToString:@"reboot"]) { rebootNow();
+        } else if ([cmd isEqualToString:@"dispinfo"]) { dispInfo();
+        } else if ([cmd isEqualToString:@"dlrate"]) { spawnReport(@"dlrate", @[@"--dlrate", w.count > 1 ? w[1] : @"120", w.count > 2 ? w[2] : @"3"]);
         } else if ([cmd isEqualToString:@"a11y"]) { a11ySet(w.count > 2 ? w[1] : nil, w.count > 2 ? [w[2] intValue] : -1);
         } else if ([cmd isEqualToString:@"homebutton"]) { homeButton();
         } else if ([cmd isEqualToString:@"killproc"] && w.count > 1) { killProc(w[1]);
@@ -1341,6 +1512,12 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"touchsender"] && w.count > 1) {
             gTouchSender = [w[1] isEqualToString:@"fixed"] ? 0x8000000817319375ULL : 0; report(@"touch sender -> %#llx", touchSender());
         } else if ([cmd isEqualToString:@"touchrot"] && w.count > 1) { gTouchRot = [w[1] intValue] & 3; report(@"touchrot %d", gTouchRot);
+        } else if ([cmd isEqualToString:@"edge"] && w.count > 1) { gEdgeMask = [w[1] intValue] ? 0x800 : 0; report(@"edge mask %#x", gEdgeMask);
+        } else if ([cmd isEqualToString:@"liftlag"] && w.count > 1) { gLiftLag = (unsigned)[w[1] intValue]; report(@"liftlag %u", gLiftLag);
+        } else if ([cmd isEqualToString:@"touchlog"] && w.count > 2) {
+            // In its own thread: swipes and other commands run while it records.
+            const unsigned seconds = (unsigned)[w[1] intValue]; NSString *path = w[2];
+            [NSThread detachNewThreadWithBlock:^{ touchLog(seconds, path); }];
         } else if ([cmd isEqualToString:@"orientwait"] && w.count > 1) {
             // rot2: set the device orientation every 2 s until backboardd reports it (the first sets can land before
             // backboardd's HID orientation manager exists), for at most [s] seconds (default 120).
@@ -1365,6 +1542,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"citest"] && w.count > 2) { ciTest(w[1], w[2]);
         } else if ([cmd isEqualToString:@"icontest"] && w.count > 1) { iconTest(w[1]);
         } else if ([cmd isEqualToString:@"envof"] && w.count > 1) { envOf(w[1]);
+        } else if ([cmd isEqualToString:@"sysctl"] && w.count > 1) { sysctlInt(w[1], w.count > 2 ? w[2] : nil);
         } else if ([cmd isEqualToString:@"regapps"]) { registerOwnerApps();
         } else if ([cmd isEqualToString:@"iconls"]) { iconLs();
         } else if ([cmd isEqualToString:@"iconpurge"]) { iconPurge();
@@ -1449,12 +1627,25 @@ static bool startRemote(void) {
     return true;
 }
 
+// X910 2026-11-09: the memorystatus freezer (vm.freeze_enabled) froze AppStore at 209 s (perf22) and 216 s (perf24), and the system
+// froze 1-2 s after each: apps stayed "pending", the render server got no more work, the network went later. It writes frozen apps to
+// swap on the Data volume. Off at every start, as root, before any app goes to the background; `sysctl NAME [VALUE]` reads or sets one.
+static void sysctlInt(NSString *name, NSString *value) {
+    int old = -1; size_t len = sizeof old;
+    const int got = sysctlbyname(name.UTF8String, &old, &len, NULL, 0);
+    if (!value) { report(@"sysctl %@ = %d (rc %d errno %d)", name, old, got, got ? errno : 0); return; }
+    int set = value.intValue;
+    const int rc = sysctlbyname(name.UTF8String, NULL, NULL, &set, sizeof set);
+    report(@"sysctl %@ was %d, set %d -> rc %d errno %d", name, old, set, rc, rc ? errno : 0);
+}
+
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
     if (argc > 3 && !strcmp(argv[1], "--devtest")) return devChild(argv[2], argv[3]);
     if (argc > 2 && !strcmp(argv[1], "--mtldev")) return mtlDevChild(argv[2]);
     if (argc > 5 && !strcmp(argv[1], "--sshot")) return sshotChild(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5]);
+    if (argc > 3 && !strcmp(argv[1], "--dlrate")) { @autoreleasepool { printf("%s\n", dlRate(atoi(argv[2]), atoi(argv[3])).UTF8String); } return 0; }
     if (argc > 5 && !strcmp(argv[1], "--sample")) { @autoreleasepool { return sampleChild(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5]); } }
     if (argc > 1 && !strcmp(argv[1], "--cibundle")) return ciBundleChild();
     if (argc > 2 && !strcmp(argv[1], "--mtllib")) { @autoreleasepool { gReport = [NSFileHandle fileHandleWithStandardOutput]; mtlLib(@(argv[2])); } return 0; }
@@ -1471,6 +1662,7 @@ int main(int argc, char **argv) {
         gReport = [NSFileHandle fileHandleForWritingAtPath:[reportDir stringByAppendingPathComponent:@"x910-helper.out"]];
         [gReport seekToEndOfFile];
         report(@"start uid %d pid %d", getuid(), getpid());
+        sysctlInt(@"vm.freeze_enabled", @"0");
         if (tweaks) applyTweaks();
         const int orientation = bootOrientation();
         const bool remote = startRemote();

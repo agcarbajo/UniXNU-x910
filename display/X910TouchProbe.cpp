@@ -592,11 +592,16 @@ static void x910_touch6_publish(void) {
         sink(x910_touch_sink_context);
     }
 }
+// Frame read gaps while a finger is down (a frame read to the next one): under 3 ms, 3-6, 6-10, 10 ms or more; and the poll periods in us
+// (finger down or lifted < 250 ms ago, idle panel).
+static volatile uint32_t x910_touch_gap[4];
+static uint32_t x910_touch_poll_us[2]={1000,4000};
 static void x910_touch_line6(char *out,unsigned long capacity) {
-    int head=snprintf(out,capacity,"TOUCH6 st=%u addr=%x head=%u pt=%u info=%u ok=%u bad=%u code=%x polls=%u down=%x last=%d,%d id=%d ext=%d-%d,%d-%d hid=%u/%u sink=%u raw=",
+    int head=snprintf(out,capacity,"TOUCH6 st=%u addr=%x head=%u pt=%u info=%u ok=%u bad=%u code=%x polls=%u down=%x last=%d,%d id=%d ext=%d-%d,%d-%d hid=%u/%u sink=%u gap=%u/%u/%u/%u poll=%u/%u raw=",
       x910_touch6[0],x910_touch6[1],x910_touch6[2],x910_touch6[3],x910_touch6[4],x910_touch6[5],x910_touch6[6],x910_touch6[7],x910_touch6[8],x910_touch6[9],
       x910_touch6_pos[0],x910_touch6_pos[1],x910_touch6_pos[2],x910_touch6_pos[3],x910_touch6_pos[4],x910_touch6_pos[5],x910_touch6_pos[6],
-      native_hid_stage,native_touch_hid_reports,x910_touch_sink_calls);
+      native_hid_stage,native_touch_hid_reports,x910_touch_sink_calls,x910_touch_gap[0],x910_touch_gap[1],x910_touch_gap[2],x910_touch_gap[3],
+      x910_touch_poll_us[0],x910_touch_poll_us[1]);
     unsigned long used=head>0?(unsigned long)head:0;
     for(unsigned i=0;i<26 && used+3<capacity;++i)used+=(unsigned long)snprintf(out+used,capacity-used,"%02x",x910_touch6_raw[i]);
 }
@@ -727,7 +732,12 @@ static bool x910_touch6_event(X910Bus &b) {
     }
     return x910_bus_write_byte(b,address,0);
 }
-static unsigned x910_touch6_ticks;
+// touch2: the panel is polled every 1 ms while a finger is down (or lifted less than 250 ms ago) and every 4 ms when idle, each period
+// counted from the start of the previous poll and with no timer leeway. The 17 loop waited 5 ms after each read (plus the ~2 ms I2C
+// read at 400 kHz, plus timer coalescing), so a frame reached UIKit 0-7 ms after the controller produced it and the time between two
+// HID reports, which UIKit's and SpringBoard's velocities divide by, jittered by the same amount: short swipes got velocity spikes.
+// Boot args x910-touch-poll-us (default 1000) and x910-touch-idle-us (default 4000), 250..20000 each; 5000/5000 is about the old loop.
+static uint64_t x910_touch6_last_frame,x910_touch6_last_report,x910_touch6_period[2],x910_touch6_ms[4];
 static void x910_touch6_tick(thread_call_param_t,thread_call_param_t) {
     X910Bus &b=x910_bus;
     if(x910_touch6[0]==1) {
@@ -736,15 +746,26 @@ static void x910_touch6_tick(thread_call_param_t,thread_call_param_t) {
         x910_touch_report_now();
         if(stop)return;
     }
+    const uint64_t now=mach_absolute_time();
     if(!(b.pin25[1]&1)) {
         x910_touch6[8]=x910_touch6[8]+1;
+        const uint32_t frames=x910_touch6[5],down=x910_touch6[9];
         if(!x910_touch6_event(b)) {x910_touch6[0]=97;x910_touch_report_now();return;}
+        if(x910_touch6[5]!=frames) {   // a checked frame was read
+            if(down && x910_touch6[9] && x910_touch6_last_frame) {
+                const uint64_t gap=now-x910_touch6_last_frame;
+                const unsigned bin=gap<x910_touch6_ms[1]?0:gap<x910_touch6_ms[2]?1:gap<x910_touch6_ms[3]?2:3;
+                x910_touch_gap[bin]=x910_touch_gap[bin]+1;
+            }
+            x910_touch6_last_frame=now;
+        }
     }
-    // 27: the report text is rebuilt about once a second (every 200 ticks of 5 ms), not on every event: the 17 lesson of C41 was that
-    // a save per event replaced the whole report; here it only costs a snprintf of a few hundred bytes.
-    if(++x910_touch6_ticks%200==0)x910_touch_report_now();
-    uint64_t deadline=0;clock_interval_to_deadline(5,(uint32_t)NSEC_PER_MSEC,&deadline);
-    thread_call_enter_delayed(x910_touch6_call,deadline);
+    // 27: the report text is rebuilt about once a second, not on every event: the 17 lesson of C41 was that a save per event replaced
+    // the whole report; here it only costs a snprintf of a few hundred bytes.
+    if(now-x910_touch6_last_report>=1000*x910_touch6_ms[0]) {x910_touch6_last_report=now;x910_touch_report_now();}
+    const bool active=x910_touch6[9] || now-x910_touch6_last_frame<250*x910_touch6_ms[0];
+    thread_call_enter_delayed_with_leeway(x910_touch6_call,nullptr,now+x910_touch6_period[active?0:1],0,
+        THREAD_CALL_DELAY_SYS_CRITICAL|THREAD_CALL_DELAY_LEEWAY);
 }
 static bool x910_touch6_start(const X910Gpi &g) {
     static X910Mmio pin25;
@@ -754,6 +775,15 @@ static bool x910_touch6_start(const X910Gpi &g) {
     // Where stage 4 left the rings: four TX and one RX element used, two events consumed, event WP at the last element.
     x910_bus.g=g;x910_bus.txw=4;x910_bus.rxw=1;x910_bus.evr=2;x910_bus.evw=255;x910_bus.pin25=pin25.base;
     x910_touch6_pos[3]=0x7fffffff;x910_touch6_pos[4]=-1;x910_touch6_pos[5]=0x7fffffff;x910_touch6_pos[6]=-1;
+    PE_parse_boot_argn("x910-touch-poll-us",&x910_touch_poll_us[0],sizeof(x910_touch_poll_us[0]));
+    PE_parse_boot_argn("x910-touch-idle-us",&x910_touch_poll_us[1],sizeof(x910_touch_poll_us[1]));
+    for(unsigned i=0;i<2;++i) {
+        if(x910_touch_poll_us[i]<250)x910_touch_poll_us[i]=250;
+        if(x910_touch_poll_us[i]>20000)x910_touch_poll_us[i]=20000;
+        nanoseconds_to_absolutetime((uint64_t)x910_touch_poll_us[i]*NSEC_PER_USEC,&x910_touch6_period[i]);
+    }
+    static const uint32_t ms[4]={1,3,6,10};
+    for(unsigned i=0;i<4;++i)nanoseconds_to_absolutetime((uint64_t)ms[i]*NSEC_PER_MSEC,&x910_touch6_ms[i]);
     x910_touch6[0]=1;
     thread_call_enter(x910_touch6_call);
     return true;
