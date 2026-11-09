@@ -288,7 +288,19 @@ extern "C" unsigned native_legacy_properties_now(char *out,unsigned cap) {
     OSSafeReleaseNULL(xml);
     return size;
 }
+// gest3: the panel's dot pitch. NativeLegacyDisplay::getDotPitch (IOMobileFramebuffer selector 28) answers the provider's "dot-pitch"
+// (u32, pixels per inch) and the GOP provider has none, so MobileGestalt's main-screen-pitch was 0, SpringBoard's
+// SBMainScreenPointsPerMillimeter (pitch / 25.4 / nativeScale) was 0 and every home-gesture distance threshold kept in millimetres was 0:
+// every bottom-edge swipe, 20 pt with a pause included, went Home and the dock never showed (t3). Galaxy Tab S9 Ultra panel: 2960 x 1848
+// on a 14.6 inch diagonal = 239 ppi; boot arg x910-dot-pitch=<ppi> overrides (0 = leave the provider alone).
+static void x910_publish_dot_pitch(IOService *display) {
+    uint32_t ppi=239;PE_parse_boot_argn("x910-dot-pitch",&ppi,sizeof(ppi));
+    IOService *provider=display?display->getProvider():nullptr;
+    if(!ppi || !provider || provider->getProperty("dot-pitch"))return;
+    provider->setProperty("dot-pitch",&ppi,sizeof(ppi));
+}
 void native_legacy_registration_observed(IOService *display) {
+    x910_publish_dot_pitch(display);
     native_legacy_registration_calls=native_legacy_registration_calls+1;
     OSSerialize *xml=OSSerialize::withCapacity(2048);
     if(xml && display->serializeProperties(xml)) {
