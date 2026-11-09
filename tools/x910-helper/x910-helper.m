@@ -199,6 +199,21 @@ static void press(float x, float y, unsigned ms) {
     finger(x, y, false, false);
     report(@"press %.3f %.3f %u ms (events %u)", x, y, ms, gTouchCount);
 }
+// gest4: `drag x1 y1 x2 y2 hold_ms move_ms`: touch down, stay still for hold_ms (a long press that lifts an icon), move to (x2, y2)
+// in move_ms, stay still 150 ms, lift: the owner's dock icon drag (drop to make a window) for the drop-position bug.
+static void drag(float x1, float y1, float x2, float y2, unsigned holdMs, unsigned moveMs) {
+    finger(x1, y1, true, false);
+    for (unsigned held = 0; held < holdMs; held += 8) {usleep(8000); stationary(x1, y1);}
+    const unsigned steps = moveMs / 8 + 1;
+    for (unsigned i = 1; i <= steps; ++i) {
+        const float t = (float)i / steps;
+        finger(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, true, true);
+        usleep(8000);
+    }
+    for (unsigned held = 0; held < 150; held += 8) {usleep(8000); stationary(x2, y2);}
+    finger(x2, y2, false, false);
+    report(@"drag %.3f %.3f -> %.3f %.3f hold %u move %u ms (events %u)", x1, y1, x2, y2, holdMs, moveMs, gTouchCount);
+}
 static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
     const unsigned steps = ms / 6 + 1;
     finger(x1, y1, true, false);
@@ -1514,6 +1529,9 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"touchrot"] && w.count > 1) { gTouchRot = [w[1] intValue] & 3; report(@"touchrot %d", gTouchRot);
         } else if ([cmd isEqualToString:@"edge"] && w.count > 1) { gEdgeMask = [w[1] intValue] ? 0x800 : 0; report(@"edge mask %#x", gEdgeMask);
         } else if ([cmd isEqualToString:@"liftlag"] && w.count > 1) { gLiftLag = (unsigned)[w[1] intValue]; report(@"liftlag %u", gLiftLag);
+        } else if ([cmd isEqualToString:@"drag"] && w.count > 6) {
+            if (!gHid) gHid = loadHid();
+            if (gHid) drag([w[1] floatValue], [w[2] floatValue], [w[3] floatValue], [w[4] floatValue], (unsigned)[w[5] intValue], (unsigned)[w[6] intValue]);
         } else if ([cmd isEqualToString:@"touchlog"] && w.count > 2) {
             // In its own thread: swipes and other commands run while it records.
             const unsigned seconds = (unsigned)[w[1] intValue]; NSString *path = w[2];
