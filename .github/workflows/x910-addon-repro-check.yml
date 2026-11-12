@@ -1,0 +1,97 @@
+name: X910 - offline use28 addon reproduction check
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: addon-repro-only'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 24
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit-test NGPUADD2 comparator
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_addon_repro_compare.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_addon_repro_compare.py' -v
+      - name: Rebuild from unchanged approved use28 source inputs on Mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          P="$HOME/x910-build/27/x910-payload"
+          N="machrepro-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          case "$N" in machrepro-[0-9]*-[0-9]*) ;; *) exit 64;; esac
+          test -f "$P/iris10a/kernel.macho.gpuaddon"
+          test -f "$P/iris10a/kernel.macho.trustcache"
+          test "$(shasum -a 256 "$P/iris10a/kernel.macho.gpuaddon" | awk '{print $1}')" = \
+            "fb867b829e6cd6c2bb3255a82ded1c4950660286f5d3552007ae85453a5228f4"
+          test "$(shasum -a 256 "$P/iris10a/kernel.macho.trustcache" | awk '{print $1}')" = \
+            "707d5f3713fdd5c8ff63c2e522b056e95ba7d7706dd8d5a66438c8036f9d53f6"
+          test -d "$P/apps53-user"
+          test -d "$P/apps3-stage"
+          test ! -e "$P/$N"
+          trap 'rm -rf "$P/$N"' EXIT
+          /bin/zsh "$GITHUB_WORKSPACE/rounds/make-use-addon.sh" "$N" apps53-user apps3-stage
+          mkdir -p "$RUNNER_TEMP/x910-addon-repro"
+          /usr/bin/python3 scripts/x910_addon_repro_compare.py \
+            --approved-addon "$P/iris10a/kernel.macho.gpuaddon" \
+            --approved-trust "$P/iris10a/kernel.macho.trustcache" \
+            --candidate-addon "$P/$N/kernel.macho.gpuaddon" \
+            --candidate-trust "$P/$N/kernel.macho.trustcache" \
+            --out "$RUNNER_TEMP/x910-addon-repro"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-addon-repro-summary
+          path: ${{ runner.temp }}/x910-addon-repro/
+          retention-days: 3
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: addon-repro-only'
+    needs: [reproduce]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-addon-repro-summary
+          path: out
+      - uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.reproduce.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## use28 addon unchanged-source reproduction',
+              'Job: '+process.env.JOB,
+              'Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId];
+            try{
+              const r=JSON.parse(fs.readFileSync('out/report.json','utf8'));
+              lines.push('Status: '+r.status);
+              lines.push('Approved input SHAs valid: '+r.approved_addon_sha+'/'+r.approved_trust_sha);
+              lines.push('Original/rebuilt entries: '+r.approved_entries+'/'+r.candidate_entries);
+              lines.push('Changed entry classes: '+JSON.stringify(r.entry_change_classes||{}));
+              lines.push('Addon byte-identical: '+r.same_addon+', Trustcache byte-identical: '+r.same_trustcache);
+              lines.push('No tablet or approved addon changes, no Apple account/DRM access');
+            }catch(e){lines.push('No validated report; inspect job logs');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
