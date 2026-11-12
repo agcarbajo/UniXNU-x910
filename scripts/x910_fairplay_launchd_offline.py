@@ -28,12 +28,12 @@ RELATIVE_PLISTS = (
 )
 MAX_PLIST = 256 * 1024
 MAX_JSONL = 2 * 1024 * 1024 * 1024
-EVENT = re.compile(r"fairplayd\\.A2", re.I)
+EVENT = re.compile(r"fairplayd\.A2", re.I)
 SPAWN = re.compile(r"spawn|launch(?:ed|ing)?|start(?:ed|ing)?|pid", re.I)
 EXIT = re.compile(r"exit(?:ed|ing)?|exited with|status 0x|termination", re.I)
 INACTIVE = re.compile(r"inactive|service stopped|service state", re.I)
 THROTTLE = re.compile(r"throttl|respawn|keepalive", re.I)
-XPC = re.compile(r"com\\.apple\\.fairplayd|mach-lookup|xpc", re.I)
+XPC = re.compile(r"com\.apple\.fairplayd|mach-lookup|xpc", re.I)
 SENSITIVE = re.compile(r"(?i)(token|password|account|serial|key|license|ticket|seed)")
 SAFE_NAME = re.compile(r"^[a-zA-Z0-9_.-]{1,128}$")
 
