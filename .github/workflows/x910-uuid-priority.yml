@@ -1,0 +1,110 @@
+name: X910 - offline OSLog UUIDText dependency priority
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  announce:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: uuid-priority'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      issues: write
+    steps:
+      - name: Announce run ID
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: 'X910 UUIDText metadata priority: [run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ').'
+            });
+
+  analyze:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: uuid-priority'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 7
+    concurrency:
+      group: x910-safe-device-v2
+      cancel-in-progress: false
+    steps:
+      - name: Checkout approved scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate no-raw-message parser
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_oslog_uuid_priority.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_oslog_uuid_priority.py' -v
+      - name: Rank missing UUIDText files offline on Mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-uuid-priority"
+          /usr/bin/python3 scripts/x910_oslog_uuid_priority.py --out "$RUNNER_TEMP/x910-uuid-priority"
+      - name: Upload sanitized UUID priorities
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x910-uuid-priority
+          path: ${{ runner.temp }}/x910-uuid-priority/
+          if-no-files-found: warn
+          retention-days: 3
+
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: uuid-priority'
+    needs: [analyze]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Download summary
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-uuid-priority
+          path: summary
+      - name: Comment safe results
+        uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.analyze.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const lines = [
+              '## X910 UUIDText priority',
+              '- Job: ' + process.env.JOB,
+              '- [Run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ')'
+            ];
+            try {
+              const d = JSON.parse(fs.readFileSync('summary/report.json', 'utf8'));
+              lines.push('- Status: ' + d.status);
+              lines.push('- Events in capture window: ' + (d.counts?.in_capture_window ?? 0));
+              lines.push('- Distinct top process UUIDs: ' + (d.process_uuid_priority || []).length);
+              lines.push('- Keyword counts: ' + JSON.stringify(d.generic_keyword_counts || {}));
+              lines.push('- Recognized process counts: ' + JSON.stringify(d.process_name_counts || {}));
+              lines.push('- Full details in private artifact; no raw messages or tablet access');
+            } catch (_) {
+              lines.push('- No report: inspect run');
+            }
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: lines.join('\n')
+            });
