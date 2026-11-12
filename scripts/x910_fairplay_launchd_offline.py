@@ -118,16 +118,25 @@ def classify(message):
 
 
 def _stamp(row):
-    value = row.get("timestamp")
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.timestamp()
-    except (ValueError, OverflowError):
-        return None
+    """Accept parser time aliases and bounded ISO 8601 fractional precision."""
+    for key in ("timestamp", "time", "datetime"):
+        val = row.get(key)
+        if isinstance(val, (int, float)) and 946684800 <= val <= 4102444800:
+            return float(val)
+        if not isinstance(val, str):
+            continue
+        # Avoid exposing raw OSLog text or private fields through error paths.
+        fragment = re.match(
+            r"^\s*(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,20})?)",
+            val)
+        if not fragment:
+            continue
+        try:
+            parsed = datetime.fromisoformat(fragment.group(1).strip()[:26])
+            return parsed.replace(tzinfo=timezone.utc).timestamp()
+        except (ValueError, OverflowError):
+            continue
+    return None
 
 
 def _distribution(samples):
@@ -202,7 +211,15 @@ def analyze_events(path):
             sub = row.get("subsystem") or ""
             if sub in ("com.apple.xpc.launchd", "com.apple.launchd"):
                 counts["from_launchd"] += 1
+            for key in ("timestamp", "time", "datetime"):
+                val = row.get(key)
+                if val is not None:
+                    counts["field_" + key + "_type_" + type(val).__name__] += 1
             stamp = _stamp(row)
+            if stamp is not None:
+                counts["timestamp_parse_success"] += 1
+            else:
+                counts["timestamp_parse_failed"] += 1
             if stamp is not None:
                 events.append((stamp, role))
     return {"status": "COMPLETE", "counts": dict(counts),
