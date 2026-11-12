@@ -28,7 +28,8 @@ class MachLookupSourceTests(unittest.TestCase):
         self.assertIn("disallowed service",self.block)
 
     def test_only_lookup_no_message_or_license_exchange(self):
-        self.assertIn("bootstrap_look_up(",self.block)
+        self.assertIn('dlsym(RTLD_DEFAULT, "bootstrap_look_up")',self.block)
+        self.assertIn("kr = lookup(",self.block)
         for prohibited in ("xpc_connection_send", "IOConnectCallMethod",
                            "IOConnectCallScalarMethod", "SecItemAdd", "fairplay_request"):
             self.assertNotIn(prohibited,self.block)
