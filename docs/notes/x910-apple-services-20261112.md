@@ -67,3 +67,30 @@ a strong lead, not yet a uniquely proven cause of the white storefront.
   diagnostics. Never infer license authorisation from public HTTP 200.
 - Test rounds must restore the **current** approved use28 and
   verify hashes on recovery. Preserve Android, Ubuntu, GPT and Data.
+
+## Settings and FairPlay status (second live round)
+
+- [GitHub Actions run #43242682976](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43242682976),
+  [Issue #19](https://github.com/agcarbajo/UniXNU-x910/issues/19).
+- **Native Settings UI displays the Apple Account sign-in banner** in the
+  sidebar ("Cuenta de Apple — Inicia sesión ..."). No tap, no credentials.
+- One **early** Settings photograph showed "Jueves 1 de enero", compatible
+  with the default Unix epoch while the wall clock was unsynchronized.
+  Later screenshots in the *same boot* showed "Jueves 12 de noviembre",
+  corroborating a wall-clock jump during startup. Exact boot timebase,
+  sync daemon and effect on early AMS tasks remain unproven.
+- Both native apps still failed to load public content after correct time:
+  App Store white; Music sidebar but empty pane.
+- Fairplayd.A2 was **not running** at startup, after App Store, or after
+  Music on the three discrete `alive` probes. It could have run and exited
+  between samples; absence is not a direct trace of its exit.
+- Commands `ioclass com_apple_driver_FairPlayIOKit`,
+  `jobs fairplay`, `kctest read` each returned over the helper.
+  **The summary stores transport status only, not IORegistry count,
+  jobs boolean or SecItem status.** Do not misrepresent them as verified
+  driver/keychain functionality until parsed result fields are collected.
+- TWRP returned; no firmware, ESP, Data or Apple credentials modified.
+
+The next targeted test [Issue #22](https://github.com/agcarbajo/UniXNU-x910/issues/22)
+only opens the native account sign-in panel by tapping the visible banner.
+No login or 2FA is automated.
