@@ -136,3 +136,29 @@ launchd/IOKit status, the boot-time 1970 clock discontinuity, trustworthy
 AMS network/OSLog diagnostics, and hardening the key storage/identity,
 without modifying Apple DRM internals, forging licenses or relaxing
 Apple code signature validation.
+
+## Measurements of original use28 services — 2026-11-12
+
+[Issue #26](https://github.com/agcarbajo/UniXNU-x910/issues/26) and
+[Actions run #43254800278](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43254800278).
+
+- Five local and ESP hashes matched approved use28; no partition writes.
+- FairPlayIOKit had exactly **one registered IOKit service**, early and late.
+  This proves registration, not working DRM methods.
+- Five of five predefined *public* Keychain test items (ak, aku, ck, cku,
+  akpu) read with OSStatus 0. Does not prove token or SEP security.
+- fairplayd.A2 was absent at each discrete process check, before and after
+  launching the apps. It could still run briefly between checks.
+- The launchd disabled-jobs list had zero entries matching fairplay. This
+  does not by itself prove the job was registered or successfully spawned.
+- Early helper timestamps were 136–150 seconds after Unix epoch; the same
+  boot reached the correct November 2026 timestamp after Wi-Fi sync.
+- App Store remained a white page even after the clock became correct.
+- The Music observation photo captured **SpringBoard Home**, not Music,
+  despite an accepted open-fbs helper command. This requires differentiating
+  launch failure from early app exit, using timed photos and process liveness.
+- Return to TWRP was independently verified with ADB. No reply to the
+  remote reboot command is not proof that reboot failed, as the socket closes.
+
+These observations do not establish successful FairPlay licensing,
+Apple Account login, or a usable Music/App Store storefront.
