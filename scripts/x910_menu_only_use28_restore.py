@@ -116,19 +116,97 @@ cp "$D/EFI/UniXNU/unixnu.toml" /tmp/x910-postmach-menu-backup.toml
     return True
 
 
+MENU_RAM_STAGE="/tmp/x910-use28-approved-menu-staged.toml"
+WRITE_MARKERS=("X910_MOUNT_RW_OK","X910_ESP_HASHES_OK",
+               "X910_STAGED_ON_ESP","X910_RENAMED_MENU","X910_VERIFIED_MENU")
+
+def compose_restoration_shell(old_hash):
+    """Only one expected menu may be overwritten, after five TWRP hash checks."""
+    if not re.fullmatch(r"[a-f0-9]{64}",old_hash):
+        raise ValueError("not_an_exact_sha256")
+    files={
+        "kernel":"X910/kernel-ipados27.macho",
+        "adt":"X910/kernel-ipados27.macho.adt",
+        "addon":"X910/kernel-ipados27.macho.gpuaddon",
+        "trust":"X910/kernel-ipados27.macho.trustcache",
+    }
+    steps=[
+        "set -eu",
+        "D=/tmp/x910-postmach-menu-writable",
+        'test -b /dev/block/sda36',
+        'mkdir -p "$D"',
+        'mount -t vfat -o rw /dev/block/sda36 "$D"',
+        'echo X910_MOUNT_RW_OK',
+        'TARGET="$D/EFI/UniXNU/unixnu.toml"',
+        'STAGE="$D/EFI/UniXNU/.x910-use28-menu-stage"',
+        'STAGED=0',
+        """trap 'if [ "$STAGED" = 1 ]; then rm -f "$STAGE"; fi; umount "$D" >/dev/null 2>&1 || true' EXIT""",
+        'test ! -e "$STAGE"',
+        f'test "$(sha256sum "$TARGET" | cut -d " " -f 1)" = "{old_hash}"',
+    ]
+    for key,path in files.items():
+        steps.append(
+            f'test "$(sha256sum "$D/EFI/UniXNU/{path}" | cut -d " " -f 1)" = "{EXPECTED[key]}"')
+    steps.extend([
+        f'test "$(sha256sum {MENU_RAM_STAGE} | cut -d " " -f 1)" = "{EXPECTED["menu"]}"',
+        "echo X910_ESP_HASHES_OK",
+        f'cp {MENU_RAM_STAGE} "$STAGE"',
+        'STAGED=1',
+        f'test "$(sha256sum "$STAGE" | cut -d " " -f 1)" = "{EXPECTED["menu"]}"',
+        'echo X910_STAGED_ON_ESP',
+        'mv -f "$STAGE" "$TARGET"',
+        'STAGED=0',
+        'echo X910_RENAMED_MENU',
+        f'test "$(sha256sum "$TARGET" | cut -d " " -f 1)" = "{EXPECTED["menu"]}"',
+        'sync',
+        'echo X910_VERIFIED_MENU',
+    ])
+    return "\n".join(steps)+"\n"
+
+
+def error_category(text):
+    if re.search(r"(?i)read.only file system|write.protected",text):
+        return "ESP_MOUNT_READONLY"
+    if re.search(r"(?i)busy|already mounted",text):
+        return "ESP_MOUNT_BUSY"
+    if re.search(r"(?i)permission denied|not permitted",text):
+        return "PERMISSION_DENIED"
+    if re.search(r"(?i)mount:",text):
+        return "MOUNT_FAILED"
+    if re.search(r"(?i)no space left",text):
+        return "NO_SPACE"
+    if re.search(r"(?i)no such file",text):
+        return "PATH_MISSING"
+    if re.search(r"(?i)input.output error",text):
+        return "IO_ERROR"
+    return "UNKNOWN_OR_FAILED_HASH_ASSERTION"
+
+
 def restore_menu(adb,serial,menu,old_hash):
-    env=os.environ.copy()
-    env["X910_ADB_SERIAL"]=serial
-    env["X910_ADB_HOST"]="local"
-    env["X910_MENU"]=str(menu)
-    env["PATH"]=str(Path(adb).parent)+os.pathsep+env.get("PATH","")
-    p=subprocess.run(
-        ["/usr/bin/python3",str(UPDATER),old_hash],
-        cwd=str(IPAD_ROOT),env=env,capture_output=True,
-        check=False,timeout=180)
-    # Don't expose raw updater output; the subsequent five-hash verification
-    # is authoritative, and an exit code alone cannot establish restoration.
-    return p.returncode==0
+    """Write only unixnu.toml; report safe phases and verify through TWRP later."""
+    summary={"ram_push_ok":False,"writer_exit_zero":False,
+             "writer_markers":[],"failure_category":None}
+    staged=subprocess.run([adb,"-s",serial,"push",str(menu),MENU_RAM_STAGE],
+                          capture_output=True,check=False,timeout=45)
+    if staged.returncode:
+        summary["failure_category"]="RAM_STAGE_PUSH_FAILED"
+        return summary
+    summary["ram_push_ok"]=True
+    try:
+        body=compose_restoration_shell(old_hash).encode()
+        p=subprocess.run([adb,"-s",serial,"shell","-T","sh"],input=body,
+                         capture_output=True,check=False,timeout=170)
+        out=p.stdout.decode(errors="replace")
+        summary["writer_markers"]=[name for name in WRITE_MARKERS if name in out]
+        summary["writer_exit_zero"]=p.returncode==0 and (
+            "X910_VERIFIED_MENU" in summary["writer_markers"])
+        if not summary["writer_exit_zero"]:
+            summary["failure_category"]=error_category(
+                (p.stdout+b"\n"+p.stderr).decode(errors="replace"))
+        return summary
+    finally:
+        subprocess.run([adb,"-s",serial,"shell","rm","-f",MENU_RAM_STAGE],
+                       capture_output=True,check=False,timeout=15)
 
 
 def main():
@@ -176,7 +254,8 @@ def main():
         if not safe_recovery_gate(fresh,local_matches(),test_digest)["menu_only_swap_safe"]:
             report["status"]="ABORT_ESP_CHANGED_AFTER_BACKUP";raise EarlyStop()
         report["menu_write_attempted"]=True
-        report["updater_exit_zero"]=restore_menu(adb,serial,menu,actual)
+        writer=restore_menu(adb,serial,menu,actual)
+        report["writer_result"]=writer
         after=recovery_details(adb)
         report["post_verification"]=assess(after,local_matches())
         report["all_five_use28_verified"]=report["post_verification"]["exact_use28_restored"]

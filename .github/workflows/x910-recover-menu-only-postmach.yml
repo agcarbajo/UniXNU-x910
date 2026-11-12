@@ -79,7 +79,10 @@ jobs:
               lines.push('- Original approved use28 menu verified: '+d.approved_menu_file_verified);
               lines.push('- Private backup on Mac SHA-verified: '+d.private_menu_backup_verified);
               lines.push('- Menu-only write attempted: '+d.menu_write_attempted);
-              lines.push('- Menu updater returned 0: '+d.updater_exit_zero);
+              lines.push('- Direct writer RAM stage: '+d.writer_result?.ram_push_ok);
+              lines.push('- Direct writer progress: '+JSON.stringify(d.writer_result?.writer_markers||[]));
+              lines.push('- Direct writer exit zero: '+d.writer_result?.writer_exit_zero);
+              lines.push('- Sanitized writer error: '+d.writer_result?.failure_category);
               lines.push('- EXACT five original use28 ESP hashes recovered: '+d.all_five_use28_verified);
               lines.push('- Post-check: '+JSON.stringify(d.post_verification?.esp||{}));
               lines.push('- No kernel, trustcache, addon, ADT, root, GPT, Android, Ubuntu or credentials changed.');
