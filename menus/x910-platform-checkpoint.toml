@@ -1,0 +1,31 @@
+version = 1
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "platform"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - XNU early platform checkpoint"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "fv:1B64AF87-8415-4B57-9B16-680D70913B9F"
+[[entry]]
+id = "platform"
+title = "XNU 17 - Early platform (6 second reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-platform-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

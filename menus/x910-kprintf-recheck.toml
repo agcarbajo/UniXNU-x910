@@ -1,0 +1,55 @@
+version = 1
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "kprintf"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - XNU full early log recheck"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "fv:1B64AF87-8415-4B57-9B16-680D70913B9F"
+[[entry]]
+id = "kprintf"
+title = "Early log init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-kprintf-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "kprintf-return"
+title = "XNU 17 - Early log return (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-kprintf-return-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "kprintf-inner"
+title = "XNU 17 - Inside early log init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-kprintf-inner-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "vm-control"
+title = "Control - Virtual memory (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-vm-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "serial"
+title = "Serial init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-serial-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

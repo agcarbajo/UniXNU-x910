@@ -1,0 +1,140 @@
+From dbbc69462067805f0a2e49861bf49a0dcd757a74 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 01:34:32 +0100
+Subject: [PATCH 1/2] Adreno740 lat2: the display waits for the swapping
+ process's own GPU fence on its own ring (sheng-gpu-dcvs=3); first submit
+ after idle wakes DCVS; W rows end at the latch
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeAdrenoPublish.cpp | 15 +++++++++++++++
+ NativeAdrenoSubmit.cpp  | 39 +++++++++++++++++++++++++++++++++++++++
+ NativeAdrenoSubmit.h    | 11 +++++++++++
+ 3 files changed, 65 insertions(+)
+
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index 01a6b50..218d3a6 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -1166,6 +1166,21 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
+ {
+     return native_adreno_fences_detail(submitted,retired,nullptr);
+ }
++/* For scanout, without the publish lock (sheng-gpu-dcvs=3): the newest fence `pid` was handed and the ring it went to. A display that
++ * reads its producer's surface waits for that producer's own work, not for what other processes or the other ring hold. */
++extern "C" bool native_adreno_owner_fence(uint32_t pid,uint32_t *fence,uint32_t *ring)
++{
++    if(!g.published || !g.submit || !fence || !ring)return false;
++    unsigned r=0;
++    if(!g.submit->ownerFence(pid,fence,&r))return false;
++    *ring=r;return true;
++}
++/* Without the publish lock: 1 when `ring` has written `fence`, 0 not yet, -1 unknown (the caller then uses native_adreno_fences). */
++extern "C" int native_adreno_fence_passed(uint32_t fence,uint32_t ring,uint32_t *done)
++{
++    if(!g.published || !g.submit)return -1;
++    return g.submit->fencePassed(fence,ring,done);
++}
+ /* Publishes the service once. Everything passed in must outlive the system (the board probe keeps them in statics) and
+  * the VM, submit object and ring must already be attached to the live GPU context. The core must not be open. */
+ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit *submit,NativeAdrenoRing *ring,
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index cb9ebe7..2c5fcf8 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -75,6 +75,7 @@ extern "C" {volatile uint64_t (*native_adreno_tl)[8]=nullptr;volatile uint32_t n
+  * events 1 and 3, [5] client queue, [6] the job's first buffer handle | its buffer count << 48, [7] the sequence number. */
+ extern "C" {volatile uint64_t native_adreno_stall_log[32][8];volatile uint32_t native_adreno_stall_log_count;}
+ extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
++extern "C" void native_gpu_dcvs_kick(void) __attribute__((weak_import));   /* the board's governor, woken by work after its idle drop */
+ IOReturn NativeAdrenoSubmit::poison()
+ {
+     poisoned_=true;return kIOReturnIOError;
+@@ -272,6 +273,41 @@ bool NativeAdrenoSubmit::preemptIrq()
+     // Work arriving during the switch is reconsidered as soon as it completes.
+     driveSwitch(nullptr);return true;
+ }
++void NativeAdrenoSubmit::noteOwnerFence(uint32_t pid,uint32_t fence,uint8_t ring)
++{
++    if(!pid || !fence)return;
++    OwnerFence *pick=&owner_fences_[0];
++    for(auto &o:owner_fences_) {
++        if(o.pid==pid){pick=&o;break;}
++        if(!o.fence || (pick->fence && (int32_t)(o.fence-pick->fence)<0))pick=&o;   /* else a free slot or the stalest */
++    }
++    if(pick->pid!=pid){__atomic_store_n(&pick->fence,0u,__ATOMIC_RELEASE);__atomic_store_n(&pick->pid,pid,__ATOMIC_RELEASE);}
++    pick->ring=ring;
++    __atomic_store_n(&pick->fence,fence,__ATOMIC_RELEASE);   /* the ring before the fence: a reader that sees the fence sees its ring */
++}
++bool NativeAdrenoSubmit::ownerFence(uint32_t pid,uint32_t *fence,unsigned *ring) const
++{
++    if(!pid || !fence || !ring)return false;
++    for(const auto &o:owner_fences_) {
++        if(__atomic_load_n(&o.pid,__ATOMIC_ACQUIRE)!=pid)continue;
++        const uint32_t f=__atomic_load_n(&o.fence,__ATOMIC_ACQUIRE);
++        const unsigned r=o.ring;
++        if(!f || __atomic_load_n(&o.pid,__ATOMIC_ACQUIRE)!=pid)return false;   /* the slot changed hands meanwhile */
++        *fence=f;*ring=r;return true;
++    }
++    return false;
++}
++int NativeAdrenoSubmit::fencePassed(uint32_t fence,unsigned index,uint32_t *done)
++{
++    if(done)*done=0;
++    if(!attached_ || poisoned_ || !fence || index>=(ring_count_?ring_count_:1))return -1;
++    NativeAdrenoRing *const r=ring(index);
++    uint32_t value=0;
++    if(!r || r->fenceValue(&value))return -1;
++    if(done)*done=value;
++    if((int32_t)(fence-r->lastSubmitted())>0)return -1;
++    return (int32_t)(value-fence)>=0?1:0;
++}
+ bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings)
+ {
+     if(!attached_ || poisoned_ || !submitted || !retired)return false;
+@@ -537,6 +573,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+     ++stats_.submissions;
+     if(outstanding()>stats_.peak_jobs)stats_.peak_jobs=outstanding();
+     *fence=value;
++    noteOwnerFence(uint32_t(job->owner),value,uint8_t(index));
++    if(&native_gpu_dcvs_kick)native_gpu_dcvs_kick();
+     driveSwitch(clock);
+     return kIOReturnSuccess;
+ }
+@@ -786,6 +824,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+     uint32_t fence=0;
+     const bool stranded=stranded_;
+     stranded_=false;last_stranded_=stranded;
++    forgetOwnerFences();
+     if(stranded) {
+         /* No job is to blame: the second ring's work never got a CP. What each ring finished retires by that ring's own fence, and the
+          * replay starts below the oldest job left, whichever ring it sat on. */
+diff --git a/NativeAdrenoSubmit.h b/NativeAdrenoSubmit.h
+index e60a945..ee9460a 100644
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -143,6 +143,10 @@ private:
+     IOReturn release(Job &);
+     IOReturn poison();
+     int32_t next_owner_=0;
++    /* The newest fence each submitting process was handed and its ring, for scanout (written under the publish lock, read without it). */
++    struct OwnerFence {uint32_t pid,fence;uint8_t ring;};
++    OwnerFence owner_fences_[16]={};
++    void noteOwnerFence(uint32_t pid,uint32_t fence,uint8_t ring);
+     /* The clock of the last submission, for the time a job is seen retired (release has no clock of its own). */
+     uint64_t (*clock_now_)(void *)=nullptr;void *clock_cookie_=nullptr;
+ public:
+@@ -166,6 +170,13 @@ public:
+     bool preemptIrq();
+     /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
+     bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
++    /* Without the publish lock, for scanout: the newest fence process `pid` was handed and the ring it went to (false: none recorded). */
++    bool ownerFence(uint32_t pid,uint32_t *fence,unsigned *ring) const;
++    /* Without the publish lock: 1 when ring `index` has written `fence` or a later one, 0 not yet, -1 unknown (not attached, poisoned,
++     * or a fence that ring never handed out, as after a restart renumbered the replayed jobs). *done: the ring's word. */
++    int fencePassed(uint32_t fence,unsigned index,uint32_t *done);
++    /* A restart renumbers replayed jobs: forget the owners' fences (scanout falls back to the global prefix until the next submit). */
++    void forgetOwnerFences() {for(auto &o:owner_fences_)__atomic_store_n(&o.fence,0u,__ATOMIC_RELEASE);}
+     /* The switch counters, the ring the CP runs, whether a switch is in flight and the control register as the hardware holds it. */
+     /* A word of ring `index`'s preemption record as the CPU sees it now (the CP saves the read pointer, info and errno there). */
+     uint32_t recordWord(unsigned index,uint32_t byte_offset) const

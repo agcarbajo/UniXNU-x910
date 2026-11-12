@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+skip=0
+link=1
+for option in "$@"; do
+  [[ "$option" == -c || "$option" == -E || "$option" == -S ]] && link=0
+  if [[ "$skip" == 1 ]]; then skip=0; continue; fi
+  case "$option" in
+    -isysroot) skip=1;;
+    -mmacosx-version-min=*) ;;
+    *) args+=("$option");;
+  esac
+done
+[[ "$link" == 1 ]] && args+=(-lbsd)
+exec clang-22 -include "$X910_LINUX_ROOT/hostinc/hostcompat.h" \
+  -include bsd/string.h -I"$X910_LINUX_ROOT/hostinc" -Wno-error=implicit-function-declaration "${args[@]}"

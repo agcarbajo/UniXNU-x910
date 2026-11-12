@@ -1,0 +1,159 @@
+{
+  "review_date": "2026-10-22",
+  "repositories": [
+    {
+      "local_path": "sources/hackios-xnu-kernel",
+      "origin": "https://github.com/oosexgang/hackios-xnu-kernel.git",
+      "commit": "8e61187098f2c26c5daee8f9f72b6416aa64b9ab",
+      "commit_timestamp_declared": "2026-10-22T09:53:05-04:00",
+      "subject": "Add LICENSE",
+      "license_files": {
+        "LICENSE": "ce93889b3df4f6d0319aa1cc75b194dd633145fb0e20b581aa3dc2c37d8f79f5"
+      }
+    },
+    {
+      "local_path": "sources/hackios-xnu-userland",
+      "origin": "https://github.com/oosexgang/hackios-xnu-userland.git",
+      "commit": "906425b75e02b4f99eb5d7bb1ef7c9583472d772",
+      "commit_timestamp_declared": "2026-10-22T09:53:05-04:00",
+      "subject": "Add LICENSE",
+      "license_files": {
+        "LICENSE": "7575fa833e60ef9a70c92602679c531cd8fc400aa415b95f0376220cb17c066e"
+      }
+    },
+    {
+      "local_path": "sources/ios-sweet",
+      "origin": "https://github.com/dipa-studio/ios-sweet.git",
+      "commit": "425b25102b6a9ee4b68fb2b9ca5d6a086b8a4116",
+      "commit_timestamp_declared": "2026-10-21T15:30:34+02:00",
+      "subject": "Merge pull request #6 from 2010475745xie/adt-panic-region",
+      "license_files": {}
+    },
+    {
+      "local_path": "sources/ios-topaz",
+      "origin": "https://github.com/MakrSas/ios-topaz.git",
+      "commit": "89451b811a4e6cc5cdcf734c45887163d92c599e",
+      "commit_timestamp_declared": "2026-10-20T21:38:06+03:00",
+      "subject": "README: HackiOS wording",
+      "license_files": {}
+    },
+    {
+      "local_path": "sources/q1n1",
+      "origin": "https://github.com/Acelogic/q1n1.git",
+      "commit": "b72baceeafbdc28c866838e000146455a9f4a653",
+      "commit_timestamp_declared": "2026-10-21T21:45:24-04:00",
+      "subject": "Add AGENTS.md: project rules and how to rebuild the inputs that are not distributed",
+      "license_files": {
+        "LICENSE": "5d7c992a8ce9d184cc2dc66559c6242bdfa05831614f26efcdc40c1078ebf2bc"
+      }
+    },
+    {
+      "local_path": "sources/Silicium-Guides",
+      "origin": "https://github.com/Project-Silicium/Guides.git",
+      "commit": "512f83009c4bd2ddf5c7248663e909d3e9f0a6a4",
+      "commit_timestamp_declared": "2025-06-14T14:41:50+02:00",
+      "subject": "Qcom Mass Storage: Add SM870 Entry",
+      "license_files": {}
+    },
+    {
+      "local_path": "sources/Snapintosh",
+      "origin": "https://github.com/Acelogic/Snapintosh.git",
+      "commit": "28663c30f0a14c1862c099d6ea46f1b3421ab011",
+      "commit_timestamp_declared": "2026-10-22T02:36:49-04:00",
+      "subject": "display: keep live scanout copies naturally aligned",
+      "license_files": {
+        "LICENSE": "a7ccbb85bbde8a61acdd870fe2a5c677e6b37948767d96e5792dbd1f56d5ea7e"
+      }
+    },
+    {
+      "local_path": "sources/uefi-sheng",
+      "origin": "https://github.com/UniXNU/uefi-sheng.git",
+      "commit": "0eb4514db0744b8136a3897ab1af93b713c2c27b",
+      "commit_timestamp_declared": "2026-10-21T19:24:46+08:00",
+      "subject": "chore(submodules): ignore untracked files in Binaries (#1)",
+      "license_files": {
+        "LICENSE": "96148b312622e6b00c09a26c7ad9b3f79ecd3f82f13e75d92707c4e0963ff55f"
+      }
+    },
+    {
+      "local_path": "sources/UniXNU",
+      "origin": "https://github.com/UniXNU/UniXNU.git",
+      "commit": "82dd277f51d5e5bb6430a51c13c3f8e5fafc5505",
+      "commit_timestamp_declared": "2026-10-22T14:55:25+08:00",
+      "subject": "docs: add the cheeseburger, zeta, raphael and fajita ports",
+      "license_files": {
+        "LICENSE": "5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b"
+      }
+    },
+    {
+      "local_path": "sources/UniXNU-droidvm",
+      "origin": "https://github.com/Droid-VM/UniXNU-droidvm.git",
+      "commit": "bf7fc44cc3b1a92c842c84aa980993eaa74a2cd8",
+      "commit_timestamp_declared": "2026-10-21T18:52:16+08:00",
+      "subject": "Stock apps, the host's clock, the whole RAM and app icons",
+      "license_files": {
+        "LICENSE": "2ae69e7ac990c1301232222467e07ac9fa01483aaae0a3cc826a315919610e15"
+      }
+    },
+    {
+      "local_path": "sources/UniXNU-qemu",
+      "origin": "https://github.com/xVanTuring/UniXNU-qemu.git",
+      "commit": "97b75b1f63c6b7e895cd7646029db741d5fe5488",
+      "commit_timestamp_declared": "2026-10-21T22:02:38+08:00",
+      "subject": "docs: mark the port as work in progress",
+      "license_files": {
+        "LICENSE": "5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b"
+      }
+    },
+    {
+      "local_path": "sources/UniXNU-sheng",
+      "origin": "https://github.com/UniXNU/UniXNU-sheng.git",
+      "commit": "d92e7996b9d407a83b8db486b7f633c651d8683c",
+      "commit_timestamp_declared": "2026-10-22T12:35:08+08:00",
+      "subject": "feat(log): add the diagnostic export, spawn census and throw sites",
+      "license_files": {
+        "LICENSE": "5b1d3d911103cb0f41641ec0964c5ac1f7e229f57aa072b6ac38bae913a1307b"
+      }
+    },
+    {
+      "local_path": "sources/UniXNU/drivers/DarwinBoot",
+      "origin": "https://github.com/UniXNU/DarwinBoot.git",
+      "commit": "d099354d0eab34df5088ca1ba89c9c88bc3260bb",
+      "commit_timestamp_declared": "2026-10-22T02:00:10+08:00",
+      "subject": "feat(boot): place the gpu addon after the trust caches",
+      "license_files": {
+        "LICENSE": "d1ceae8ada0f626296e10a14e85a77773daa5eae31be3060bb744c547207052c"
+      }
+    },
+    {
+      "local_path": "sources/UniXNU/drivers/NativeUfs",
+      "origin": "https://github.com/UniXNU/NativeUfs.git",
+      "commit": "af785c1777161a62931425c2faaa536ce0bebd5b",
+      "commit_timestamp_declared": "2026-10-21T03:31:05+08:00",
+      "subject": "feat(ufs): size the end-of-disk reserve with sheng-log-reserve",
+      "license_files": {
+        "LICENSE": "56c7f4c155b10c05b6c154b16af510d44434474001861da606db0437dd0679cd"
+      }
+    },
+    {
+      "local_path": "sources/UniXNU/drivers/NativeAdreno",
+      "origin": "https://github.com/UniXNU/NativeAdreno.git",
+      "commit": "5cf11357a1b35ca8424baa2721e4578df1890bde",
+      "commit_timestamp_declared": "2026-10-22T02:00:10+08:00",
+      "subject": "fix(userclient): serve metal clients beside the render server",
+      "license_files": {
+        "LICENSE": "fa76155ad040821e002bc76b404ec4ab87ce3cbd157aa7632e095760281b4008"
+      }
+    },
+    {
+      "local_path": "sources/UniXNU/drivers/ArmDTPlatform",
+      "origin": "https://github.com/UniXNU/ArmDTPlatform.git",
+      "commit": "0d544705c2e89725caabc0542bb96bc8febd8c70",
+      "commit_timestamp_declared": "2026-10-20T18:16:23+08:00",
+      "subject": "docs: describe the current module state",
+      "license_files": {
+        "LICENSE": "4e1f7091cbd25b42600ee9cfa9e69b2cb5af4225f3e495b602a03fbb3c02b706"
+      }
+    }
+  ]
+}

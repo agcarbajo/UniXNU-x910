@@ -1,0 +1,76 @@
+From 754b3f97aeff76fa1e6eb84782dcb65e283b5190 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 18:05:04 +0100
+Subject: [PATCH 01/13] frontend gl4: OpenGL ES through AppleMetalGLRenderer
+
+newCommandQueueWithDescriptor: (the renderer makes every GL context's queue with a descriptor; _MTLDevice's answered nil and no context
+was made), maxFramebufferStorageBits = 512 (0 marked every GL framebuffer incomplete), usageFlags on the pipeline reflections (sent by
+GLRRenderPipelineStateES), and the depth/stencil state's reads/writes from its descriptor (updateRenderDepthStencil).
+X910 gl4 (r48, x910-gles=1): ES3 and ES2 contexts current, GL_VENDOR Apple Inc., GL_RENDERER Turnip Adreno (TM) 740,
+GL_VERSION OpenGL ES 3.0 Metal - 105, a Core Image GL context; Geometry Dash runs (its shaders still need newFunctionWithGLESIR:).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index aec500d..becbe96 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1675,6 +1675,7 @@ - (NBSampler *)withLodMin:(float)lodMin max:(float)lodMax {
+ @interface NBDepthStencil : NBObject
+ @property(nonatomic) NmbDepthStencil *handle;
+ @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its depth test and write
++@property(nonatomic) BOOL readsDepth,writesDepth,readsStencil,writesStencil;   // AppleMetalGLRenderer's updateRenderDepthStencil reads these
+ @end
+ @implementation NBDepthStencil
+ - (void)dealloc {DetailSpan timing(13,(uintptr_t)_handle);nmb_depth_stencil_release(_handle);}
+@@ -3667,6 +3668,8 @@ @interface NBRenderPipelineReflection : MTLRenderPipelineReflection
+ @property(nonatomic,strong) NSArray *vertexList,*fragmentList;
+ @end
+ @implementation NBRenderPipelineReflection
++// The GL renderer's GLRRenderPipelineStateES reads it (only MTLRenderPipelineReflectionInternal has it): no usage bits claimed.
++- (NSUInteger)usageFlags {return 0;}
+ - (NSArray *)vertexArguments {return _vertexList;}
+ - (NSArray *)fragmentArguments {return _fragmentList;}
+ - (NSArray *)tileArguments {return @[];}
+@@ -3680,6 +3683,7 @@ @interface NBComputePipelineReflection : MTLComputePipelineReflection
+ @property(nonatomic,strong) NSArray *argumentList;
+ @end
+ @implementation NBComputePipelineReflection
++- (NSUInteger)usageFlags {return 0;}
+ - (NSArray *)arguments {return _argumentList;}
+ - (NSArray *)bindings {return _argumentList;}
+ @end
+@@ -4130,6 +4134,15 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+  if(!layout)NBLOG(@"native-metal: newTextureLayoutWithDescriptor:isHeapOrBufferBacked: has no layout for format %lu (Apple's is not known)",(unsigned long)d.pixelFormat);
+  return layout;
+ }
++// AppleMetalGLRenderer makes every GL context's queue with a descriptor (isOpenGLQueue, maxCommandBufferCount); _MTLDevice's answers nil
++// and no context is made. The OpenGL flag selects nothing in this runtime.
++- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d {
++ const NSUInteger count=d?d.maxCommandBufferCount:0;
++ return count?[(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:count]:[(id<MTLDevice>)self newCommandQueue];
++}
++// The GL renderer marks a framebuffer incomplete when its attachments' bits per sample exceed this (_MTLDevice's reads the limits our empty
++// initLimits leaves 0). Eight colour targets of 128 bits per sample is what the Adreno 740 renders, Apple4's value.
++- (NSUInteger)maxFramebufferStorageBits {return 512;}
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {
+  NmbQueue *handle=nmb_queue_new_with_max_command_buffer_count(gDevice,count);
+  if(!handle){NBLOG(@"native-metal: command queue refused: %@",lastError());return nil;}
+@@ -4458,6 +4471,14 @@ - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescripto
+  NmbDepthStencil *handle=nmb_depth_stencil_new(gDevice,&s);
+  if(!handle){NBLOG(@"native-metal: depth/stencil state refused: %@",lastError());return nil;}
+  NBDepthStencil *state=[NBDepthStencil new];state.handle=handle;
++ auto stencilReads=[](MTLStencilDescriptor *f){return f && f.stencilCompareFunction!=MTLCompareFunctionAlways;};
++ auto stencilWrites=[](MTLStencilDescriptor *f){
++  return f && f.writeMask && (f.stencilFailureOperation!=MTLStencilOperationKeep || f.depthFailureOperation!=MTLStencilOperationKeep ||
++                              f.depthStencilPassOperation!=MTLStencilOperationKeep);
++ };
++ state.readsDepth=d.depthCompareFunction!=MTLCompareFunctionAlways;state.writesDepth=d.depthWriteEnabled;
++ state.readsStencil=stencilReads(d.frontFaceStencil)||stencilReads(d.backFaceStencil);
++ state.writesStencil=stencilWrites(d.frontFaceStencil)||stencilWrites(d.backFaceStencil);
+  if(dumpRange().first)state.dumpInfo=[NSString stringWithFormat:@"compare %lu write %d%@",(unsigned long)d.depthCompareFunction,d.depthWriteEnabled,
+                                       d.frontFaceStencil.stencilCompareFunction!=MTLCompareFunctionAlways || d.frontFaceStencil.depthStencilPassOperation?@" stencil":@""];
+  return (id<MTLDepthStencilState>)state;

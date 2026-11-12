@@ -1,0 +1,40 @@
+#!/bin/zsh
+# window40: gl6 = gl4 setup + plugin with newFunctionWithGLESIR: (GL shaders to the translator, dumps in <cache>/glesir) + helper find.
+# GL frontend methods) + ADT bl8. The Mac drives it over Wi-Fi: GL renderer metallib check, gltest, Core Image GL, Geometry Dash, logs, reboot.
+# Restores use12.
+set -u
+P=~/x910-build/27/x910-payload; R=$P/rounds; C="${X910_ROOT:-/Volumes/DATA/Proyectos/x910/iPad OS}/config"
+L=$R/remote-gl6.log; mkdir -p $R/gl6-glesir; O=${X910_ROOT:-/tmp}/artifacts/gl6-shots; mkdir -p $O
+shot() { (cd "/Users/agcar/Documents/PS4 Camera" && .venv/bin/python obs_shot.py "$O/$1.png" >/dev/null 2>&1) }
+rem() { python3 $R/x910_remote.py --host "$HOST" "$@" >> $L 2>&1 }
+twrp() { for i in {1..60}; do adb -s ${X910_ADB_SERIAL:?set X910_ADB_SERIAL} shell getprop ro.twrp.version 2>/dev/null | grep -q . && return 0; sleep 15; done; return 1; }
+twrp || { echo NO-TWRP; exit 1; }
+cd $R && (SCAN=0 SCRUB=0 PHOTOS_TOTAL=60 PHOTOS_EVERY=30 zsh round.sh $P/r48-kernel.macho "$C/x910-ufs-root-v137-ipados27-diag2.toml" gl6 $P/gl6 $P/bl8k/kernel.macho.adt > $R/round-gl6.log 2>&1; echo "GL6-ROUND-DONE $(date +%H:%M)") &
+: > $L; HOST=""
+for i in {1..60}; do sleep 10; out=$(python3 $R/x910_remote.py ip 2>&1) && { HOST=$(echo "$out" | head -1 | awk '{print $2}'); echo "CONNECTED $HOST $(date +%H:%M:%S)" >> $L; break; }; done
+[ -n "$HOST" ] || { echo NO-REMOTE >> $L; wait; exit 1; }
+rem "waitready 400"; sleep 20; shot ready
+rem "mtldev /System/Library/Extensions/NativeAdrenoMetal.bundle"
+rem "mtllib /System/Library/Extensions/AppleMetalGLRenderer.bundle/default.metallib"
+rem "gltest"; sleep 3
+rem "citest gl -"; sleep 3
+rem "alive SpringBoard" "alive backboardd"
+rem "open-fbs com.robtop.geometryjump"; sleep 10; shot gd-010
+sleep 20; shot gd-030; rem "alive GeometryJump"
+sleep 30; shot gd-060; rem "alive GeometryJump"
+rem "homebutton"; sleep 5; shot home; sleep 25; shot home-30; rem "alive chronod" "alive WidgetRenderer"
+rem "ls /private/var/mobile/Library/Logs"
+rem "ls /private/var/mobile/Library/Logs/CrashReporter"
+rem "find /private/var/mobile/Library/Caches glesir 3" "find /private/var/mobile/Containers/Data/Application glesir 5"
+for d in $(grep -o 'find /[^ ]*/glesir$' $L | awk '{print $2}' | sort -u); do
+  rem "ls $d"
+  for f in $(python3 $R/x910_remote.py --host "$HOST" "ls $d" 2>/dev/null | grep -o '[0-9a-f]\{16\}-t[0-9]*\.[a-z]*' | sort -u | head -60); do
+    rem --out $R/gl6-glesir/$f "cat $d/$f"
+  done
+done
+rem --out $R/remote-gl6-helper.out "cat /private/var/mobile/Library/Logs/x910-helper.out"
+echo "SHOTS-DONE $(date +%H:%M:%S)" >> $L
+rem "reboot"
+wait
+echo "GL6-DONE $(date +%H:%M)"; grep -a -E 'restoring|RESTORE-DONE|ROUND-DONE|FAILED' $R/round-gl6.log
+twrp || { echo NO-TWRP; exit 1; }

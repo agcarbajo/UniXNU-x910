@@ -1,0 +1,1079 @@
+diff --git a/patches/mesa/turnip-slim-gmem.patch b/patches/mesa/turnip-slim-gmem.patch
+new file mode 100644
+index 0000000..820801d
+--- /dev/null
++++ b/patches/mesa/turnip-slim-gmem.patch
+@@ -0,0 +1,947 @@
++diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
++index 472e9bd..0efce37 100644
++--- a/src/freedreno/vulkan/tu_clear_blit.cc
+++++ b/src/freedreno/vulkan/tu_clear_blit.cc
++@@ -2857,6 +2857,8 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
++    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++    VK_FROM_HANDLE(tu_image, src_image, pBlitImageInfo->srcImage);
++    VK_FROM_HANDLE(tu_image, dst_image, pBlitImageInfo->dstImage);
+++   const uint32_t xfer = tu_xfer_trace_begin(cmd, 4, dst_image->vk.extent.width, dst_image->vk.extent.height, dst_image->vk.format,
+++                                             (uint64_t) dst_image->vk.extent.width * dst_image->vk.extent.height / 1000);
++ 
++    for (uint32_t i = 0; i < pBlitImageInfo->regionCount; ++i) {
++       /* can't blit both depth and stencil at once with D32_S8
++@@ -2879,6 +2881,7 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
++    if (dst_image->lrz_layout.lrz_total_size) {
++       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
++    }
+++   tu_xfer_trace_end(cmd, xfer);
++ }
++ TU_GENX(tu_CmdBlitImage2);
++ 
++@@ -3060,6 +3063,8 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
++    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferToImageInfo->srcBuffer);
++ 
++    trace_start_copy_buffer_to_image(&cmd->trace, &cmd->cs, cmd, dst_image->vk.format);
+++   const VkExtent3D x3 = pCopyBufferToImageInfo->regionCount ? pCopyBufferToImageInfo->pRegions[0].imageExtent : VkExtent3D{};
+++   const uint32_t xfer = tu_xfer_trace_begin(cmd, 3, x3.width, x3.height, dst_image->vk.format, (uint64_t) x3.width * x3.height / 1000);
++ 
++    for (unsigned i = 0; i < pCopyBufferToImageInfo->regionCount; ++i)
++       tu_copy_buffer_to_image<CHIP>(cmd, src_buffer, dst_image,
++@@ -3069,6 +3074,7 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
++       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
++    }
++ 
+++   tu_xfer_trace_end(cmd, xfer);
++    trace_end_copy_buffer_to_image(&cmd->trace, &cmd->cs);
++ }
++ TU_GENX(tu_CmdCopyBufferToImage2);
++@@ -3268,6 +3274,8 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
++    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyImageToBufferInfo->dstBuffer);
++ 
++    trace_start_copy_image_to_buffer(&cmd->trace, &cmd->cs, cmd, src_image->vk.format);
+++   const VkExtent3D x8 = pCopyImageToBufferInfo->regionCount ? pCopyImageToBufferInfo->pRegions[0].imageExtent : VkExtent3D{};
+++   const uint32_t xfer = tu_xfer_trace_begin(cmd, 8, x8.width, x8.height, src_image->vk.format, (uint64_t) x8.width * x8.height / 1000);
++ 
++    bool unaligned_store = false;
++    for (unsigned i = 0; i < pCopyImageToBufferInfo->regionCount; ++i)
++@@ -3277,6 +3285,7 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
++ 
++    after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
++ 
+++   tu_xfer_trace_end(cmd, xfer);
++    trace_end_copy_image_to_buffer(&cmd->trace, &cmd->cs);
++ }
++ TU_GENX(tu_CmdCopyImageToBuffer2);
++@@ -3632,6 +3641,8 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
++ 
++    trace_start_copy_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
++                           dst_image->vk.format);
+++   const VkExtent3D x0 = pCopyImageInfo->regionCount ? pCopyImageInfo->pRegions[0].extent : VkExtent3D{};
+++   const uint32_t xfer = tu_xfer_trace_begin(cmd, 3, x0.width, x0.height, dst_image->vk.format, (uint64_t) x0.width * x0.height / 1000);
++ 
++    for (uint32_t i = 0; i < pCopyImageInfo->regionCount; ++i) {
++       if (src_image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
++@@ -3653,6 +3664,7 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
++       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
++    }
++ 
+++   tu_xfer_trace_end(cmd, xfer);
++    trace_end_copy_image(&cmd->trace, &cmd->cs);
++ }
++ TU_GENX(tu_CmdCopyImage2);
++@@ -4461,6 +4473,8 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
++    VK_FROM_HANDLE(tu_image, image, image_h);
++ 
++    trace_start_clear_color_image(&cmd->trace, &cmd->cs, cmd, image->vk.format);
+++   const uint32_t xfer = tu_xfer_trace_begin(cmd, 5, image->vk.extent.width, image->vk.extent.height, image->vk.format,
+++                                             (uint64_t) image->vk.extent.width * image->vk.extent.height / 1000);
++ 
++    bool use_generic_clear = use_generic_clear_for_image_clear(cmd, image);
++    if (use_generic_clear) {
++@@ -4486,6 +4500,7 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
++       tu_emit_cache_flush<CHIP>(cmd);
++    }
++ 
+++   tu_xfer_trace_end(cmd, xfer);
++    trace_end_clear_color_image(&cmd->trace, &cmd->cs);
++ }
++ TU_GENX(tu_CmdClearColorImage);
++@@ -5270,6 +5285,12 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
++ {
++    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++ 
+++   /* X910 slim GMEM: a clear writes its color attachments as a draw would (tu_render_pass::slim_possible). */
+++   for (uint32_t j = 0; j < attachmentCount; j++) {
+++      if (pAttachments[j].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+++         cmd->state.rp.color_written |= 1u << pAttachments[j].colorAttachment;
+++   }
+++
++    for (uint32_t j = 0; j < attachmentCount; j++) {
++       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
++          continue;
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++index f96954e..5c3b907 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -1353,9 +1353,8 @@ tu_vsc_config(struct tu_cmd_buffer *cmd, const struct tu_tiling_config *tiling)
++ static bool
++ use_hw_binning(struct tu_cmd_buffer *cmd)
++ {
++-   struct tu_framebuffer *fb = cmd->state.framebuffer;
++-   const struct tu_tiling_config *tiling =
++-      tu_framebuffer_get_tiling_config(fb, cmd->device, cmd->state.pass, cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
+++   /* X910 slim GMEM: the tiling this render uses (cmd->state.tiling is the framebuffer's for the layout and divisor, or the slim one). */
+++   const struct tu_tiling_config *tiling = cmd->state.tiling;
++    const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
++ 
++    /* XFB commands are emitted for BINNING || SYSMEM, which makes it
++@@ -2983,6 +2982,19 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
++       tu_desc_set_addr<CHIP>(dst, va);
++ 
++       memcpy(&texture.map[i * FDL6_TEX_CONST_DWORDS], dst, sizeof(dst));
+++
+++      /* X910 slim GMEM: the slim tiling keeps this pass's first attachment at GMEM offset 0 with another tile width; tu_cmd_render
+++       * rewrites the pitch of its descriptors here (an idle color's, never written in a slim pass, reads undefined contents either way). */
+++      if (gmem_offset == 0) {
+++         struct tu_render_pass_state *rp = &cmd->state.rp;
+++         if (layers > 1 || tu_enable_fdm_offset(cmd) || rp->slim_desc_count >= ARRAY_SIZE(rp->slim_desc)) {
+++            rp->slim_desc_overflow = true;
+++         } else {
+++            rp->slim_desc[rp->slim_desc_count] = &texture.map[i * FDL6_TEX_CONST_DWORDS];
+++            rp->slim_desc_cpp[rp->slim_desc_count] = (uint8_t) cpp;
+++            rp->slim_desc_count++;
+++         }
+++      }
++    }
++ 
++    struct tu_cs cs;
++@@ -4106,7 +4118,7 @@ static inline uint64_t tu_trace_clock_ns(void) {return clock_gettime_nsec_np(CLO
++ static inline uint64_t tu_trace_clock_ns(void) {return os_time_get_nano();}
++ #endif
++ 
++-/* The last 512 render passes (tu_pass_ring_read), for the process's telemetry: when, how it was rendered and what its first colour
+++/* The last TU_PASS_RING render passes (X910: and transfers; 512 before) (tu_pass_ring_read), for the process's telemetry: when, how it was rendered and what its first colour
++  * attachment is, so the passes of one frame and the byte order they write can be read back. gpu_begin/gpu_end: when the GPU began and
++  * ended the pass's commands (ns of the GPU's always-on counter; 0 until it ran it), from timestamps the pass writes around itself into
++  * a slot of the first device's pass timestamp buffer (u_trace's RB_DONE_TS write, as tu_trace_record_ts emits it).
++@@ -4132,7 +4144,8 @@ struct tu_pass_rec {
++    uint32_t fs_hash;                                    /* tu_hash32 of that fragment shader (the tail padding of the 72 bytes) */
++ };
++ static_assert(sizeof(struct tu_pass_rec) == 72, "pass record");
++-static struct tu_pass_rec tu_pass_ring[512];
+++#define TU_PASS_RING 65536   /* X910: 8192 overflowed in animations (~400 records a frame, read 300 ms late) */
+++static struct tu_pass_rec tu_pass_ring[TU_PASS_RING];
++ 
++ /* The host's diagnostics switch (SHENG_DIAG, set by the plugin from sheng-diag=1): without it no pass is stamped or kept in the ring. */
++ static bool
++@@ -4160,9 +4173,9 @@ tu_pass_ts_slot(struct tu_cmd_buffer *cmd, uint32_t seq)
++       if (!tu_pass_ts_bo && !tu_pass_ts_dev) {
++          tu_pass_ts_dev = dev;
++          struct tu_bo *bo = NULL;
++-         if (tu_bo_init_new(dev, NULL, &bo, 512 * 16, TU_BO_ALLOC_INTERNAL_RESOURCE, "pass timestamps") == VK_SUCCESS) {
+++         if (tu_bo_init_new(dev, NULL, &bo, TU_PASS_RING * 16, TU_BO_ALLOC_INTERNAL_RESOURCE, "pass timestamps") == VK_SUCCESS) {
++             if (tu_bo_map(dev, bo, NULL) == VK_SUCCESS) {
++-               memset(bo->map, 0, 512 * 16);
+++               memset(bo->map, 0, TU_PASS_RING * 16);
++                p_atomic_set(&tu_pass_ts_bo, bo);
++             } else {
++                tu_bo_finish(dev, bo);
++@@ -4174,9 +4187,9 @@ tu_pass_ts_slot(struct tu_cmd_buffer *cmd, uint32_t seq)
++    struct tu_bo *bo = p_atomic_read(&tu_pass_ts_bo);
++    if (!bo || tu_pass_ts_dev != dev)
++       return 0;
++-   uint64_t *words = (uint64_t *) bo->map + (seq % 512) * 2;
+++   uint64_t *words = (uint64_t *) bo->map + (seq % TU_PASS_RING) * 2;
++    words[0] = words[1] = 0;
++-   return bo->iova + (seq % 512) * 16;
+++   return bo->iova + (seq % TU_PASS_RING) * 16;
++ }
++ 
++ template <chip CHIP>
++@@ -4196,6 +4209,83 @@ tu_pass_stamp(struct tu_cs *cs, uint64_t iova)
++    }
++ }
++ 
+++/* X910 transfer trace: copies, blits, clears and dispatches outside render passes go to the pass ring as well, with GPU stamps
+++ * around them (the host's trace reads them with the passes): mode 3 copy to an image, 4 blit, 5 clear, 6 dispatch, 7 buffer copy, fill
+++ * or update (kpx = KiB), 8 copy from an image to a buffer; width and height their extent, format their image's VkFormat. */
+++uint32_t
+++tu_xfer_trace_begin(struct tu_cmd_buffer *cmd, uint8_t mode, uint32_t width, uint32_t height, uint32_t format, uint64_t kpx)
+++{
+++   if (!tu_pass_trace_on() || cmd->state.pass)
+++      return 0;
+++   struct tu_pass_rec rec = {};
+++   rec.ns = tu_trace_clock_ns();
+++   rec.width = (uint16_t) MIN2(width, 0xffff);
+++   rec.height = (uint16_t) MIN2(height, 0xffff);
+++   rec.mode = mode;
+++   rec.format = (uint16_t) format;
+++   rec.kpx = (uint32_t) MIN2(kpx, (uint64_t) UINT32_MAX);
+++   const uint32_t seq = p_atomic_inc_return(&tu_pass_seq);
+++   rec.seq = seq;
+++   tu_pass_ring[seq % TU_PASS_RING] = rec;
+++   const uint64_t stamps = tu_pass_ts_slot(cmd, seq);
+++   if (!stamps)
+++      return 0;
+++   if (cmd->device->physical_device->info->chip >= 7)
+++      tu_pass_stamp<A7XX>(&cmd->cs, stamps);
+++   else
+++      tu_pass_stamp<A6XX>(&cmd->cs, stamps);
+++   return seq;
+++}
+++
+++/* X910 transfer trace modes 12 and 13: where the CP stands as a primary's first and last packets run (CP_REG_TO_MEM of the always-on
+++ * counter into both stamps, with no wait for the GPU's earlier work, unlike RB_DONE_TS): the CP's own gaps between the primaries
+++ * of one submission. */
+++void
+++tu_xfer_trace_cp(struct tu_cmd_buffer *cmd, uint8_t mode)
+++{
+++   /* Off unless TU_CP_STAMPS=1: perf33 (stamps always on) froze the system before the home screen. */
+++   static int cp_on = -1;
+++   if (cp_on < 0)
+++      cp_on = getenv("TU_CP_STAMPS") != NULL && getenv("TU_CP_STAMPS")[0] == '1';
+++   if (!cp_on || !tu_pass_trace_on() || cmd->state.pass)
+++      return;
+++   struct tu_pass_rec rec = {};
+++   rec.ns = tu_trace_clock_ns();
+++   rec.mode = mode;
+++   const uint32_t seq = p_atomic_inc_return(&tu_pass_seq);
+++   rec.seq = seq;
+++   tu_pass_ring[seq % TU_PASS_RING] = rec;
+++   const uint64_t stamps = tu_pass_ts_slot(cmd, seq);
+++   if (!stamps)
+++      return;
+++   const uint32_t reg = cmd->device->physical_device->info->chip >= 8 ? 0x08e7 : 0x0980;   /* CP_ALWAYS_ON_COUNTER */
+++   /* On A7XX both CP threads run a primary's packets: the stamps are BR's alone (BV runs ahead of it, or waits on it), so the BR thread
+++    * writes them and both threads run on after, as the primary's start and end leave them. */
+++   const bool a7 = cmd->device->physical_device->info->chip >= 7;
+++   if (a7)
+++      tu7_thread_control(&cmd->cs, CP_SET_THREAD_BR);
+++   for (uint32_t half = 0; half < 2; half++) {
+++      tu_cs_emit_pkt7(&cmd->cs, CP_REG_TO_MEM, 3);
+++      tu_cs_emit(&cmd->cs, CP_REG_TO_MEM_0_REG(reg) | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B);
+++      tu_cs_emit_qw(&cmd->cs, stamps + 8 * half);
+++   }
+++   if (a7)
+++      tu7_thread_control(&cmd->cs, CP_SET_THREAD_BOTH);
+++}
+++
+++void
+++tu_xfer_trace_end(struct tu_cmd_buffer *cmd, uint32_t seq)
+++{
+++   struct tu_bo *bo = p_atomic_read(&tu_pass_ts_bo);
+++   if (!seq || !bo)
+++      return;
+++   const uint64_t iova = bo->iova + (seq % TU_PASS_RING) * 16 + 8;
+++   if (cmd->device->physical_device->info->chip >= 7)
+++      tu_pass_stamp<A7XX>(&cmd->cs, iova);
+++   else
+++      tu_pass_stamp<A6XX>(&cmd->cs, iova);
+++}
+++
++ static uint32_t
++ tu_note_pass(struct tu_cmd_buffer *cmd, bool sysmem, unsigned slot, uint64_t kpx)
++ {
++@@ -4207,7 +4297,7 @@ tu_note_pass(struct tu_cmd_buffer *cmd, bool sysmem, unsigned slot, uint64_t kpx
++    rec.mode = !sysmem ? 0 : slot == 2 ? 1 : 2;
++    rec.draws = MIN2(cmd->state.rp.drawcall_count, 0xffff);
++    rec.kpx = kpx;
++-   rec.flags = cmd->state.pass->has_fdm ? 32 : 0;
+++   rec.flags = (cmd->state.pass->has_fdm ? 32 : 0) | (!sysmem && cmd->state.rp.slim_used ? 64 : 0);   /* 64: X910 slim GMEM */
++    const struct tu_subpass *subpass = &cmd->state.pass->subpasses[0];
++    rec.colors = subpass->color_count;
++    for (uint32_t i = 0; i < subpass->color_count; i++) {
++@@ -4231,7 +4321,8 @@ tu_note_pass(struct tu_cmd_buffer *cmd, bool sysmem, unsigned slot, uint64_t kpx
++    rec.verts = cmd->state.rp.verts;
++    rec.fs_hash = cmd->state.rp.fs_hash;
++    rec.bandwidth = cmd->state.rp.drawcall_bandwidth_per_sample_sum / MAX2(cmd->state.rp.drawcall_count, 1);
++-   rec.ds = subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED ? 1 : 0;
+++   rec.ds = (subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED ? 1 : 0) |
+++            (uint8_t) (MIN2(cmd->state.rp.slim_why, 63) << 2);   /* X910 slim GMEM: why not (tu_cmd_render) */
++    for (uint32_t i = 0; i < subpass->color_count; i++) {
++       const uint32_t a = subpass->color_attachments[i].attachment;
++       if (a != VK_ATTACHMENT_UNUSED) {
++@@ -4241,7 +4332,7 @@ tu_note_pass(struct tu_cmd_buffer *cmd, bool sysmem, unsigned slot, uint64_t kpx
++    }
++    const uint32_t seq = p_atomic_inc_return(&tu_pass_seq);
++    rec.seq = seq;
++-   tu_pass_ring[seq % 512] = rec;
+++   tu_pass_ring[seq % TU_PASS_RING] = rec;
++    /* The GMEM swap trace (tu_swap_trace_on): the first 3000 passes and the first 1000 passes of 3000 px or wider, in order, each with
++     * its attachments (event 44: index, mode, image, format, swap, mutability, tile mode, load | store << 1 | unpadded << 2, samples,
++     * RB_MRT_BUF_INFO), so frames of both render modes line up with the screenshots. */
++@@ -4277,16 +4368,16 @@ tu_pass_ring_read(uint32_t from, struct tu_pass_rec *out, uint32_t max, uint32_t
++    uint32_t first = from ? from : 1;
++    if (first > last)
++       return 0;
++-   if (last - first >= 512)
++-      first = last - 511;
+++   if (last - first >= TU_PASS_RING)
+++      first = last - (TU_PASS_RING - 1);
++    uint32_t n = 0;
++    for (uint32_t s = first; s <= last && n < max; s++) {
++-      struct tu_pass_rec rec = tu_pass_ring[s % 512];
+++      struct tu_pass_rec rec = tu_pass_ring[s % TU_PASS_RING];
++       if (rec.seq != s)
++          continue;
++       struct tu_bo *bo = p_atomic_read(&tu_pass_ts_bo);
++       if (bo) {
++-         const volatile uint64_t *words = (const volatile uint64_t *) bo->map + (s % 512) * 2;
+++         const volatile uint64_t *words = (const volatile uint64_t *) bo->map + (s % TU_PASS_RING) * 2;
++          const uint64_t begin = words[0], end = words[1];
++          if (begin && end) {
++             rec.gpu_begin = tu_device_ticks_to_ns(tu_pass_ts_dev, begin);
++@@ -4311,6 +4402,8 @@ tu_note_render_mode(struct tu_cmd_buffer *cmd, bool sysmem)
++    const uint32_t seq = tu_note_pass(cmd, sysmem, slot, kpx);
++    if (sysmem)
++       return seq;
+++   if (cmd->state.rp.slim_used)
+++      p_atomic_inc(&tu_render_mode_counts[7]);   /* X910 slim GMEM passes */
++    for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++       const struct tu_image_view *iview = cmd->state.attachments[i];
++       if (iview && tu_attachment_unpadded(cmd, iview)) {
++@@ -4339,6 +4432,56 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
++ 
++    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
++ 
+++   /* X910 slim GMEM (tu_render_pass::slim_possible): nothing in the pass wrote its idle colors, so the tiles hold its first attachment
+++    * alone, larger and fewer. The recorded draws address that attachment at GMEM offset 0 in either tiling. */
+++   const struct tu_tiling_config *full_tiling = cmd_buffer->state.tiling;
+++   struct tu_render_pass_state *slim_rp = &cmd_buffer->state.rp;
+++   const struct tu_render_pass *slim_pass = cmd_buffer->state.pass;
+++   slim_rp->slim_used = false;
+++   /* Why not (the pass trace's ds bits 2-7): 1 off, 2 no pass, 10-17 the pass (tu_render_pass_slim_config), 3 layout or divisor, 4 an
+++    * idle color written, 5 inputs read through descriptors it could not keep, 6 no full tiling, 7 no slim tiling, 8 no fewer tiles,
+++    * 9 binning. Input attachments may be read: the GMEM descriptors of the first attachment get the slim tile pitch below. */
+++   if (!tu_slim_gmem_on())
+++      slim_rp->slim_why = 1;
+++   else if (!slim_pass)
+++      slim_rp->slim_why = 2;
+++   else if (!slim_pass->slim_possible)
+++      slim_rp->slim_why = slim_pass->slim_why ? slim_pass->slim_why : 2;
+++   else if (cmd_buffer->state.gmem_layout >= TU_GMEM_LAYOUT_COUNT || cmd_buffer->state.gmem_layout_divisor > 1)
+++      slim_rp->slim_why = 3;
+++   else if (slim_rp->color_written & slim_pass->slim_colors)
+++      slim_rp->slim_why = 4;
+++   else if (slim_rp->inputs_read && slim_rp->slim_desc_overflow)
+++      slim_rp->slim_why = 5;
+++   else if (slim_rp->inputs_read_atts & slim_pass->slim_atts)
+++      slim_rp->slim_why = 22;   /* a draw read an idle color as an input attachment */
+++   else if (slim_rp->slim_nop_overflow || (slim_pass->slim_cleared & ~slim_rp->slim_nop_atts))
+++      slim_rp->slim_why = 23;   /* an idle color's clear was not recorded as one run */
+++   else if (!full_tiling || !full_tiling->possible)
+++      slim_rp->slim_why = 6;
+++   else {
+++      const struct tu_tiling_config *slim =
+++         tu_framebuffer_get_slim_tiling_config(cmd_buffer->state.framebuffer, cmd_buffer->device, slim_pass,
+++                                               cmd_buffer->state.gmem_layout);
+++      if (!slim->possible)
+++         slim_rp->slim_why = 7;
+++      else if (slim->vsc.tile_count.width * slim->vsc.tile_count.height >=
+++               full_tiling->vsc.tile_count.width * full_tiling->vsc.tile_count.height)
+++         slim_rp->slim_why = 8;
+++      else if (!slim->vsc.binning_possible && slim->vsc.binning_useful)
+++         slim_rp->slim_why = 9;
+++      else {
+++         slim_rp->slim_why = 0;
+++         cmd_buffer->state.tiling = slim;
+++         slim_rp->slim_used = true;
+++         for (uint32_t i = 0; i < slim_rp->slim_desc_count; i++)
+++            tu_desc_set_tex_line_offset<CHIP>(slim_rp->slim_desc[i], slim->tile0.width * slim_rp->slim_desc_cpp[i]);
+++         /* The idle colors' clears would land in the kept attachment's slim tiles: one CP_NOP over each run skips it. */
+++         for (uint32_t i = 0; i < slim_rp->slim_nop_count; i++)
+++            slim_rp->slim_nop_at[i][0] = pm4_pkt7_hdr(CP_NOP, slim_rp->slim_nop_dwords[i] - 1);
+++      }
+++   }
+++
++    tu_autotune::rp_ctx_t rp_ctx = NULL;
++    const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++    const uint32_t seq = tu_pass_trace_on() ? tu_note_render_mode(cmd_buffer, sysmem) : 0;
++@@ -4351,6 +4494,7 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
++       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
++    if (stamps)
++       tu_pass_stamp<CHIP>(&cmd_buffer->cs, stamps + 8);
+++   cmd_buffer->state.tiling = full_tiling;
++ }
++ 
++ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
++@@ -4682,9 +4826,14 @@ tu_BeginCommandBuffer(VkCommandBuffer commandBuffer,
++    /* setup initial configuration into command buffer */
++    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++       switch (cmd_buffer->queue_family_index) {
++-      case TU_QUEUE_GENERAL:
+++      case TU_QUEUE_GENERAL: {
+++         /* X910 transfer trace mode 12: the CP reaches the primary; mode 9: its hardware init (tu_init_hw), timed on the GPU. */
+++         tu_xfer_trace_cp(cmd_buffer, 12);
+++         const uint32_t xfer = tu_xfer_trace_begin(cmd_buffer, 9, 0, 0, 0, 0);
++          TU_CALLX(cmd_buffer->device, tu_init_hw)(cmd_buffer, &cmd_buffer->cs);
+++         tu_xfer_trace_end(cmd_buffer, xfer);
++          break;
+++      }
++       default:
++          break;
++       }
++@@ -5618,11 +5767,15 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
++       tu_clean_all_pending(&cmd_buffer->state.renderpass_cache);
++       tu_emit_cache_flush_renderpass<CHIP>(cmd_buffer);
++    } else {
+++      /* X910 transfer trace mode 10: a primary's closing flush, timed on the GPU. */
+++      const uint32_t xfer = cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY ?
+++                            tu_xfer_trace_begin(cmd_buffer, 10, 0, 0, 0, 0) : 0;
++       tu_clean_all_pending(&cmd_buffer->state.cache);
++       cmd_buffer->state.cache.flush_bits |=
++          TU_CMD_FLAG_CCU_CLEAN_COLOR |
++          TU_CMD_FLAG_CCU_CLEAN_DEPTH;
++       tu_emit_cache_flush<CHIP>(cmd_buffer);
+++      tu_xfer_trace_end(cmd_buffer, xfer);
++    }
++ 
++    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++@@ -5634,7 +5787,14 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
++ 
++       trace_end_cmd_buffer(&cmd_buffer->trace, &cmd_buffer->cs, cmd_buffer, addr_preempt_latency, addr_preempt_latency_rp_hash);
++ 
++-      cmd_buffer->autotune_ctx.snapshot_preempt_data(&cmd_buffer->cs);
+++      {
+++         /* X910 transfer trace mode 11: the autotuner's preemption snapshot at a primary's end, timed on the GPU; mode 13: the CP
+++          * leaves the primary. */
+++         const uint32_t xfer = tu_xfer_trace_begin(cmd_buffer, 11, 0, 0, 0, 0);
+++         cmd_buffer->autotune_ctx.snapshot_preempt_data(&cmd_buffer->cs);
+++         tu_xfer_trace_end(cmd_buffer, xfer);
+++         tu_xfer_trace_cp(cmd_buffer, 13);
+++      }
++    } else {
++       trace_end_secondary_cmd_buffer(
++          cmd_buffer->state.pass ? &cmd_buffer->rp_trace : &cmd_buffer->trace,
++@@ -6449,6 +6609,12 @@ tu_render_pass_state_merge(struct tu_render_pass_state *dst,
++    dst->disable_gmem |= src->disable_gmem;
++    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
++    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+++   dst->color_written |= src->color_written;
+++   dst->inputs_read |= src->inputs_read;
+++   /* Descriptors written in a secondary are not kept: where one was, the slim tiling is not taken for reads. */
+++   dst->slim_desc_overflow |= src->slim_desc_overflow || src->slim_desc_count;
+++   dst->inputs_read_atts |= src->inputs_read_atts;
+++   dst->slim_nop_overflow |= src->slim_nop_overflow || src->slim_nop_count;
++    dst->shared_viewport |= src->shared_viewport;
++ 
++    dst->drawcall_bandwidth_per_sample_sum +=
++@@ -6955,8 +7121,28 @@ tu_emit_subpass_begin_gmem(struct tu_cmd_buffer *cmd, struct tu_resolve_group *r
++                tu6_emit_blit_scissor(cmd, cs, 0, false);
++                emitted_scissor = true;
++             }
+++            /* X910 slim GMEM: an idle color's GMEM clear (A740 has no generic clear), recorded as one contiguous run that tu_cmd_render
+++             * may turn into a CP_NOP (as in tu7_emit_subpass_clear). */
+++            const bool slim_clear = tu_slim_gmem_on() && i < 32 && (cmd->state.pass->slim_cleared & (1u << i));
+++            struct tu_render_pass_state *rp = &cmd->state.rp;
+++            uint32_t *start = NULL;
+++            if (slim_clear) {
+++               tu_cs_reserve(cs, 512);
+++               start = cs->cur;
+++            }
++             tu_clear_gmem_attachment<CHIP>(cmd, cs, resolve_group,
++                                            per_layer_render_area, i);
+++            if (slim_clear) {
+++               const ptrdiff_t dwords = cs->cur - start;
+++               if (dwords > 0 && dwords <= 512 && rp->slim_nop_count < ARRAY_SIZE(rp->slim_nop_at)) {
+++                  rp->slim_nop_at[rp->slim_nop_count] = start;
+++                  rp->slim_nop_dwords[rp->slim_nop_count] = (uint16_t) dwords;
+++                  rp->slim_nop_count++;
+++                  rp->slim_nop_atts |= 1u << i;
+++               } else {
+++                  rp->slim_nop_overflow = true;
+++               }
+++            }
++          }
++       }
++    }
++@@ -7025,8 +7211,27 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
++             tu6_emit_blit_scissor(cmd, cs, 0, false);
++             emitted_scissor = true;
++          }
+++         /* X910 slim GMEM: an idle color's clear, recorded as one contiguous run that tu_cmd_render may turn into a CP_NOP. */
+++         const bool slim_clear = tu_slim_gmem_on() && i < 32 && (cmd->state.pass->slim_cleared & (1u << i));
+++         struct tu_render_pass_state *rp = &cmd->state.rp;
+++         uint32_t *start = NULL;
+++         if (slim_clear) {
+++            tu_cs_reserve(cs, 512);
+++            start = cs->cur;
+++         }
++          tu7_generic_clear_attachment(cmd, cs, resolve_group,
++                                       cmd->state.per_layer_render_area, i);
+++         if (slim_clear) {
+++            const ptrdiff_t dwords = cs->cur - start;
+++            if (dwords > 0 && dwords <= 512 && rp->slim_nop_count < ARRAY_SIZE(rp->slim_nop_at)) {
+++               rp->slim_nop_at[rp->slim_nop_count] = start;
+++               rp->slim_nop_dwords[rp->slim_nop_count] = (uint16_t) dwords;
+++               rp->slim_nop_count++;
+++               rp->slim_nop_atts |= 1u << i;
+++            } else {
+++               rp->slim_nop_overflow = true;
+++            }
+++         }
++       }
++    }
++ 
++@@ -8664,6 +8869,29 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++ 
++    rp->drawcall_bandwidth_per_sample_sum +=
++       cmd->state.bandwidth.color_bandwidth_per_sample;
+++   /* X910 slim GMEM: what this draw may write (all of them where the state was never weighed), and whether it reads an input
+++    * attachment (none bound: as if it did). */
+++   rp->color_written |= cmd->state.bandwidth.valid ? cmd->state.bandwidth.color_written : ~0u;
+++   {
+++      const struct tu_shader *slim_fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+++      if (!slim_fs || slim_fs->fs.reads_input_attachments) {
+++         rp->inputs_read = true;
+++         const struct tu_subpass *sp = cmd->state.subpass;
+++         if (!slim_fs || !sp || cmd->state.pass == &cmd->dynamic_pass || slim_fs->fs.input_attachments_read == ~0u) {
+++            rp->inputs_read_atts = ~0u;
+++         } else {
+++            u_foreach_bit (k, slim_fs->fs.input_attachments_read) {
+++               if (k >= sp->input_count) {
+++                  rp->inputs_read_atts = ~0u;
+++                  break;
+++               }
+++               const uint32_t a = sp->input_attachments[k].attachment;
+++               if (a != VK_ATTACHMENT_UNUSED)
+++                  rp->inputs_read_atts |= a < 32 ? 1u << a : ~0u;
+++            }
+++         }
+++      }
+++   }
++ 
++    /* add depth memory bandwidth cost */
++    const uint32_t depth_bandwidth = cmd->state.bandwidth.depth_cpp_per_sample;
++@@ -9974,7 +10202,9 @@ tu_CmdDispatchBase(VkCommandBuffer commandBuffer,
++    info.offsets[0] = base_x;
++    info.offsets[1] = base_y;
++    info.offsets[2] = base_z;
+++   const uint32_t xfer = tu_xfer_trace_begin(cmd_buffer, 6, x, y, 0, (uint64_t) x * y * z);
++    tu_dispatch<CHIP>(cmd_buffer, &info);
+++   tu_xfer_trace_end(cmd_buffer, xfer);
++ }
++ TU_GENX(tu_CmdDispatchBase);
++ 
++@@ -9990,7 +10220,9 @@ tu_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
++ 
++    info.indirect = vk_buffer_address(&buffer->vk, offset);
++ 
+++   const uint32_t xfer = tu_xfer_trace_begin(cmd_buffer, 6, 0, 0, 0, 0);
++    tu_dispatch<CHIP>(cmd_buffer, &info);
+++   tu_xfer_trace_end(cmd_buffer, xfer);
++ }
++ TU_GENX(tu_CmdDispatchIndirect);
++ 
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
++index 71d4745..8715ba2 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.h
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
++@@ -305,6 +305,12 @@ struct tu_tess_params {
++  * special handling for secondary cmdbufs and suspending/resuming render
++  * passes where the state may need to be combined afterwards.
++  */
+++/* X910 transfer trace (tu_cmd_buffer.cc): an operation outside render passes in the pass ring with GPU stamps; 0 when off. */
+++struct tu_cmd_buffer;
+++uint32_t tu_xfer_trace_begin(struct tu_cmd_buffer *cmd, uint8_t mode, uint32_t width, uint32_t height, uint32_t format, uint64_t kpx);
+++void tu_xfer_trace_end(struct tu_cmd_buffer *cmd, uint32_t seq);
+++void tu_xfer_trace_cp(struct tu_cmd_buffer *cmd, uint8_t mode);
+++
++ struct tu_render_pass_state
++ {
++    bool xfb_used;
++@@ -327,6 +333,28 @@ struct tu_render_pass_state
++    bool draw_cs_writes_to_cond_pred;
++ 
++    uint32_t drawcall_count;
+++   /* X910 slim GMEM: the color attachments (subpass indices) the pass's draws and clears write; whether tu_cmd_render took the slim
+++    * tiling. */
+++   uint32_t color_written;
+++   bool slim_used;
+++   bool inputs_read;   /* a draw's fragment shader read an input attachment */
+++   /* X910 slim GMEM: why tu_cmd_render did not take the slim tiling (0: it did; tu_pass_rec ds bits 2-7), and the GMEM input attachment
+++    * descriptors of the pass's first attachment that tu_emit_input_attachments wrote: tu_cmd_render rewrites their tile pitch when it
+++    * takes the slim tiling (overflow: more than it keeps, or ones it cannot rewrite, so the slim tiling is not taken where inputs are read). */
+++   uint8_t slim_why;
+++   uint8_t slim_desc_count;
+++   bool slim_desc_overflow;
+++   uint8_t slim_desc_cpp[8];
+++   uint32_t *slim_desc[8];
+++   /* X910: the attachments a draw read as input attachments (bit = attachment index; all where it cannot tell), and the recorded
+++    * clears of the pass's idle colors (tu7_emit_subpass_clear): each a contiguous run of draw_cs that tu_cmd_render turns into one
+++    * CP_NOP when it takes the slim tiling (nop_overflow: one it could not keep, so the slim tiling is not taken). */
+++   uint32_t inputs_read_atts;
+++   uint32_t slim_nop_atts;
+++   uint8_t slim_nop_count;
+++   bool slim_nop_overflow;
+++   uint16_t slim_nop_dwords[8];
+++   uint32_t *slim_nop_at[8];
++ 
++    /* The pass's heaviest fragment shader (by ir3 instruction count) and the vertices of its non-indirect draws: what the host's pass record
++     * (tu_pass_rec) says about why a pass took long. Counted only with SHENG_DIAG set. */
++diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
++index 356ab86..f4e2b33 100644
++--- a/src/freedreno/vulkan/tu_device.h
+++++ b/src/freedreno/vulkan/tu_device.h
++@@ -593,6 +593,10 @@ struct tu_framebuffer
++    uint32_t max_tile_h_constraint;
++    uint32_t initd_divisor; /* The tile divisors up to this have been initialized, for lazy init. */
++    struct tu_tiling_config tiling[TU_GMEM_LAYOUT_COUNT * TU_GMEM_LAYOUT_DIVISOR_MAX];
+++   /* X910 slim GMEM (tu_render_pass::slim_possible): the tiling of the kept attachment alone, per layout, for slim_pass. */
+++   struct tu_tiling_config tiling_slim[TU_GMEM_LAYOUT_COUNT];
+++   const struct tu_render_pass *slim_pass;
+++   uint32_t slim_valid;
++ 
++    uint32_t attachment_count;
++    const struct tu_image_view *attachments[0];
++diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
++index 23f76a6..1a15ea5 100644
++--- a/src/freedreno/vulkan/tu_pass.cc
+++++ b/src/freedreno/vulkan/tu_pass.cc
++@@ -846,6 +846,94 @@ tu_render_pass_gmem_config(struct tu_render_pass *pass,
++    }
++ }
++ 
+++/* X910 slim GMEM (tu_render_pass::slim_possible): Core Animation's passes carry memoryless RGBA16F and R32F color attachments (8 and 4
+++ * bytes a pixel beside the 4 of the surface) that most of their draws never write: in GMEM they cut each tile to a quarter, so a
+++ * 2960x1848 pass took about 30 tiles instead of 8, each with its fixed cost. Such a pass may render with the tiling of its first
+++ * attachment alone when nothing in it wrote the others (tu_cmd_render). Only where the first attachment is the pass's single other
+++ * GMEM allocation, at offset 0 in every layout, so every GMEM address the recorded draws use is the same in both tilings. */
+++static void
+++tu_render_pass_slim_config(struct tu_render_pass *pass,
+++                           const struct tu_physical_device *phys_dev)
+++{
+++   pass->slim_possible = false;
+++   pass->slim_colors = 0;
+++   /* Why not, for the pass trace (tu_cmd_render's codes): 10 subpasses/FDM/views, 11 tile alignment, 12 resolve or depth, 13 an idle color
+++    * before the kept one, 14/18-21 a second kept color (loaded/stored/cleared/resolved/other), 15 no kept or idle color or another GMEM attachment, 16 the kept format, 17 no layout. */
+++   pass->slim_why = 10;
+++   if (pass->subpass_count != 1 || pass->has_fdm || pass->num_views > 1)
+++      return;
+++   pass->slim_why = 11;
+++   if (pass->tile_align_w != phys_dev->info->tile_align_w)
+++      return;
+++   const struct tu_subpass *subpass = &pass->subpasses[0];
+++   /* Input attachments may be declared (the Metal translator declares every color one for framebuffer fetch): their GMEM descriptors
+++    * hold the full tiling's pitch, so tu_cmd_render takes the slim tiling only where no draw read one (rp.inputs_read). */
+++   pass->slim_why = 12;
+++   if (subpass->resolve_count || subpass->unresolve_count ||
+++       subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED)
+++      return;
+++   uint32_t kept = VK_ATTACHMENT_UNUSED, slim = 0, gmem_count = 0, slim_count = 0, slim_atts = 0, slim_cleared = 0;
+++   for (uint32_t i = 0; i < subpass->color_count; i++) {
+++      const uint32_t a = subpass->color_attachments[i].attachment;
+++      if (a == VK_ATTACHMENT_UNUSED || !pass->attachments[a].gmem)
+++         continue;
+++      const struct tu_render_pass_attachment *att = &pass->attachments[a];
+++      /* X910: an idle color may be cleared (Core Animation's memoryless colors are, at every pass that draws): tu_cmd_render takes
+++       * the slim tiling only where no draw read or wrote it, and turns its recorded clear into a NOP there. */
+++      const bool idle = !att->load && !att->load_stencil && !att->store && !att->store_stencil &&
+++                        !att->will_be_resolved && att->cpp > 1 && !vk_format_is_depth_or_stencil(att->format);
+++      if (idle) {
+++         pass->slim_why = 13;
+++         if (kept == VK_ATTACHMENT_UNUSED)
+++            return;   /* the kept attachment must come first */
+++         slim |= 1u << i;
+++         slim_count++;
+++         if (a < 32) {
+++            slim_atts |= 1u << a;
+++            if (att->clear_mask)
+++               slim_cleared |= 1u << a;
+++         }
+++      } else {
+++         /* 14 a second color loaded, 18 stored, 19 cleared, 20 resolved, 21 too small or depth/stencil (which one kept it) */
+++         pass->slim_why = att->load || att->load_stencil ? 14 : att->store || att->store_stencil ? 18 : att->clear_mask ? 19 :
+++                          att->will_be_resolved ? 20 : 21;
+++         if (kept != VK_ATTACHMENT_UNUSED)
+++            return;   /* one kept attachment only */
+++         kept = a;
+++      }
+++   }
+++   for (uint32_t a = 0; a < pass->attachment_count; a++)
+++      gmem_count += pass->attachments[a].gmem;
+++   pass->slim_why = 15;
+++   if (kept == VK_ATTACHMENT_UNUSED || !slim || gmem_count != 1 + slim_count)
+++      return;
+++   const struct tu_render_pass_attachment *att = &pass->attachments[kept];
+++   pass->slim_why = 16;
+++   if (att->cpp <= 1 || vk_format_is_depth_or_stencil(att->format))
+++      return;
+++   bool any_layout = false;
+++   for (uint32_t layout = 0; layout < TU_GMEM_LAYOUT_COUNT; layout++) {
+++      if (!pass->gmem_pixels[layout] || att->gmem_offset[layout] != 0) {
+++         pass->gmem_pixels_slim[layout] = 0;
+++         continue;
+++      }
+++      /* As tu_render_pass_gmem_config for one allocation: every block of the layout. */
+++      const uint32_t gmem_align = (1u << 3) * pass->tile_align_w * phys_dev->info->tile_align_h;
+++      const uint32_t gmem_size = layout == TU_GMEM_LAYOUT_FULL ? phys_dev->usable_gmem_size_gmem
+++                                                               : phys_dev->config_gmem.color_ccu_offset;
+++      pass->gmem_pixels_slim[layout] = (gmem_size / gmem_align) * gmem_align / att->cpp;
+++      any_layout = true;
+++   }
+++   pass->slim_why = 17;
+++   if (!any_layout)
+++      return;
+++   pass->slim_why = 0;
+++   pass->slim_colors = slim;
+++   pass->slim_atts = slim_atts;
+++   pass->slim_cleared = slim_cleared;
+++   pass->slim_possible = true;
+++}
+++
++ static void
++ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
++ {
++@@ -1333,6 +1421,8 @@ tu_CreateRenderPass2(VkDevice _device,
++    tu_render_pass_check_ib2_skip(pass);
++    tu_render_pass_cond_config(device, pass);
++    tu_render_pass_gmem_config(pass, device->physical_device);
+++   if (tu_slim_gmem_on())
+++      tu_render_pass_slim_config(pass, device->physical_device);
++    tu_render_pass_bandwidth_config(pass);
++    tu_render_pass_calc_views(pass);
++ 
++diff --git a/src/freedreno/vulkan/tu_pass.h b/src/freedreno/vulkan/tu_pass.h
++index 2a2a80c..f43d554 100644
++--- a/src/freedreno/vulkan/tu_pass.h
+++++ b/src/freedreno/vulkan/tu_pass.h
++@@ -135,6 +135,18 @@ struct tu_render_pass_attachment
++    uint32_t last_subpass_idx;
++ };
++ 
+++/* X910 slim GMEM switch (tu_render_pass::slim_possible): TU_SLIM_GMEM=1 in the process's environment. */
+++static inline bool
+++tu_slim_gmem_on(void)
+++{
+++   static int on = -1;
+++   if (on < 0) {
+++      const char *value = getenv("TU_SLIM_GMEM");
+++      on = value && value[0] == '1';
+++   }
+++   return on;
+++}
+++
++ struct tu_render_pass
++ {
++    struct vk_object_base base;
++@@ -158,6 +170,16 @@ struct tu_render_pass
++ 
++    struct tu_render_pass_attachment *attachments;
++    bool has_cond_load_store;
+++   /* X910 slim GMEM: a pass of one subpass whose only kept GMEM attachment is its first, the others colors that load, store, clear and
+++    * resolve nothing (Core Animation's memoryless RGBA16F and R32F scratch), may render with a tile layout of the kept attachment alone
+++    * when no draw or clear of the pass writes the others (tu_cmd_render): slim_colors are their subpass color indices, gmem_pixels_slim
+++    * that layout's pixels per tile. The kept attachment is at GMEM offset 0 in both layouts. */
+++   bool slim_possible;
+++   uint8_t slim_why;   /* why not slim_possible (tu_cmd_render's reason codes 10-17) */
+++   uint32_t slim_colors;
+++   uint32_t slim_atts;      /* X910: the idle colors' attachment indices */
+++   uint32_t slim_cleared;   /* X910: those of them the pass clears (their recorded clear becomes a NOP in the slim tiling) */
+++   uint32_t gmem_pixels_slim[TU_GMEM_LAYOUT_COUNT];
++    bool has_fdm;
++    bool allow_ib2_skipping;
++    bool has_layered_fdm;
++diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
++index 057e9fe..ed9bf58 100644
++--- a/src/freedreno/vulkan/tu_pipeline.cc
+++++ b/src/freedreno/vulkan/tu_pipeline.cc
++@@ -3120,7 +3120,7 @@ tu_calc_bandwidth(struct tu_bandwidth *bandwidth,
++ {
++    bool rop_reads_dst = cb->logic_op_enable && tu_logic_op_reads_dst((VkLogicOp)cb->logic_op);
++ 
++-   uint32_t total_bpp = 0;
+++   uint32_t total_bpp = 0, color_written = 0;
++    for (unsigned i = 0; i < cb->attachment_count; i++) {
++       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
++       if (!(cb->color_write_enables & (1u << i)))
++@@ -3143,6 +3143,8 @@ tu_calc_bandwidth(struct tu_bandwidth *bandwidth,
++          }
++       }
++       total_bpp += write_bpp;
+++      if (write_bpp)
+++         color_written |= 1u << i;
++ 
++       if (rop_reads_dst || att->blend_enable) {
++          total_bpp += write_bpp;
++@@ -3150,6 +3152,7 @@ tu_calc_bandwidth(struct tu_bandwidth *bandwidth,
++    }
++ 
++    bandwidth->color_bandwidth_per_sample = total_bpp / 8;
+++   bandwidth->color_written = color_written;
++ 
++    if (rp->attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT) {
++       bandwidth->depth_cpp_per_sample = util_format_get_component_bits(
++diff --git a/src/freedreno/vulkan/tu_pipeline.h b/src/freedreno/vulkan/tu_pipeline.h
++index 59b358d..1b05246 100644
++--- a/src/freedreno/vulkan/tu_pipeline.h
+++++ b/src/freedreno/vulkan/tu_pipeline.h
++@@ -64,6 +64,7 @@ struct tu_lrz_blend
++ 
++ struct tu_bandwidth
++ {
+++   uint32_t color_written;   /* X910 slim GMEM: the color attachments (subpass indices) a draw writes */
++    uint32_t color_bandwidth_per_sample;
++    uint32_t depth_cpp_per_sample;
++    uint32_t stencil_cpp_per_sample;
++diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
++index d99d55c..b78f300 100644
++--- a/src/freedreno/vulkan/tu_shader.cc
+++++ b/src/freedreno/vulkan/tu_shader.cc
++@@ -560,6 +560,13 @@ build_bindless(struct tu_device *dev, nir_builder *b,
++       /* Record which input attachments are used for tracking feedback loops */
++       if (dynamic_renderpass)
++          shader->fs.dynamic_input_attachments_used |= (1u << (idx / 2));
+++      shader->fs.reads_input_attachments = true;   /* X910 slim GMEM */
+++      if (dynamic_renderpass || var->data.index == ~0u) {
+++         shader->fs.input_attachments_read = ~0u;
+++      } else {
+++         for (uint32_t k = 0; k < MAX2(bind_layout->array_size, 1u) && var->data.index + k < 32; k++)
+++            shader->fs.input_attachments_read |= 1u << (var->data.index + k);
+++      }
++ 
++       BITSET_SET_RANGE_INSIDE_WORD(b->shader->info.textures_used, idx, (idx + bind_layout->array_size * 2) - 1);
++ 
++diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
++index 1cd0e89..ebcdf8b 100644
++--- a/src/freedreno/vulkan/tu_shader.h
+++++ b/src/freedreno/vulkan/tu_shader.h
++@@ -107,6 +107,10 @@ struct tu_shader
++          bool has_fdm;
++ 
++          uint16_t dynamic_input_attachments_used;
+++         /* X910 slim GMEM: whether the shader reads any input attachment (its GMEM descriptors hold the tile pitch), and which input
+++          * attachment indices (bit i: InputAttachmentIndex i; all bits where it cannot tell). */
+++         bool reads_input_attachments;
+++         uint32_t input_attachments_read;
++ 
++          struct {
++             uint32_t status;
++diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
++index 598c3dc..0e66af4 100644
++--- a/src/freedreno/vulkan/tu_util.cc
+++++ b/src/freedreno/vulkan/tu_util.cc
++@@ -225,15 +225,32 @@ __vk_startup_errorf(struct tu_instance *instance,
++    return error;
++ }
++ 
+++/* X910 slim GMEM: the layout of gmem_pixels into tiling (the framebuffer's own for the layout, or its slim one). */
+++static void
+++tu_tiling_config_update_tile_layout_into(struct tu_framebuffer *fb,
+++                                         const struct tu_device *dev,
+++                                         const struct tu_render_pass *pass,
+++                                         enum tu_gmem_layout gmem_layout,
+++                                         const uint32_t *gmem_pixels,
+++                                         struct tu_tiling_config *tiling);
++ static void
++ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
++                                     const struct tu_device *dev,
++                                     const struct tu_render_pass *pass,
++                                     enum tu_gmem_layout gmem_layout)
+++{
+++   tu_tiling_config_update_tile_layout_into(fb, dev, pass, gmem_layout, pass->gmem_pixels, &fb->tiling[gmem_layout]);
+++}
+++static void
+++tu_tiling_config_update_tile_layout_into(struct tu_framebuffer *fb,
+++                                         const struct tu_device *dev,
+++                                         const struct tu_render_pass *pass,
+++                                         enum tu_gmem_layout gmem_layout,
+++                                         const uint32_t *gmem_pixels,
+++                                         struct tu_tiling_config *tiling)
++ {
++    const uint32_t tile_align_w = pass->tile_align_w;
++    uint32_t tile_align_h = dev->physical_device->info->tile_align_h;
++-   struct tu_tiling_config *tiling = &fb->tiling[gmem_layout];
++ 
++    *tiling = (struct tu_tiling_config) {
++       /* Put in dummy values that will assertion fail in register setup using
++@@ -281,7 +298,7 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
++    /* will force to sysmem, don't bother trying to have a valid tile config
++     * TODO: just skip all GMEM stuff when sysmem is forced?
++     */
++-   if (!pass->gmem_pixels[gmem_layout])
+++   if (!gmem_pixels[gmem_layout])
++       return;
++ 
++    uint32_t best_tile_count = ~0;
++@@ -298,7 +315,7 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
++            align(fb->height, tile_align_h), fb->max_tile_h_constraint);
++    for (tile_size.width = tile_align_w; tile_size.width <= max_tile_width;
++         tile_size.width += tile_align_w) {
++-      tile_size.height = pass->gmem_pixels[gmem_layout] / (tile_size.width * layers);
+++      tile_size.height = gmem_pixels[gmem_layout] / (tile_size.width * layers);
++       tile_size.height = MIN2(tile_size.height, max_tile_height);
++       tile_size.height = ROUND_DOWN_TO(tile_size.height, tile_align_h);
++       if (!tile_size.height)
++@@ -545,6 +562,33 @@ tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
++    fb->initd_divisor = 1;
++ }
++ 
+++/* X910 slim GMEM (tu_render_pass::slim_possible): the framebuffer's tiling of pass's first attachment alone in gmem_layout, made at its
+++ * first use and kept for that pass. */
+++const struct tu_tiling_config *
+++tu_framebuffer_get_slim_tiling_config(struct tu_framebuffer *fb,
+++                                      const struct tu_device *device,
+++                                      const struct tu_render_pass *pass,
+++                                      int gmem_layout)
+++{
+++   if (fb->slim_pass != pass) {
+++      fb->slim_valid = 0;
+++      fb->slim_pass = pass;
+++   }
+++   struct tu_tiling_config *slim = &fb->tiling_slim[gmem_layout];
+++   if (!(fb->slim_valid & (1u << gmem_layout))) {
+++      struct tu_tiling_config made;
+++      tu_tiling_config_update_tile_layout_into(fb, device, pass, (enum tu_gmem_layout) gmem_layout, pass->gmem_pixels_slim, &made);
+++      if (made.possible) {
+++         tu_tiling_config_update_pipe_layout(&made.vsc, device, false);
+++         tu_tiling_config_update_pipes(&made.vsc, device);
+++         tu_tiling_config_update_binning(&made.vsc, device);
+++      }
+++      *slim = made;
+++      fb->slim_valid |= 1u << gmem_layout;
+++   }
+++   return slim;
+++}
+++
++ const struct tu_tiling_config *
++ tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
++                                  const struct tu_device *device,
++diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
++index f73c1f9..2d0e71b 100644
++--- a/src/freedreno/vulkan/tu_util.h
+++++ b/src/freedreno/vulkan/tu_util.h
++@@ -147,6 +147,12 @@ tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
++                                  int gmem_layout,
++                                  uint32_t divisor);
++ 
+++const struct tu_tiling_config *
+++tu_framebuffer_get_slim_tiling_config(struct tu_framebuffer *fb,
+++                                      const struct tu_device *device,
+++                                      const struct tu_render_pass *pass,
+++                                      int gmem_layout);
+++
++ #define TU_STAGE_MASK ((1 << MESA_SHADER_STAGES) - 1)
++ 
++ #define tu_foreach_stage(stage, stage_bits)                                  \
+diff --git a/patches/xnu-12377/native-4k-bootstrap-capacity.patch b/patches/xnu-12377/native-4k-bootstrap-capacity.patch
+index 51aabc3..dd3f1b5 100644
+--- a/patches/xnu-12377/native-4k-bootstrap-capacity.patch
++++ b/patches/xnu-12377/native-4k-bootstrap-capacity.patch
+@@ -2,15 +2,17 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+ index f9e841f8..0c6ba7c9 100644
+ --- a/osfmk/arm/pmap/pmap.h
+ +++ b/osfmk/arm/pmap/pmap.h
+-@@ -115,6 +115,11 @@
++@@ -115,6 +115,13 @@
+   * Upper limit on how many pages can be consumed by bootstrap page tables
+   */
+  #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ +#elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-+/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+-+ * The physical and virtual bases may each straddle an extra 1 GiB region.
+++/* Native 4 KiB: two roots plus one L2 page per GiB of each of the two
+++ * mappings (V=P and KVA), each base possibly straddling one more 1 GiB
+++ * region: 2 + 2 * (16 + 1) = 36 pages map a 16 GiB window. Sixteen pages
+++ * (6 GiB) stopped a 7.5 GiB X910 window in Lbootstrap_tables_exhausted.
+ + */
+-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
+++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)
+  #else /* defined(ARM_LARGE_MEMORY) */
+  #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+  #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/profiles/os/ipados-27.0.1-24A446/profile.toml b/profiles/os/ipados-27.0.1-24A446/profile.toml
+index 5e2c0c4..ed7f462 100644
+--- a/profiles/os/ipados-27.0.1-24A446/profile.toml
++++ b/profiles/os/ipados-27.0.1-24A446/profile.toml
+@@ -38,7 +38,7 @@ regression_policy = "scripts/policies/ipados-27.0.1-24A446/prelink-regression.js
+ # (scripts/build-fileset-release-reference.py --lto) and send unmatched calls to the
+ # reporting stub of fileset-unmapped-call.patch.
+ "extra_args" = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf", "--allow-missing"]
+-"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver"]
++"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver", "com.apple.driver.FairPlayIOKit"]
+ 
+ 
+ ["adt"]
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index caae412..885add3 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -79,7 +79,26 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     # OpenGL ES through AppleMetalGLRenderer: the AIR libGLVMPlugin makes from GLIR states its GLSL version as air.language_version.
+     '0031-opengl-es-glsl-air-modules.patch',
+     # OpenGL ES uniform blocks state only air.buffer_size (no type name): reflect them as constant float4 buffers of that size.
+-    '0032-opengl-uniform-block-reflection.patch']]
++    '0032-opengl-uniform-block-reflection.patch',
++    # Spare image blocks age out after 3 s and keep at most 192 MiB (oldest first out): without a limit the render server kept up to
++    # 900 MiB of spares and empty blocks and the tablet (6.7 GB seen by iPadOS) ran out of memory within minutes (perf13b).
++    '0033-bounded-spare-image-blocks.patch',
++    # X910 perf19: a device's own texture of PixelFormatView usage lists its views (its format, the runtime's own views of it and of its
++    # sRGB twin) instead of none: Turnip on Adreno 740 lays a mutable image of no format list out linear and uncompressed, so every
++    # Core Animation pass moved such textures whole. Other formats' views are held apart (view_shadow.rs). M2V_ANY_FORMAT_VIEWS=1: as before.
++    '0034-own-texture-view-list.patch',
++    '0035-turnip-dont-care-store.patch',
++    '0036-memoryless-passes-not-inline.patch',
++    '0037-row-copies-merged.patch',
++    '0038-rotate-texels-2d.patch',
++    '0039-shadow-copy-back-not-merged.patch',
++    '0040-padded-rows-in-place.patch',
++    '0041-shadow-log.patch',
++    '0042-read-textures-past-host-memory.patch',
++    '0043-no-kept-barriers-switch.patch',
++    '0044-heap-textures-device-sizes.patch',
++    '0045-kept-empty-cap.patch',
++    '0046-linked-function-constants.patch', '0047-relaxed-half.patch', '0048-log-compute-spec.patch']]
+ 
+ 
+ def git_tree(*steps):
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index 562329a..1c028e5 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -62,7 +62,8 @@
+     "patches/mesa/turnip-gmem-swap-trace.patch",
+     "patches/mesa/turnip-thread-render-mode.patch",
+     "patches/mesa/turnip-gmem-memory-side-swap.patch",
+-    "patches/mesa/turnip-linear-load-sysmem.patch"
++    "patches/mesa/turnip-linear-load-sysmem.patch",
++    "patches/mesa/turnip-slim-gmem.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",
+diff --git a/scripts/patch-xnu-entry-probe.py b/scripts/patch-xnu-entry-probe.py
+index 9e3e598..05a69e1 100644
+--- a/scripts/patch-xnu-entry-probe.py
++++ b/scripts/patch-xnu-entry-probe.py
+@@ -361,6 +361,7 @@ def main():
+     parser.add_argument('--reset-before', action='store_true', help='reset at the call site before invoking SYMBOL (requires --reset-after)')
+     parser.add_argument('--panic-screen', action='store_true', help='draw panic() messages on the screen')
+     parser.add_argument('--no-reset', action='store_true', help='no reset probe at all')
++    parser.add_argument('--no-bars', action='store_true', help='leave out the stage 1/2 colour bars (a quiet boot screen)')
+     parser.add_argument('--occurrence', type=int, default=1, help='which call to SYMBOL (1 = first)')
+     parser.add_argument('--in', dest='function', default='_arm_init', help='function that makes the call (default _arm_init)')
+     args = parser.parse_args()
+@@ -382,8 +383,8 @@ def main():
+             raise SystemExit(f'Padding at {va:#x} is not empty')
+ 
+     # (site, cave stage, symbols the cave is linked with)
+-    sites = [(ENTRY_VA, 1, {'target': START_FIRST_CPU}),
+-             (MMU_ENABLE_VA, 2, {'target': MMU_ENABLE_VA + 4})]
++    sites = [] if args.no_bars else [(ENTRY_VA, 1, {'target': START_FIRST_CPU}),
++                                     (MMU_ENABLE_VA, 2, {'target': MMU_ENABLE_VA + 4})]
+     if args.no_reset:
+         description = 'no reset probe'
+     elif args.reset_after:
+@@ -406,7 +407,7 @@ def main():
+         struct.pack_into('<I', data, file_offset(site), branch(site, CAVES[stage]))
+     if args.panic_screen:
+         # Right after the last probe cave in use, so the padding is shared as tightly as possible.
+-        PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
++        PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE if sites else min(CAVES.values())
+         if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_CAVE_END)]):
+             raise SystemExit('panic() or the panic screen padding is not as expected')
+         with tempfile.TemporaryDirectory() as tmp:
+@@ -424,7 +425,7 @@ def main():
+         struct.pack_into('<I', data, file_offset(common), branch(common, common_entry))
+         description += f', panic screen ({len(code):#x} bytes at {entry:#x}; common funnel at {common:#x})'
+     args.kernel.write_bytes(data)
+-    print(f'patched {args.kernel.name}: stage 1 blue bar, stage 2 magenta bar, {description}')
++    print(f'patched {args.kernel.name}: {"no bars" if args.no_bars else "stage 1 blue bar, stage 2 magenta bar"}, {description}')
+ 
+ if __name__ == '__main__':
+     main()

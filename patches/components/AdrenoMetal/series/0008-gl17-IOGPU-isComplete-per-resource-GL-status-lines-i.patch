@@ -1,0 +1,91 @@
+From d4de6969af60bdbb55f8097990918a94124e7d05 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 00:40:58 +0100
+Subject: [PATCH 08/13] gl17: IOGPU isComplete per resource; GL status lines in
+ problems.log
+
+AppleMetalGLRenderer's GLRBufferResource/GLRTextureResource::testIdle send
+isComplete to the Metal resource; it was missing (answered nil), so GL took
+every resource as busy. It now answers whether any committed command buffer
+still uses the resource, without waiting (waitUntilComplete's check).
+
+A GL process also appends its counters to problems.log every 300 commits
+(40 lines at most), to tell a black app that draws from one that does not.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 34 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 3cd2935..57da128 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -517,6 +517,17 @@ static void noteGLProblem(NSString *what) {
+   fprintf(f,"%s\n",what.UTF8String?:"?");fclose(f);
+  }
+ }
++// gl17: a GL process's counters (commits, completions, pipelines, problems, passes, draws, full-screen passes, biggest pass) go to its
++// problems.log every 300 commits, 40 lines at most: whether a black GL app draws at all.
++extern "C" size_t native_bridge_metal_status(char *out,size_t size);
++static void noteGLStatus(uint32_t index) {
++ const char *path=gGLProblemsPath.load();
++ if(!path || index%300!=1)return;
++ static std::atomic<unsigned> lines{0};
++ if(lines++>=40)return;
++ char status[1024]={};native_bridge_metal_status(status,sizeof status);
++ if(FILE *f=fopen(path,"a")){fprintf(f,"status %.0f %s\n",[NSDate date].timeIntervalSince1970,status);fclose(f);}
++}
+ static void noteProblem(NSString *what) {
+  gProblems++;
+  noteGLProblem(what);
+@@ -894,13 +905,15 @@ - (void)setResponsibleProcess:(int)pid {(void)pid;}
+ // caller's usual resource synchronization. Storage dependency checks are in the runtime.
+ static NSMutableSet *gInFlight;
+ static void waitForResource(id resource);
++static BOOL resourceIdle(id resource);
+ // Resource SPI the runtime has no state for: no protected content (Metal's default options), and no owner transfer
+ // (memory attribution is the kernel driver's, by the importing task), refused as not supported.
+ #define NB_RESOURCE_SPI \
+ - (uint64_t)protectionOptions {return 0;} \
+ - (id<MTLHeap>)heap {return _parentHeap;} \
+ - (int)setOwnerWithIdentity:(unsigned)identity {(void)identity;return 46; /* KERN_NOT_SUPPORTED */} \
+-- (void)waitUntilComplete {waitForResource(self);}
++- (void)waitUntilComplete {waitForResource(self);} \
++- (BOOL)isComplete {return resourceIdle(self);}
+ @interface NBBuffer : NBObject
+ @property(nonatomic) NmbBuffer *handle;
+ @property(nonatomic) MTLResourceOptions options;
+@@ -2138,6 +2151,24 @@ static void waitForResource(id resource) {
+  }
+  gTimeResourceWait.add(began);
+ }
++// IOGPU's isComplete: whether every committed command buffer that uses the resource has completed, without waiting. AppleMetalGLRenderer's
++// GLRBufferResource/GLRTextureResource::testIdle ask it before they write a resource in place (waitIdle is waitUntilComplete); the
++// missing answer was nil, so GL took every buffer as busy.
++static BOOL resourceIdle(id resource) {
++ encodeDrain();   // every committed command buffer's uses recorded
++ NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
++ for(NBCommandBuffer *commandBuffer in pending) {
++  if(commandBuffer.failedLocally)continue;
++  int dependency=-1;
++  {
++   std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
++   if([resource isKindOfClass:[NBBuffer class]])dependency=nmb_command_buffer_uses_buffer(commandBuffer.handle,[(NBBuffer *)resource handle]);
++   else if([resource isKindOfClass:[NBTexture class]])dependency=nmb_command_buffer_uses_texture(commandBuffer.handle,[(NBTexture *)resource handle]);
++  }
++  if(dependency!=0)return NO;
++ }
++ return YES;
++}
+ // /private/var/ngpu/debug/draw-stats (read when a process starts): for each draw, which kinds of an encoder's state changed since the draw
+ // before it in the encoder -- a setter that binds what is already bound changes nothing -- tallied per process into
+ // ngpu-draw-stats-<process>.txt in its temporary directory every 2000 draws (the render server's sandbox refuses /private/var/tmp): how
+@@ -3241,6 +3272,7 @@ - (void)commit {
+   CommitRecord &r=gCommitRing[index%32];
+   r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
+  }
++ noteGLStatus(self.commitIndex);
+  dispatch_group_enter(_handlers);
+  dispatch_group_enter(_schedulingHandlers);
+  @synchronized(gInFlight){[gInFlight addObject:self];}

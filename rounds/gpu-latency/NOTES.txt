@@ -1,0 +1,83 @@
+X910 iPadOS 27 - app-launch stutter: where the ~10 ms "held for the GPU" goes (offline, 2026-11-07)
+Logs: artifacts/ipados27-logs/{launch1,launch2,files3,apps4,use8t,perf2r,dpu1,metal1e}. Code: ~/x910-build/27 (UniXNU-ipados27 9e29427,
+Adreno740 6fa7bae, GopFramebuffer 2c9b8c7, UniXNU-x910-ipados27 def45c8).
+
+1. Two premises are measurement artifacts
+ a) "GPU almost idle (busy 0-7 %)": [gpu dcvs] busy is a 10 s average (GpuPowerProbe.cpp gpuDcvsThread, winNs >= 10 s) and the launch
+    bursts last 1-3 s with idle gaps. Per completed 10 s window, busy% x 10 s / flips in that window = GPU ms per displayed frame:
+    launch1 4.5-9 ms (16.7 in the last window), launch2 6.7-9 ms (16.0), files3 up to 14 ms; lock-screen bursts 1.8-3.1 ms.
+    Over 98 windows (launch1/2 + files3): corr(GPU ms/flip, held wait/flip) = 0.86, wait/flip = 0.70 x GPU ms/flip - 0.12
+    (busycorr.py, out-busycorr.txt). The hold tracks GPU execution of the work queued with the frame.
+ b) "validation->flip (offer) 18-40 ms": the W rows credit each flip to the wrong swap after a blank frame. LegacyDisplayProbe.cpp
+    native_legacy_swap_stage(): stage 1 (flip) marks the oldest swap without offered/done; direct flips never call stage 2, so the
+    blank frame's stage 2 marks the oldest flipped swap instead of the blank one; the blank swap keeps offered=0 and takes the next flip.
+    Shift = number of blank frames (launch1 2, launch2 1): a larger shift produces flips before validation, this one none after the
+    blanks (shifttest.py/offerfix2.py). Corrected V->flip (burst swaps, uptime 350-450 s): launch1 median 3 p90 17 mean 7.0 ms
+    (logged 28/68), launch2 median 6 p90 17 mean 7.8 ms (logged 18/38). Mean V->flip ~= mean held wait per flip (6.4 / 7.4 ms):
+    the display adds only ~0.5-1 ms besides the latch.
+
+2. What the frame cycle actually is (gating.py, out-gating.txt)
+ - next validation V(k+1) - flip(k): mode 6-8 ms (35 %), only 9-11 % before the previous flip. Next interval tracks this frame's
+   V->flip: V->flip 0-4 ms -> next interval 8 ms; 8-12 -> 14-15; 12-20 -> 17; 20-40 -> 29.5. The compositor (CA, or metal2vulkan/
+   Turnip below it) does not queue frame k+1's GPU work behind frame k; frames run GPU(k) -> 1-5 ms -> GPU(k+1). Heavy launch frames
+   (12-20 ms of GPU after validation) give 17-29 ms intervals; light ones hit 8.3 ms. That alternation is the stutter.
+ - Latch 5.5 ms mean (120 Hz panel, 500 us poll) overlaps the next frame's work; no extra queueing in the display.
+
+3. Candidates, with evidence
+ - GPU power collapse / slumber: ruled out by code. IFPC off in the HFI startup (GpuPowerProbe.cpp:18, 1731), OOB GPU_SET set at
+   bring-up (2072-2073) and never cleared, no GMU stop/warm-boot path (1624). DCVS drops only the clock (floor 348 MHz).
+ - HFI votes serializing with submission: ruled out by code. gpuVote (1813-1822, HFI 30, hfiWait IODelay(100)) runs only on the DCVS
+   thread and takes no g.lock; submit never touches HFI. 7-9 votes/s in launches, 8-12/s while idle (wake-boost churn; power only).
+ - Retire detection: polled, works. Display reads the CP fence words through native_adreno_fences_detail (NativeAdrenoPublish.cpp:
+   1151, IOLockTryLock) every 200 us (NativeLegacyDisplay.cpp:406); kicks/flip 27.5/32.1 ~= wait/0.23 ms. The GPU IRQ (every fence is
+   CACHE_FLUSH_TS+IRQ, gpuIrq) wakes only fence waiters. Lock-busy polls: not measured (needs the trace, query reason 1).
+ - CPU-side encode: the scheduled handler runs inside nmb_command_buffer_commit on the encode thread after the runtime submission
+   (NativeBridgeMetalFrontend.mm 2876 comment, 3155-3200), so at validation the frame's job should be in the kernel. Encode time shows
+   up as late validation, not as hold. Unverified: Turnip immediate vs deferred kernel submit.
+ - Global fence target: target = newest fence of ANY process at validation (noteValidatedFence) and completion = prefix over BOTH
+   rings (NativeAdrenoSubmit.cpp fenceProgress 275-288; mode 2 preemption on by default, GpuPowerProbe.cpp:1719). Other processes'
+   later jobs (WebKit.GPU during Safari, widgets, wallpaper) and ring-1 jobs the CP has not switched to hold the flip. Size unknown.
+   Also: the validation-time capture uses TryLock; a busy lock silently falls back to the first-poll capture.
+ - Preemption switches: earlier rounds 484-818 switches per run, last switch 87 us .. 18.9 ms (dpu1 5.1 ms, smp1 18.9 ms). Not in
+   launch logs (log-gpu off).
+ - Submission path: ~0.43-0.46 ms per submit under g.lock (perf2r [gpu methods] 5: 17915 calls 8.29 s; dpu1 76819 / 32.75 s);
+   vm map max 9.8 ms under the lock (perf2r). Minor vs 10 ms, relevant to lock-busy polls.
+ - DCVS first frame: helper launches get no touch boost (boosts touch=0); first frame after >=0.5 s idle starts at 348 MHz until the
+   next 8 ms window. dcvs=2 (615-680 MHz during frames) left GPU ms/flip unchanged -> work is not core-clock bound (bandwidth?).
+ - GPU work itself: TU_DEBUG=sysmem,nocb for every Metal process with sheng-fb-bgra=1 (NativeAdrenoMetalPlugin.mm ~239): every blended
+   layer reads and writes the 2960x1848 framebuffer in DDR; surfaces are 5429 x 4 KiB pages (4K SMMU pages). Plausible reason for
+   6-16 ms frames; unverified.
+
+4. Measurement round (lat-round-args.txt has the exact lines and byte counts; base v119 entry 4 = 1014 B)
+ lat1 = launch2 - log-display=1 - log-power=1 - x910-battery=1 - sheng-buttons=1 + sheng-diag=1 + sheng-gpu-trace=1
+        + sheng-diag-export=392  -> 1010 B. With sheng-diag=1 the slot text is only the header line (BootLog.c writer), so the log
+        groups are dead weight. Costs: sheng-diag=1 13 B, sheng-gpu-trace=1 18 B, sheng-diag-export=392 22 B, sheng-gpu-perf=1 17 B,
+        sheng-gpu-timeline=1 21 B, log-gpu=1 10 B, x910-ddr-vote=8191 19 B, sheng-gpu-preempt=0 20 B, sheng-gpu-dcvs-min=6 20 B.
+ Gives: kernel.rings.txt S ring (validated/fence wait/passed/flip/latch/retire + fences out) and T ring (per job submit us, CP start/end,
+ pid, ring, priority, CP ring at submit; 16384 jobs), gpu.trace.bin (submit/retire with GPU ticks, display_fence with target/
+ submitted/retired/ring0/ring1 words/query reason 1 = lock busy, display_latch, Turnip pass ns + mode + size), backboardd
+ m2v/frames.trace (commit, encode batches, Vulkan submission, scheduled/completed), kernel.latency.bin (gpu_vote per DCVS change).
+ Collect: x910_log27_pull.py LABEL; plus dd if=/dev/block/sda bs=4096 skip=233070592 count=65536 of=/tmp/export27.bin (pull);
+ tools/x910_log27_export.py log.bin export.bin RUN; UniXNU-sheng-ipados27/scripts/decode-gpu-trace.py RUN/diag/files;
+ decode-sheng-latency.py ... --frames .../m2v/frames.trace; this dir's lat_analyze.py RUN/diag/files/kernel.rings.txt 355 450
+ (splits each hold into compositor GPU / other pids / GPU idle while pending / detection tail).
+ Risks: sheng-diag=1 last ran on X910 in metal1e (2026-11-05, copy path); samplers + frames.trace add CPU load; trace ring 65536
+ events (est. 55-70k by t=392, newest kept).
+
+5. Fixes, ranked (patches/ = git-apply-able, syntax-checked with the tree's real kernel flags by syntaxcheck.py; not built/booted)
+ 1 Zero code, GPU time/frame A/B: TU_DEBUG=nocb (Turnip autotune GMEM/sysmem) via file /private/var/ngpu/tu_debug (0 menu bytes;
+   the plugin reads it before the sysmem default, which uses overwrite=0) or sheng-tu-debug=nocb (20 B). Risk: the red/blue swap
+   seen once in GMEM on sheng (cosmetic). x910-ddr-vote=8191 (19 B, proven safe in ddr4/clk1) tests the bandwidth bound.
+ 2 Zero code, pipelining: backboardd CA_FORCE_TRIPLE_BUFFERED_LATENCY=1 (string present in 24A446 QuartzCore, with
+   CA_ENABLE_PREFERS_TRIPLE_BUFFERED_LATENCY / CA_LOG_TRIPLE_BUFFERING) through X910_JOB_ENV of make-x910-wifi-addon27.py
+   (as rot1 did for CA_MAIN_DISPLAY_ORIENTATION). Semantics unverified; +1 frame latency.
+ 3 patch 02 (sheng-gpu-dcvs=3, same bytes as =2): fence target = the swapping process's own newest submission, completion read on
+   that job's ring without g.lock (NativeAdrenoSubmit owner_fences_/ownerFence/fencePassed, native_adreno_owner_fence/
+   native_adreno_fence_passed, NativeLegacyDisplay noteValidatedFence/gpuWrote; pid 0 or unknown -> old global prefix; recover()
+   forgets owner fences). Risk low (wrong target = early flip/tearing, never a hang). Unverified: validateSwap runs on backboardd's
+   thread (proc_selfpid) - trace query reason 5 counts confirm.
+ 4 patch 01: latchTick calls native_legacy_swap_stage(2): W rows get done = latch and the blank-frame shift disappears. Zero risk.
+ 5 patch 03: DCVS woken by the first submission after the idle drop (native_gpu_dcvs_kick, assert_wait instead of IOSleep; votes stay
+   on the DCVS thread). Helps the first 1-2 frames of animations without touch boost. Low risk.
+ Not worth it now: keeping the GPU out of slumber (there is none), faster fence poll (<=0.2 ms), IRQ-driven display kick, overlapping the
+ next frame with the latch (already overlapped), HFI churn reduction (power only).

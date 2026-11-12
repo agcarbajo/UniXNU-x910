@@ -1,0 +1,54 @@
+# x910-video-iris
+
+> Hardware video decode front on X910: Iris (VPU3, HFI gen2) kernel driver stages, where the firmware is, how VideoToolbox must be fed, test tools, YouTube step-0 findings
+
+Started 2026-11-11 08:00 (owner's order: hardware video decode system-wide, Safari first).
+
+**Kernel driver** `package/X910Iris.cpp` (device repo), boot-arg `x910-iris`: 1 power, 2 + firmware/boot, 3 + HFI init/version, 4 + decode service (IOService `X910VideoDecoder` + user client, selectors 0 open / 1 decode (Annex B AU) / 2 dequeue / 3 release / 4 drain / 5 close / 6 stats; output buffers mapped read-only via clientMemoryForType). `x910-iris-delay` (s, default 135), `x910-iris-mb` (DMA window MiB, default 256). Results on `/chosen`: `x910-iris` (24 ints, [0] stage, 16 = version read), `x910-iris-text`, `x910-iris-dbg`, `x910-iris-dec` (16 u32, [0] 1 = service up). DMA window = streams 0x1940 + 0x1947 on a translated SMMU bank, made in `drivers/ShengUfs/NativeUfs.cpp` (IOVA 0x30000000).
+- **Stage 1 VERIFIED on hardware 12:04 (round iris1b, kernel r97)**: GCC/videocc clocks, PLL0 720 MHz, GDSCs, PAS id 9 load into 0x9bb00000+0x700000 (Samsung DT confirms region and name), boot, SYS_INIT, version `video-firmware.3.1-c8fd742c… PROD`, 62 ms. No interrupt needed for that (polled).
+- Stage 2 (sessions) written in r98, first test = round iris2a (`rounds/window197.sh`, helper `irisdec FILE.x9au`, streams made by `rounds/video/make_x9au.py` from x264 `aud=1` output; ffmpeg/x264 are in /opt/local/bin).
+- Firmware: `/vendor/firmware/vpu30_4v.mbn` on the tablet (vendor = erofs logical partition `/dev/block/mapper/vendor`, mount `-t erofs -o ro` in TWRP; NOT in apnhlos). Local copy `x910-payload/iris1-fw/`; addon `fw/` dir -> `/private/var/ngpu/fw/vpu30_4v.mbn`. `rounds/make-iris-addon.sh NAME USERDIR`.
+- Specs: `~/x910-work/iris-ref/BRINGUP-SPEC.md` (power/boot/queues), `SESSION-SPEC.md` (decode session, byte-exact), Linux sources beside them. Fast compile check of the driver: `zsh ~/x910-work/iris-cc-test.sh` (seconds; the kernel build is 10+ min).
+
+**VideoToolbox side** (`rounds/video/VT-RESEARCH.md`): decoders are a hard-coded dlopen list; a new one must be a file at an unused slot, e.g. `/System/Library/VideoDecoders/H8.videodecoder` exporting `_H8Register` (arm64e, ptrauth'd vtables with the discriminators in the report), registering `avc1` as hardware via `VTRegisterVideoDecoderWithInfo`. Decode for WebKit runs in `videocodecd` (GPU process remotes it). Software H.264/HEVC decoders exist (H264SW/VCPHEVC); no software VP9 -> YouTube gives H.264. Kernel services let sandboxed processes in with property `NativeSandboxGrantProcess`.
+
+**Step 0 (Safari + YouTube, rounds vid0a/vid0b)**: desktop YouTube needs a real tap (first synthetic tap only hovered in vid0a; in vid0b the player went black with a message, the tab's audio icon appeared, then the player fell back to the poster): playback fails rather than being slow; videocodecd idle (0 % CPU, a few pixel buffers). Cause not yet found (pull CrashReporter + logs next).
+
+**Also seen**: `BackgroundShortcutRunner` burns 2-4 cores for ~1 min after the first app opens of a boot (with r82 untested; likely the per-boot LaunchServices rebuild); locationd spins ~95 % in most boots.
+
+Related: [x910-night-20261111](x910-night-20261111.md), [x910-menu-default-rule](x910-menu-default-rule.md), [x910-apple-services](x910-apple-services.md).
+
+**13:56 update: hardware H.264 decode WORKS (round iris4a, kernel r100):** `irisdec t1080.x9au` = 300 pictures 1080p60 in 1.07 s (280 fps), picture verified (prof/iris4a/frame30.png). 
+- **Trap that cost 4 rounds:** the whole system froze the instant the codec hardware started (UI + network dead, no panic, watchdog return). Cause: nothing voted the multimedia rails/bus. Fix in `railsVote()` (X910Iris.cpp): active RPMh request on apps RSC TCS 2 for `mmcx.lvl` + `mxc.lvl` (>= level 256, `x910-iris-rail`) and BCM `MM1` enable. Any new multimedia block (camera, CVP, rotator) will need the same.
+- The core's interrupt (SPI 174) is opt-in (`x910-iris-irq=1`, untested since the fix); default = 2 ms polling. Levers: `x910-iris-hwmode`, `x910-iris-ifpc`.
+- 4K fails by window size (256 MiB; needs ~260 MiB plus the transient double set): session error bad00004. A session error 0x1000009 with flag 4 appears at close (harmless so far).
+- A freeze leaves no kernel text: the helper's `irisdec` keeps a synced diary in Library/Logs/irisdec.log; `rounds/window198.sh` reads it in the next boot.
+- Next: plug-in `tools/x910-vtdecoder/H8.videodecoder` through addon pair `videodecoders vd1-stage` (kernel union in r99+), reports on `/chosen x910-iris-vt`.
+- Owner (13:53): in YouTube tests tap the YouTube icon in the player once (a second tap may pause).
+
+**16:00 update: VideoToolbox end to end works (round vt1a, kernel r102, addon iris6b, menu v191 = use args + x910-iris=4):** helper `vtdec FILE.x9au` (VTDecompressionSession -> videocodecd -> H8.videodecoder -> Iris) = 300 pictures 1080p60 at ~244 fps, right pictures in presentation order. Round script `rounds/window199.sh`.
+- videocodecd's sandbox denies IOConnectMapMemory (KERN_DENIED 0x35): the plug-in gets pictures through selector 8 (kernel copies each plane into the locked CVPixelBuffer).
+- The firmware holds pictures for reordering and ignores the recalled "decode order" property (0x0300015a: no error, no effect). A drain gets a lone/preroll frame out but loses the references (corrupt until the next IDR), so the plug-in keeps the access units since the last IDR and re-feeds them (cookie 0) before the next non-IDR frame after a drain. Idle drain after 30 ms without input.
+- Safari/YouTube: the GPU process and videocodecd load the plug-in; preroll frame decoded. Playback in TEST menus stalls on the spinner (no audio device there: x910-audio is only in use menus) - test video in the use configuration (menu v191). Synthetic taps on the YouTube play icon are unreliable (first only hovers; sometimes two taps start it); the embed URL gives error 153. The owner's finger works.
+- Disk: the Monterey archive volume is FULL (46 MB left); each round leaves a 370 MB `<label>k` seal dir in x910-payload - delete old ones (they are reproducible) rather than archive.
+- One unexplained whole-system freeze at YouTube page load with r100 + the first plug-in build (vid1a); not seen again in 8 later rounds.
+
+**16:55: in the use state (use28).** Kernel r103: decoder on by default. Plug-in vd5 (idle drain only after 150 ms without input and no decode call in progress: earlier a drain during the stream's start cost one picture per run). Validation vt2a: 0 dropped at 240p/720p/1080p, ~200-340 fps through VideoToolbox. Open: real Safari playback (owner), 4K (window), HEVC/VP9 (would let YouTube offer VP9), interrupt instead of polling, zero-copy into the pool IOSurface, clock scaling above 240 MHz, first-picture latency ~150-450 ms, freeing the 256 MiB window when idle.
+- `x910-payload/use4k` is a symlink into the full Monterey archive: restore-use2.sh prints "no space left" for its log (harmless).
+
+**2026-11-11 evening: why YouTube was laggy/low-res in use28, and the fixes (kernel r105/r106, plug-in vd8):**
+- Owner's report on use28: video loads but lags at very low resolution. Cause: WebKit's MSE path sends ONE frame (decode flags 0xd) and waits for its picture before the next; the firmware held pictures for display-order reordering and the plug-in only got them out by a drain after an idle wait -> ~1 fps.
+- **Decode-order output = HFI property 0x0300015b = 1 (U32, bitstream port, before START)**: found by sweeping ids with `irisdec FILE MAX DUMP PAUSE PROPHEX VALUE PORT` (0x0300015a, my recalled value, does nothing). Default on in r105 (`x910-iris-dorder=0` off). The plug-in also rewrites every SPS to max_num_reorder_frames = 0 (`tools/x910-vtdecoder/SpsRewrite.h`, host test sps_test.c).
+- Never drain eagerly: a drain loses the references. Idle drain now only after ~1 s without input (preroll/pause); pictures of re-fed units (cookie 0) are not copied.
+- **Test bench without taps**: `rounds/video/web/` (serve.py on the Mac, port 8910, LAN; index.html?f=FILE[&m=file][&managed=1] autoplays muted H.264 fMP4 through MSE or as a plain file and reports frames/dropped every second to report.log); round `rounds/window201.sh` (PAGE1..3). Results r105: MSE 720p30 = 30 fps 0 dropped; MSE 1080p60 = 490 frames 1 dropped.
+- Synthetic taps do not press YouTube's play button in the use configuration (only hover).
+- Sessions were ~105 MiB each at 1080p (3 tabs exhausted the 256 MiB window, later opens failed: bad00007/bad00004). r106: bitstream buffers 2 MiB (4 MiB above 1080p) instead of 6.75, admission check at open (refused -> VideoToolbox falls back to software), 6 sessions.
+- Open: plain-file playback through mediaplaybackd (AVPlayer path) stalled in two runs (session ended by the client after 120 frames / 1 frame) - not understood; 1080p60 file mode drops ~40 % of frames (display side?).
+- helper `ioprop` now prints 1024 chars of text; plug-in logs a summary line every ~2 s to /chosen x910-iris-vt.
+- Round vweb8 (r106 + iris8b): MSE 1080p60, data fetched first = 1194 frames in 20 s, 2 dropped (real time). The stalls of the chunked page were the tablet's Wi-Fi (15 MB in 26 s at one point; 0.35-3 s per MiB): measure the network before blaming the decoder.
+
+**2026-11-11 20:00: the "works 15 s, then white video, page slower and slower, Wi-Fi dies" report (owner, YouTube 720p) was a memory leak in the COMPOSITOR, not the decoder window.** Round vlong1 (`rounds/window202.sh`, one long MSE playback with `mem` every 6 s): backboardd 470 MB -> 4.4 GB in 15 s (wired +4 GB), ~7.6 MB per shown frame up to 512 entries; the decoder's pool grew to ~350 surfaces (videocodecd/WebKit GPU/mediaplaybackd 490 MB each); the DMA window stayed at 44 MB.
+- Cause: `NativeBridgeMetalFrontend.mm` counted every IOSurface it textured in use for the texture's life (`countUse`, backboardd only). Core Animation caches the textures of surfaces it showed, so a video frame's surface was never free for the decoder's pixel buffer pool to recycle: a new surface + import + 2 textures per frame until CA's 512-entry cache. Fix (plug-in **gl62**, base `gl62base`): no countUse for surfaces with 2+ planes (video). Round vlong2: backboardd flat at 610 MB over 128 s, 3820 frames, 0 dropped.
+- This also explains why SOFTWARE-decoded video was "unusable" before: same leak.
+- use28 now = kernel r106 + addon `iris9a` (use recipe on gl62base + vd8 plug-in + helper apps52). gl62 carries the frontend changes gl57-gl61 too (gl61's damage copy-back stays behind NB_PROXY_DAMAGE, off).
+- Build the Metal plug-in: `zsh rounds/tools/build_plugin.sh TAG` (~2 min), then `rounds/inplace_base.py BUNDLE TAGbase`.

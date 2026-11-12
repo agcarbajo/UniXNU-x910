@@ -1,0 +1,204 @@
+"""Observe the sheng-security candidate in QEMU: trust cache runtime, launchd
+exec and code-signing. Read-only (hardware breakpoints, no guest mutation).
+
+Breakpoints are keyed on symbol names so a rebuilt kernel needs no address edits.
+QEMU resources are synthetic and never qualify Samsung hardware.
+"""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from prepare_ramdisk_root_adt import decode
+from make_x910_bootstrap_adt import node
+
+ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--candidate', type=Path, default=ROOT / 'artifacts/xnu-apfs-pmgr-candidate')
+parser.add_argument('--timeout', type=int, default=100)
+# Drop the QEMU vmm-present declaration to approximate the hardware AMFI path.
+parser.add_argument('--no-vmm-present', action='store_true')
+parser.add_argument('--checkpoint', action='store_true', help='Observe the instrumented success gate and final reset request')
+args = parser.parse_args()
+candidate = args.candidate
+out = candidate / ('qemu-exec-trace-novmm' if args.no_vmm_present else 'qemu-exec-trace')
+stage = out / 'esp'
+(stage / 'EFI/BOOT').mkdir(parents=True, exist_ok=True)
+payload = stage / 'EFI/UniXNU'
+payload.mkdir(parents=True, exist_ok=True)
+
+subprocess.run([sys.executable, ROOT / 'sources/UniXNU/scripts/qemu-entry/make-dt.py',
+                '--output', out / 'qemu.adt', '--armvirt', '--platform-compatible', 'xiaomi,sheng',
+                '--armcpu', '--ramdisk', '--trust-cache', '--nvram-proxy',
+                *([] if args.no_vmm_present else ['--qemu-vmm-present']),
+                '--amfi-platform-only', '--crypto-hash-method', 'sha2-384', '--owned-memory-size', '0x20000000'], check=True)
+tree = decode((out / 'qemu.adt').read_bytes())
+def encode(item, parent=None):
+    props, children = item
+    name = dict(props)['name'][:-1].decode()
+    path = '/' if parent is None else parent.rstrip('/') + '/' + name
+    props = [(k, v) for k, v in props if k != 'name']
+    if path == '/chosen':
+        props = [(k, v) for k, v in props if k not in ('dram-base', 'dram-size')]
+        props += [('dram-base', bytes(8)), ('dram-size', bytes(8)), ('darwinboot-owned-dram', (1).to_bytes(8, 'little'))]
+    return node(name, props, [encode(c, path) for c in children])
+(payload / 'kernel.macho.adt').write_bytes(encode(tree))
+
+for src, dst in [(ROOT / 'artifacts/build/UniXNU.efi', stage / 'EFI/BOOT/BOOTAA64.EFI'),
+                 (ROOT / 'artifacts/darwinboot-owned/DarwinBootOwned.efi', payload / 'DarwinBootOwned.efi'),
+                 (candidate / 'kernel.macho', payload / 'kernel.macho'),
+                 (candidate / 'kernel.macho.trustcache', payload / 'kernel.macho.trustcache'),
+                 (candidate / 'restore-apfs.img', payload / 'restore-apfs.img')]:
+    shutil.copyfile(src, dst)
+(payload / 'unixnu.toml').write_text('''version = 1
+[boot]
+timeout = 0
+default = "apfs"
+connect_all = true
+[kits]
+autoload = false
+[[driver]]
+path = "DarwinBootOwned.efi"
+[[entry]]
+id = "apfs"
+title = "QEMU sheng-security XNU/APFS - NOT tablet qualification"
+type = "xnu"
+path = "kernel.macho"
+initrd = "restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0 sheng-pmgr=2"
+''')
+
+names = {p[2]: int(p[0], 16) for line in subprocess.check_output(['llvm-nm-22', '--defined-only', candidate / 'kernel.macho'], text=True).splitlines() if len(p := line.split()) == 3}
+with socket.socket() as reservation:
+    reservation.bind(('127.0.0.1', 0))
+    port = reservation.getsockname()[1]
+
+
+def probe(sym, label, extra_lines=()):
+    body = f'hbreak *{names[sym]:#x}\ncommands\nsilent\necho {label}\\n\n'
+    for line in extra_lines:
+        body += line + '\n'
+    return body + 'continue\nend\n'
+
+
+manifest = json.loads((candidate / 'manifest.json').read_text())
+trap_stop = manifest['gate_success_va'] if args.checkpoint else names['_mach_syscall']
+commands = f'''set pagination off
+set confirm off
+set architecture aarch64
+target remote :{port}
+hbreak *{names['_panic']:#x}
+commands
+silent
+printf "XNU_PANIC pc=%p\\n", $pc
+x/s $x0
+set $chain=$x29
+set $depth=0
+while $chain > 0xfffffff000000000 && $depth < 28
+printf "FRAME %d %p\\n", $depth, *(unsigned long long*)($chain+8)
+set $chain=*(unsigned long long*)$chain
+set $depth=$depth+1
+end
+quit 2
+end
+hbreak *{names['_sheng_pmgr_checkpoint']:#x}
+commands
+silent
+echo PMGR_CHECKPOINT\\n
+x/16gx {names['_sheng_pmgr_observation']:#x}
+continue
+end
+hbreak *{trap_stop:#x}
+commands
+silent
+set $userpc=*(unsigned long long*)($x0+0x108)
+set $saved_cpsr=*(unsigned int*)($x0+0x110)
+printf "USER_MACH_SYSCALL pc=%p cpsr=%x\\n", $userpc, $saved_cpsr
+x/8wx $x0
+x/16gx {names['_sheng_pmgr_observation']:#x}
+if (*(unsigned int*)$x0 == 21 && ($saved_cpsr & 31) == 0 && $userpc > 0 && $userpc < 0x0001000000000000 && *(unsigned long long*){names['_sheng_pmgr_observation']:#x} == 5 && *(unsigned long long*)({names['_sheng_pmgr_observation']:#x}+8) == 0)
+echo PASS: ORIGINAL INIT USERSPACE EXECUTED SVC FROM EL0 WITH PMGR PUBLISHED\\n
+{'set $el0_verified=1' if args.checkpoint else 'quit 0'}
+{'continue' if args.checkpoint else ''}
+end
+quit 3
+end
+{probe('_trust_cache_runtime_init', 'TRUST_CACHE_RUNTIME_INIT')}{probe('_load_static_trust_cache', 'LOAD_STATIC_TRUST_CACHE')}{probe('_query_trust_cache', 'QUERY_TRUST_CACHE', ['printf "  qtc type=%u cdhash=", $w0', 'x/20bx $x1'])}{probe('_vfs_mountroot', 'VFS_MOUNTROOT')}{probe('_load_init_program_at_path', 'INIT_PATH', ['x/s $x2'])}{probe('_exec_mach_imgact', 'EXEC_MACH_IMGACT_ENTER')}continue
+'''
+if args.checkpoint:
+    marker = 'continue\n'
+    at = commands.rfind(marker)
+    commands = commands[:at] + f'''hbreak *{manifest['gate_smc_va']:#x}
+commands
+silent
+printf "GATE_RESET_REQUEST w0=%x\\n", $w0
+if ($el0_verified == 1 && $w0 == 0x84000009)
+echo PASS: EL0 CONDITIONAL RESET REQUEST REACHED\\n
+quit 0
+end
+quit 3
+end
+''' + commands[at:]
+(out / 'observe.gdb').write_text(commands)
+
+with (out / 'qemu.log').open('wb') as log:
+    process = subprocess.Popen(['qemu-system-aarch64', '-machine', 'virt,gic-version=3,virtualization=off,secure=off',
+        '-cpu', 'max', '-m', '2048', '-smp', '1', '-bios', '/usr/share/AAVMF/AAVMF_CODE.fd',
+        '-device', 'ramfb', '-drive', 'format=raw,file=fat:rw:' + str(stage), '-nic', 'none',
+        '-display', 'none', '-serial', 'file:' + str(out / 'serial.log'), '-monitor', 'none', '-no-reboot',
+        '-gdb', f'tcp:127.0.0.1:{port}', '-S'], stdout=log, stderr=subprocess.STDOUT)
+    try:
+        time.sleep(0.5)
+        if process.poll() is not None:
+            raise SystemExit('QEMU failed to start: ' + (out / 'qemu.log').read_text())
+        bounded = False
+        try:
+            result = subprocess.run(['gdb-multiarch', '-batch', '-x', out / 'observe.gdb'], capture_output=True, text=True, timeout=args.timeout)
+            text = result.stdout + result.stderr
+        except subprocess.TimeoutExpired as error:
+            # No panic breakpoint fired within the window: the guest is still
+            # running. Keep the milestones already printed and snapshot below.
+            bounded = True
+            def asstr(v):
+                return v.decode(errors='replace') if isinstance(v, bytes) else (v or '')
+            text = asstr(error.stdout) + asstr(error.stderr)
+        panicked = 'XNU_PANIC' in text
+        if not panicked and 'PASS: ORIGINAL INIT USERSPACE EXECUTED SVC FROM EL0 WITH PMGR PUBLISHED' not in text:
+            # Bounded run finished without a panic breakpoint: snapshot the guest.
+            snap = f'''set pagination off
+set architecture aarch64
+target remote :{port}
+printf "STALL pc=%p lr=%p fp=%p\\n", $pc, $x30, $x29
+set $chain=$x29
+set $depth=0
+while $chain > 0xfffffff000000000 && $depth < 28
+printf "STALL_FRAME %d %p\\n", $depth, *(unsigned long long*)($chain+8)
+set $chain=*(unsigned long long*)$chain
+set $depth=$depth+1
+end
+'''
+            (out / 'stall.gdb').write_text(snap)
+            try:
+                s = subprocess.run(['gdb-multiarch', '-batch', '-x', out / 'stall.gdb'], capture_output=True, text=True, timeout=30)
+                text += s.stdout + s.stderr
+            except subprocess.TimeoutExpired:
+                text += '\nSTALL_SNAPSHOT_TIMEOUT\n'
+        (out / 'gdb.log').write_text(text)
+        milestones = {k: (k in text) for k in ('TRUST_CACHE_RUNTIME_INIT', 'LOAD_STATIC_TRUST_CACHE', 'QUERY_TRUST_CACHE', 'VFS_MOUNTROOT', 'EXEC_MACH_IMGACT_ENTER')}
+        (out / 'result.json').write_text(json.dumps(dict(
+            kernel_sha256=hashlib.sha256((candidate / 'kernel.macho').read_bytes()).hexdigest(),
+            panicked=panicked, bounded_timeout=bounded, milestones=milestones, physical_tablet=False, apple_userland_executed=('PASS: ORIGINAL INIT USERSPACE EXECUTED SVC FROM EL0 WITH PMGR PUBLISHED' in text), no_vmm_present=args.no_vmm_present, sheng_pmgr_mode=2,
+            reset_gate_qualified=('PASS: EL0 CONDITIONAL RESET REQUEST REACHED' in text)), indent=2) + '\n')
+        print(text[-9000:])
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()

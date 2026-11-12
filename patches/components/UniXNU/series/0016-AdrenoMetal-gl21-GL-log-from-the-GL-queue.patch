@@ -1,0 +1,17 @@
+From f666fea6a39ee34d26169c3c08997323045f0616 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 04:13:04 +0100
+Subject: [PATCH 16/17] AdrenoMetal gl21: GL log from the GL queue
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index 69a5e5b..e3fecfd 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit 69a5e5b77515ee1718afe6d7361675eb36dbfb9c
++Subproject commit e3fecfdd96e4cf08bbbd89d63d808d7b86db55f8

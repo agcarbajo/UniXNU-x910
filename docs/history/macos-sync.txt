@@ -1,0 +1,32 @@
+Archivos cambiados o creados en macOS (copiar de vuelta al proyecto de Windows):
+tools/build_ufs_root_candidate.sh        (X910_ROOT/X910_PY/X910_TMPDIR opcionales)
+tools/prepare_source_xnu_test.py         (X910_UNIXNU_UEFI opcional)
+artifacts/.tmp/v45-mac.sh                (nuevo)
+artifacts/.tmp/v45-assembly.log, v45-deploy.log, v45-boot.log (nuevos)
+artifacts/xnu-macos/v45/                 (artefacto CI + prepare.log, nuevo)
+artifacts/xnu-ufs-root-gpu-v45/          (candidato y deploy record, nuevo)
+docs/ufs-ipados-macos.md                 (sección 2026-11-04 macOS y V45)
+docs/macos-sync.txt                      (este archivo)
+artifacts/.tmp/v45.json, v45-return.json, v45-wifi.txt, v45-scan.log, v45-pac-*  (nuevos)
+artifacts/flashes/sm-x910-20261104T232234Z/   (UEFI v27 restaurada sin backup)
+ci-worktree: commit ff2a6d9 (ci/x910-union-dir-only.patch + scripts/ci-source-kernel.py), ya en GitHub
+tools/build_darwinboot_arm64e.py, tools/make_x910_wifi_fw.py, tools/update_x910_esp_file.py, tools/loader-test/ (nuevos)
+artifacts/darwinboot-arm64e/, artifacts/wifi-inputs-pmos/, artifacts/xnu-macos/v47/, artifacts/xnu-ufs-root-gpu-v47/ (nuevos)
+docs/ipados27-x910-plan.md (F0/F1/F2 actualizados)
+ci-worktree: commit 02a9782 (V47), ya en GitHub
+docs/ipados27-x910-plan.md (F4e mount2), config/x910-ufs-root-v54-ipados27-mount2.toml, artifacts/ipados27-logs/mount2/, artifacts/.tmp/mount2-* (nuevos)
+docs/ipados27-x910-plan.md (F5.1a display1), config/x910-ufs-root-v55-ipados27-display1.toml, artifacts/xnu-ipados27-display1/, artifacts/ipados27-logs/display1/ (nuevos)
+docs/ipados27-x910-plan.md (F5.4a gpu1/gpu1b), config/x910-ufs-root-v56/v57 (nuevos), artifacts/ipados27-logs/gpu1, gpu1b
+docs/ipados27-x910-plan.md (F5.2a touch1), config/x910-ufs-root-v58-ipados27-touch1.toml, artifacts/ipados27-logs/touch1 (nuevos)
+tools/x910_log27_export.py (nuevo); docs F5.4b; config v59-v61; artifacts/ipados27-logs/metal1*
+docs F5.5 smp1, config v62-v64, tools/run_x910_timed_boot27.py (espera ping+300), artifacts/ipados27-logs/diag2*, smp1
+docs F6.1 perf1, config v65, artifacts/ipados27-logs/perf1
+docs F6.2/F6.3, config v66-v68 (v68 instalado en la ESP), artifacts/ipados27-logs/dpu1, dpu2
+2026-11-05 wifi1: perfil X910 27 commit wifi1 (Ath12kWifi vendorizado, WiFi en el archivo de display, WifiFirmware board.bin/regdb, parches launchd/asociación), scripts/build-wifi-userspace.py X910, firmware/wcn7850/manifest.json; x910-payload/make-x910-wifi-addon27.py; tools/x910_log27_pull.py (nuevo); config v69 wifi1, v70 dpu3; artifacts/xnu-ipados27-x910-wifi1/, artifacts/ipados27-logs/wifi1/; sources/ubuntu-x910-ref/ (copia solo lectura del port Ubuntu del propietario).
+2026-11-05 perf2/dpu3/dpu4/wifi2/batt1: perfil X910 27 commits f87db75, b9a8643, a81b6e1, cb55507 (wlan en DTS, sheng a7f15a5), 9111c68 (X910Battery.cpp); x910-payload/make-x910-wifi-addon27.py (entorno de iconservicesagent), x910-payload/wifi2, r3k, r4k; config v71 perf2, v72 wifi2, v73 batt1 (instalado); artifacts/xnu-ipados27-x910-{perf2,dpu3,wifi2,batt1}/, artifacts/ipados27-logs/{perf2r,wifi2}/; docs F7.2-F8.1.
+2026-11-05 batt2/dpu5: perfil commits fe0f886, dpu5; config v74, v75; artifacts/xnu-ipados27-x910-batt2, artifacts/ipados27-logs/{batt1,batt2}; docs F8.1-F8.3.
+2026-11-05 dpu6/use2: perfil commit dpu6; config v76 use2 (instalado en la ESP); artifacts/xnu-ipados27-x910-{dpu5,dpu6,use2}, artifacts/ipados27-logs/{dpu5,dpu6}; docs F8.3-F8.5.
+2026-11-05 audio1/adsp1/adsp2: perfil commit 75287d9; x910-payload/squash-mdt.py; config v77, v78; artifacts/xnu-ipados27-x910-{use2,adsp1,adsp2}, artifacts/ipados27-logs/{use2,adsp1}; docs F8.5-F9.2.
+2026-11-05 adsp3-adsp6: perfil commits ce12601, adsp4, adsp5, adsp6; config v79, v80; artifacts/xnu-ipados27-x910-adsp{3,4,5}, artifacts/ipados27-logs/adsp{2,3,4,5}; docs F9.2.
+2026-11-05 apps1: docs/perf-ideas-hackios-snapintosh.md (nuevo), tools/remove_x910_esp_file.py (nuevo), config v81; perfil commit apps1 (parche zzzzzzzz-x910-apps-union, tools/x910-helper).
+2026-11-05 22:00 srgb1: ADT sRGB instalado; apps1 bloqueada por limite 64 MiB del addon; RE SpringBoardHome en artifacts/re-springboardhome-24A446; kernels r13 (apps), r14 (adsp7), r15 (adsp7+dsi1+ddr1) en x910-payload/r1x-kernel.macho; menus v81 apps1, v82 ddr1, v83 use3.

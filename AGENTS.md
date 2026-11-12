@@ -1,6 +1,6 @@
 # X910 iPadOS 27 integration
 
-Read README.md, porting.toml, and ../docs/ipados27-progress.md before changes.
+Read README.md, porting.toml, and docs/history/ipados27-progress.md before changes.
 Keep this profile and all generated outputs separate from ci-worktree and the
 installed iPadOS 17 configuration. Root agent coordinates tablet access.
 

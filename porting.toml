@@ -1,0 +1,35 @@
+schema_version = 1
+
+[device]
+name = "x910"
+soc = "SM8550"
+os_profile = "ipados-27.0.1-24A446"
+summary = "Samsung Galaxy Tab S9 Ultra SM-X910 device support and experimental iPadOS bring-up."
+
+[[area]]
+id = "boot"
+status = "in_progress"
+paths = ["board.toml", "dts/**", "uefi/**", "loader/**", "patches/xnu-12377/**"]
+findings = ["Hardware reaches the iPadOS home screen; see dated hardware reports for the precise build and test conditions."]
+criteria = ["Reproduce the source build and boot on the device from documented inputs."]
+
+[[area]]
+id = "storage"
+status = "in_progress"
+paths = ["drivers/ShengUfs/**", "drivers/RamBlock/**", "storage/**"]
+findings = ["X910 UFS root and persistent Data were exercised on hardware."]
+criteria = ["Validate recovery and data integrity across upgrades."]
+
+[[area]]
+id = "peripherals"
+status = "in_progress"
+paths = ["package/**", "display/**", "drivers/Ath12kWifi/**"]
+findings = ["Display, touch, Wi-Fi, GPU, audio and battery have hardware observations; functionality and regressions vary by build."]
+criteria = ["Qualify Bluetooth, cameras, S Pen and power management; document repeatable subsystem tests."]
+
+[[area]]
+id = "video"
+status = "in_progress"
+paths = ["package/X910Iris.cpp", "tools/x910-vtdecoder/**", "rounds/video/**"]
+findings = ["Experimental Iris H.264 decoding was observed on hardware; see video notes for limitations."]
+criteria = ["Expand codec coverage and verify stability."]

@@ -1,0 +1,11 @@
+# x910-bt-rotation-research
+
+> Feasibility of Bluetooth and auto-rotation on the X910 iPadOS 27 port (research 2026-11-07/08), where the facts live
+
+- Auto-rotation: facts in `~/x910-build/27/x910-payload/rounds/autorotate/FACTS.md`. LSM6DSO sits behind the ADSP sensor PD (no AP bus). Needs a kernel FastRPC (GLINK `fastrpcglink-apps-dsp`, INIT_ATTACH_SNS PD 2, SMMU streams 0x1003+), a HexagonFS file server (sensor JSON/registry from the Ubuntu `ubuntu-gts9u-hardware_1.4.0-4_arm64.deb` on DISCO LOCAL) and a QMI 0x190 SSC client. iPadOS: locationd matches HID (0xff00,3) accel (+gyro) → CoreMotion → backboardd; fallback = helper BKSHIDServicesSetDeviceOrientationForAutomation (helper's holdOrientation must stop). Estimate 3-5 weeks.
+- Bluetooth: WCN7850 over GENI UART QUP SE14 (0x898000, GPIO76-79, BT_EN GPIO81), firmware qca/hmtbtfw20.tlv + Samsung hmtnv20.b21 (generic .bin rejected), works on Ubuntu with hci_qca. iPadOS bluetoothd/BlueTool only accept BCM/Apple chip types and send Broadcom vendor commands; transport chosen by ADT `bluetooth` node transport-encoding or boot-arg bt-transport-override, UART at /dev/uart.bluetooth. String dumps in `rounds/bt/`. Estimate: raw HCI 1-2 weeks; usable from Settings 1-3 months, high risk.
+
+**Why:** owner asked for auto-rotation and BT after performance (2026-11-08); both were reported to them as long projects.
+**How to apply:** do not restart this research; start from these files. Related: [x910-overnight-goal](x910-overnight-goal.md), [x910-perf-20261108](x910-perf-20261108.md).
+
+- 2026-11-08 evening: kernel r59 (commit b24f5ee in UniXNU-x910-ipados27) adds package/X910Bluetooth.cpp (x910-bt=1/2: QUP2 SE6 UART 115200, RCG 7.3728 MHz, pins 76-79 func 1, BT_EN 81, EDL version + Read Local Version, row [bt]) and package/X910FastRpc.cpp (x910-fastrpc=1/2: channel fastrpcglink-apps-dsp, SMMU bypass 0x1003/0x1083/0x1063, buffer at X910UfsDma+0x22000 (56 KiB free), INIT_ATTACH sensors PD, row [fastrpc]); rows need log-audio=1. Test menu v157 + rounds/window81.sh (queued after window80). Plan and next steps: rounds/autorotate/PLAN.md; hexagonrpc source in rounds/autorotate/hexagonrpc; BT firmware in x910-payload/bt-fw, HexagonFS tree in x910-payload/sensors-hexfs.

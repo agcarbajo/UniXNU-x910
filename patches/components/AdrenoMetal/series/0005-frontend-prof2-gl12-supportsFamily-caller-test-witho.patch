@@ -1,0 +1,115 @@
+From 8d2f1e278934af866302541cf521f161e6b6b2e3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 23:11:26 +0100
+Subject: [PATCH 05/13] frontend prof2/gl12: supportsFamily: caller test
+ without dladdr; GL problems.log; patch 0031 reads air.mad
+
+familyForCaller did a dladdr per supportsFamily: query; QuartzCore asks on every layer it prepares (also through
+MTLPixelFormatGetInfoForDevice) and dyld's symbol search was ~9% of the render server's compositing thread (glp3 stackshots).
+RenderBox's __TEXT range is now found once and compared with the return address.
+A process that made GL shaders appends its first 300 problem notes to <cache>/glesir/problems.log (glp4: Geometry Dash's
+pipelines were refused for air.mad.v4f32).
+Patch 0031 also reads air.mad (the GL code generator's multiply-add) as fma: on the host every matching GL vertex/fragment pair,
+Geometry Dash's included, now compiles to SPIR-V.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm                  | 40 +++++++++++++++++--
+ .../0031-opengl-es-glsl-air-modules.patch     | 12 ++++++
+ 2 files changed, 48 insertions(+), 4 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 822e42a..8e6dd3f 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -29,6 +29,7 @@
+ #include <sys/mman.h>
+ #include <CommonCrypto/CommonDigest.h>
+ #include <dlfcn.h>
++#include <ptrauth.h>
+ #include <mach-o/dyld.h>
+ #include <mach-o/getsect.h>
+ #include <mach-o/loader.h>
+@@ -501,8 +502,19 @@ static bool harmlessProblem(NSString *what) {
+   if([what hasPrefix:prefix])return true;
+  return false;
+ }
++// gl12: a GL process's problems (pipeline and texture refusals that leave Geometry Dash black) go to <cache>/glesir/problems.log as well,
++// the first 300, once the process has made a GL shader (newFunctionWithGLESIR: sets the path); the helper fetches it.
++static std::atomic<const char *> gGLProblemsPath{nullptr};
++static void noteGLProblem(NSString *what) {
++ const char *path=gGLProblemsPath.load();
++ if(!path)return;
++ static std::atomic<unsigned> written{0};
++ if(written++>=300)return;
++ if(FILE *f=fopen(path,"a")){fprintf(f,"%s\n",what.UTF8String?:"?");fclose(f);}
++}
+ static void noteProblem(NSString *what) {
+  gProblems++;
++ noteGLProblem(what);
+  if(tQuietProblems)return;
+  std::lock_guard<std::mutex> lock(gProblemLock);
+  // The client's line shows its latest real problem (a later failure is what ends a process; the first one was often a harmless note).
+@@ -4235,6 +4247,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+   NSString *dir=[@(gCachePath.c_str()) stringByAppendingPathComponent:@"glesir"];
+   [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+   base=[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%016llx-t%lu",(unsigned long long)hash,(unsigned long)type]];
++  if(!gGLProblemsPath.load())gGLProblemsPath.store(strdup([dir stringByAppendingPathComponent:@"problems.log"].fileSystemRepresentation));
+   [[NSData dataWithBytes:ir length:(NSUInteger)length+4] writeToFile:[base stringByAppendingString:@".glir"] atomically:NO];
+   if([inputs isKindOfClass:[NSData class]])[(NSData *)inputs writeToFile:[base stringByAppendingString:@".inputs"] atomically:NO];
+  }
+@@ -4629,11 +4642,30 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
+ static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
+ static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
+- if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
+-  Dl_info caller;
+-  if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
++// prof2: the caller test was a dladdr per call, and QuartzCore asks supportsFamily: on every layer it prepares (directly and through
++// MTLPixelFormatGetInfoForDevice): dyld's symbol search was ~9% of the render server's compositing thread. RenderBox's __TEXT range is
++// found once (again whenever the image count changes) and the return address compared with it.
++static std::atomic<uintptr_t> gRenderBoxStart{0},gRenderBoxEnd{0};
++static std::atomic<uint32_t> gRenderBoxScanned{0};
++static bool calledFromRenderBox(const void *returnAddress) {
++ const uint32_t images=_dyld_image_count();
++ if(images!=gRenderBoxScanned.load(std::memory_order_relaxed)) {
++  for(uint32_t i=0;i<images;i++) {
++   const char *name=_dyld_get_image_name(i);
++   if(!name || !strstr(name,"/RenderBox.framework/"))continue;
++   unsigned long size=0;
++   if(const uint8_t *text=getsegmentdata(reinterpret_cast<const struct mach_header_64 *>(_dyld_get_image_header(i)),"__TEXT",&size)) {
++    gRenderBoxStart=(uintptr_t)text;gRenderBoxEnd=(uintptr_t)text+size;
++   }
++   break;
++  }
++  gRenderBoxScanned=images;
+  }
++ const uintptr_t at=(uintptr_t)ptrauth_strip(returnAddress,ptrauth_key_return_address);
++ return gRenderBoxStart && at>=gRenderBoxStart && at<gRenderBoxEnd;
++}
++static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
++ if(family>=1003 && family<2000 && calledFromRenderBox(__builtin_return_address(0)))return NO;   // MTLGPUFamilyApple3 and up
+  return gFamilyAnswer(self,_cmd,family);
+ }
+ static void installAnswers(Class cls) {
+diff --git a/bridge/patches/0031-opengl-es-glsl-air-modules.patch b/bridge/patches/0031-opengl-es-glsl-air-modules.patch
+index 6dfaded..06b0318 100644
+--- a/bridge/patches/0031-opengl-es-glsl-air-modules.patch
++++ b/bridge/patches/0031-opengl-es-glsl-air-modules.patch
+@@ -29,3 +29,15 @@ diff --git a/crates/metal2vulkan-air/src/abi/module.rs b/crates/metal2vulkan-air
+              _ => return Err(site.err(AbiError::UnknownKey, key)),
+          };
+          if slot.replace(value).is_some() {
++diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
++--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
+++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
++@@ -288,6 +288,8 @@
++         ("fmod", F(M::Fmod), Same(2)),
++         ("atan2", F(M::Atan2), Same(2)),
++         ("fma", F(M::Fma), Same(3)),
+++        // OpenGL (ES) shaders (libGLVMPlugin's AIR) spell the multiply-add `air.mad`.
+++        ("mad", F(M::Fma), Same(3)),
++         ("mix", F(M::Mix), Same(3)),
++         ("clamp", F(M::Clamp), Same(3)),
++         ("fmin3", F(M::FMin3), Same(3)),

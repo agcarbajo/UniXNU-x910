@@ -1,0 +1,43 @@
+version = 1
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "vm-control"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - XNU VM / serial / early log comparison"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "fv:1B64AF87-8415-4B57-9B16-680D70913B9F"
+[[entry]]
+id = "vm-control"
+title = "1. Control - Virtual memory (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-vm-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "serial"
+title = "2. Serial init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-serial-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "kprintf"
+title = "3. Early log init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-kprintf-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

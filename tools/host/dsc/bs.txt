@@ -1,0 +1,80 @@
+19f47c380: cbz	x8, #1216   -> 19f47c840
+19f47c384: mov	x22, x20
+19f47c388: adrp	x8, #1318862848   page 1ede40000
+19f47c38c: ldrsw	x8, [x8, #516]
+19f47c390: ldr	x0, [x23, x8]
+19f47c394: bl	#349868   -> 19f4d1a40
+19f47c398: mov	x0, x23
+19f47c39c: bl	#343236   -> 19f4d0060
+19f47c3a0: mov	x29, x29
+19f47c3a4: bl	#8767300   -> 19fcd8ae8
+19f47c3a8: adrp	x8, #1277071360   page 1eb665000
+19f47c3ac: ldr	x8, [x8, #696]
+19f47c3b0: ldrsw	x8, [x8]
+19f47c3b4: ldr	x8, [x23, x8]
+19f47c3b8: bl	#8767220   -> 19fcd8aac
+19f47c3bc: mov	x27, x0
+19f47c3c0: adrp	x8, #1318862848   page 1ede40000
+19f47c3c4: ldrsw	x8, [x8, #532]
+19f47c3c8: ldr	x8, [x23, x8]
+19f47c3cc: bl	#8767200   -> 19fcd8aac
+19f47c3d0: str	x0, [sp, #40]
+19f47c3d4: ldrsw	x8, [x19, #528]
+19f47c3d8: ldr	x0, [x23, x8]
+19f47c3dc: bl	#8767004   -> 19fcd89f8
+19f47c3e0: mov	x21, x0
+19f47c3e4: adrp	x20, #1318862848   page 1ede40000
+19f47c3e8: ldrsw	x8, [x20, #524]
+19f47c3ec: ldr	x8, [x23, x8]
+19f47c3f0: bl	#8767164   -> 19fcd8aac
+19f47c3f4: str	x0, [sp, #32]
+19f47c3f8: cbz	x21, #108   -> 19f47c464
+19f47c3fc: mov	x28, x0
+19f47c400: adrp	x8, #1318862848   page 1ede40000
+19f47c404: ldrsw	x8, [x8, #520]
+19f47c408: ldr	w26, [x23, x8]
+19f47c40c: adrp	x8, #1276833792   page 1eb62b000
+19f47c410: ldr	x8, [x8, #3448]
+19f47c414: str	x8, [sp, #184]
+19f47c418: adrp	x8, #258048   page 19f4bb000
+19f47c41c: ldr	d0, [x8, #1704]
+19f47c420: str	d0, [sp, #192]
+19f47c424: adrp	x8, #4096   page 19f47d000
+19f47c428: add	x8, x8, #1328
+19f47c42c: adrp	x9, #1214529536   page 1e7ac0000
+19f47c430: add	x9, x9, #1072
+19f47c434: stp	x8, x9, [sp, #200]
+19f47c438: add	x24, sp, #184
+19f47c43c: add	x8, x24, #40
+19f47c440: str	x8, [sp, #24]
+19f47c444: bl	#8766972   -> 19fcd8a40
+19f47c448: str	x0, [sp, #224]
+19f47c44c: add	x8, x24, #32
+19f47c450: str	x8, [sp, #16]
+19f47c454: bl	#8767040   -> 19fcd8a94
+19f47c458: str	x0, [sp, #216]
+19f47c45c: str	w26, [sp, #232]
+19f47c460: b	#8   -> 19f47c468
+19f47c464: mov	x24, #0
+19f47c468: mov	x0, x24
+19f47c46c: bl	#8766860   -> 19fcd89f8
+19f47c470: mov	x24, x0
+19f47c474: adrp	x26, #1277071360   page 1eb665000
+19f47c478: ldr	x26, [x26, #704]
+19f47c47c: ldrsw	x8, [x26]
+19f47c480: ldr	x0, [x23, x8]
+19f47c484: cbz	x0, #44   -> 19f47c4b0
+19f47c488: cbz	x24, #72   -> 19f47c4d0
+19f47c48c: cbz	w25, #96   -> 19f47c4ec
+19f47c490: mov	x1, x27
+19f47c494: bl	#253864   -> 19f4ba43c
+19f47c498: mov	x25, x0
+19f47c49c: ldr	x8, [x24, #16]
+19f47c4a0: mov	x0, x24
+19f47c4a4: mov	x1, x25
+19f47c4a8: blr	x8
+19f47c4ac: b	#476   -> 19f47c688
+19f47c4b0: cbz	x24, #476   -> 19f47c68c
+19f47c4b4: cbz	w25, #104   -> 19f47c51c
+19f47c4b8: ldr	x8, [x24, #16]
+19f47c4bc: adrp	x1, #1276837888   page 1eb62c000

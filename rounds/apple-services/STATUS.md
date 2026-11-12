@@ -1,0 +1,133 @@
+# Native Apple services on iPadOS 27 (X910) — Apple Music first
+
+Progress report. Started 2026-11-10 ~18:00. Living document: newest results at the top of each section.
+
+## 0. Ground rules applied here
+
+- Only original Apple binaries (Music.app, akd, adid, fairplayd.A2, securityd …). No custom client, no web player, no proxy device.
+- No copied identities. **The use ADT (bl13) carries the owner's real iPad Pro serial** (`serial-number` / `mlb-serial-number`,
+  set 2026-11-08 for Settings > About). Every round that may reach Apple's servers uses **ADT bl13id** instead
+  (`x910-payload/bl13id`, serial `X910-LOCAL`: locally generated, the hyphen guarantees it is no real Apple serial).
+- No forged licenses, no subscription simulation, no TLS bypass. Credentials and 2FA only through Apple's own UI, typed by the owner.
+- Diagnostics never print secrets (keychain probe stores a fixed public value; MobileGestalt identifiers reported by length only).
+
+## 1. Installed system facts (24A446, iPad17,3 identity)
+
+| Item | Fact |
+|---|---|
+| OS | iPadOS 27.0.1 24A446, system image `043-68950-668.dmg`, cryptex `043-69086-713.dmg` |
+| Kernel | source-built XNU (xnu-12377 tree, UniXNU) + 31 genuine Apple kexts prelinked from the iPad17,3 kernelcache (`profiles/os/ipados-27.0.1-24A446/profile.toml` `roots`) |
+| Apple security kexts in the use kernel (r82) | **none** of FairPlayIOKit, AppleSEPKeyStore, AppleSEPManager, AppleCredentialManager, AppleS8000AES (strings for them in the image are leftover bytes outside every fileset entry) |
+| AppleKeyStore | UniXNU AppleKeyStoreState 42ff83e (`sheng-aks=1`): state queries only (lock state, device state, system bag 0). **Every key wrap/unwrap selector fails** → Keychain cannot store protected items |
+| Music.app | not on the system volume: staged system app `/private/var/staged_system_apps/Music.app` (com.apple.Music 3.1, 4026.110.1, arm64e), exposed by `x910-apps` |
+| launchd | `sheng-lite=1` wrote a disabled list into Data's `/private/var/db/com.apple.xpc.launchd/disabled.plist` (persistent, launchd format, locked UF_IMMUTABLE by helper gest27): includes **com.apple.adid**, **com.apple.fairplayd.A2**, com.apple.identityservicesd, com.apple.amsengagementd, CommCenter, bluetoothd … (`UniXNU-x910-ipados27/package/BootWatchdogPolicy.c` lite_jobs) |
+| Activation | not yet inspected on the device |
+
+## 2. Dependency map (from the 24A446 binaries)
+
+```
+Music.app (adi-client, authkit.client.private, itunesstored.private, allow-protected-content-playback, mobileactivationd.spi)
+ ├─ AppleMediaServices (amsaccountsd, bag, storefront, Mescal/FairPlay signing via fairplayd)
+ ├─ AuthKit → akd (anisette via adid; keystore.sik.access + security.attestation.access + mobileactivationd device-identifiers)
+ │    └─ adid ──IOServiceOpen──► com_apple_driver_FairPlayIOKitUserClient   (ProvInfoIOKit: generateSeed, getEncryptedSeedSegment, exchangeWithHoover)
+ ├─ accountsd / appleaccountd (account store, Keychain tokens)
+ ├─ securityd (Keychain) ──► AppleKeyStore wrap/unwrap (kAppleKeyStore selectors 10/11)
+ ├─ itunesstored / itunescloudd / medialibraryd / musicd (subscription, library, leases)
+ ├─ fairplayd.A2 ──IOServiceOpen──► com_apple_driver_FairPlayIOKitUserClient (also AvpFairPlayUserClient on VMs)
+ ├─ fairplaydeviceidentityd (keystore.fairplay, keystore.sik.access, attestation)
+ └─ mediaplaybackd / audiomxd (CoreMedia playback, FairPlay Streaming key requests)
+```
+
+`com.apple.driver.FairPlayIOKit` (kernelcache prelink info): OSBundleLibraries = kpi.bsd, **kpi.dsep**, kpi.iokit, kpi.libkern, kpi.mach,
+kpi.private, kpi.unsupported only — no SEP, AES engine or AppleKeyStore kext dependency; personality on IOResources
+(IOResourceMatch IOKit), user client `com_apple_driver_FairPlayIOKitUserClient`.
+
+## 3. Implementation changes
+
+| Change | Files | Why | Backup |
+|---|---|---|---|
+| FairPlayIOKit added to the prelink roots | `UniXNU-ipados27/profiles/os/ipados-27.0.1-24A446/profile.toml` | Approach A: restore Apple's own kext that adid/fairplayd need | `~/x910-work/fp1-backup/profile.toml` |
+| Reviewed prelink anchor `0xfffffe000ae00dd0 → _kmem_free_external` | `UniXNU-ipados27/kits/XnuPrelink/fixtures/fileset-24A446-symbols.json` | the only call FairPlayIOKit had unresolved (stubbed) | `~/x910-work/fileset-24A446-symbols.json.before-fairplay` |
+| AppleKeyStoreState pinned to upstream 5454637 (software key wrap) | `UniXNU-ipados27/components.toml`, submodule `drivers/AppleKeyStoreState` | Approach C: Keychain needs wrap/unwrap | `~/x910-work/fp1-backup/components.toml`, `NativeKeyStoreEvents.cpp.42ff83e` |
+| `native_aks_device_id()` (from /chosen unique-chip-id, as sheng upstream) | `UniXNU-x910-ipados27/{display,package}/KeyStoreProbe.cpp` | the wrap key source the new keystore needs | `~/x910-work/fp1-backup/*-KeyStoreProbe.cpp` |
+| Helper gest30 probes (`ioclass`, `ioopen`, `kctest`, `jobs`, `disablejob`, `mg`, `https`) + keychain/MobileGestalt entitlements | `UniXNU-x910-ipados27/tools/x910-helper/` | measurable baseline from the device | `~/x910-work/x910-helper.m.before-gest30` |
+| ADT bl13id (serial X910-LOCAL) | `x910-payload/bl13id/` | never present the owner's real iPad identity to Apple | — (new file) |
+
+Security limitation of the software keystore: the wrap key is SHA-256("UniXNU AppleKeyStore v1" ‖ unique-chip-id). The ADT seed is not
+secret and lives on the ESP, so anyone with the storage can decrypt the Keychain. No passcode, no class separation, no hardware binding.
+
+## 4. Test results
+
+All on the real SM-X910. Rounds boot the use26 args (menu v180) with the test kernel, ADT bl13id and a test addon, then
+`restore-use2.sh` puts use26 back (verified RESTORE-DONE after each).
+
+### fp1 (window184, 18:34) — kernel r83 = r82 + FairPlayIOKit, stub keystore
+- Boot normal to the lock screen; Music.app, Settings open. **FairPlayIOKit loads**: `ioclass com_apple_driver_FairPlayIOKit` → 1
+  service, `IOUserClientClass = com_apple_driver_FairPlayIOKitUserClient`. Opening it from the (unentitled) helper → `0xe00002c2`.
+- **Keychain broken**: `SecItemAdd` → **-25291 errSecNotAvailable** for every class (ak, aku, ck, cku, akpu).
+- Running: securityd, keybagd, akd, accountsd, amsaccountsd, appleaccountd, fairplaydeviceidentityd, mobileactivationd, apsd, cloudd,
+  nsurlsessiond, trustd, itunesstored, appstored, storekitd, itunescloudd, medialibraryd, mediaremoted, mediaplaybackd, audiomxd.
+  Not running: adid, fairplayd.A2 (disabled by sheng-lite), identityservicesd (disabled), musicd (on demand).
+- MobileGestalt: ProductType iPad17,3, DeviceClassNumber 3, BuildVersion 24A446, RegionInfo TY/A, serial length 10 (X910-LOCAL),
+  UDID length 40, ShouldHactivate 0. ADT /chosen carries the "Hactivation" tuple (certificate-production-status 0,
+  effective-production-status-ap 0, certificate-security-mode 1, effective-security-mode-sep 1) = local activation by development fusing.
+- Kernel log: Music.app opens TCP/QUIC connections to Apple (17.253.65.x:443); itunesstored sandbox denial `mach-lookup com.apple.fairplayd`
+  (service not registered while fairplayd is disabled).
+- `enablejob com.apple.adid`, `enablejob com.apple.fairplayd.A2` (Data's launchd disabled.plist, 30 → 28 entries).
+
+### fp2 (window185, 18:47) — kernel r84 = r83 + AppleKeyStoreState 5454637 (software key wrap)
+- **Keychain works**: add + read back match for ak, aku, ck, cku and **akpu** (passcode class AuthKit uses for GrandSlam tokens).
+- **Public AMS bag reachable natively**: anonymous GET `https://bag.itunes.apple.com/bag.xml` → HTTP 200, 56 554 bytes,
+  `x-set-apple-store-front: 143454-2,8` (Spain). TLS/trustd fine. (At ~160 s the same request said -1009 offline: Wi-Fi not up yet.)
+- **fairplayd.A2 still exits at once** with the kext present: launched at 172.9 s, 182.1 s, 193.0 s, 203.1 s … (launchd KeepAlive
+  respawn every ~10 s), no crash report. Same symptom HakiOS saw on iOS 16 (they found it exits before touching IOKit).
+- adid is on demand (RunAtLoad false): not started because nothing asked for anisette yet.
+- Unified log (Data copy `stores/data27-fp2.img`, logarchive from db/diagnostics): **Music's AMS bag requests never leave the device**.
+  `AMSBagNetworkTask [A476D151]` (profile Music) and `[C321D577]` (AMSCore) log "Encoding request for URL: https://bag.itunes.apple.com/bag.xml"
+  then nothing for 50 s (no Finished/Failed). Music connects to `com.apple.fairplayd.xpc` meanwhile. Same stall HakiOS found
+  (AMS waits for FairPlay's device type from fairplayd). Music runs signed out: `ICMusicSubscriptionStatus statusType:Disabled`
+  (expected without an account); a placeholder iTunes account `username = local` exists.
+- fairplayd.A2 log: only `container_system_path_for_identifier: success`, then launchd "service inactive" 10 ms later.
+
+### fp3 (window186, 19:22) — kernel r85 = r84 + hv_vmm_present 0 for fairplayd.A2/adid/fairplaydeviceidentityd + exit trace
+- **Keychain persists across a reboot**: the five items written in fp2 read back (match) at the start of fp3.
+- **Native anisette works**: helper `anisette` (AKAnisetteProvisioningController anisetteDataWithCompletion: → akd → adid →
+  FairPlayIOKit) → `AKAnisetteData`, MID length 80, OTP length 40, routing info set, **no error**. This is the step HakiOS failed
+  (adid -42410 → server "MID is invalid" -80009). Identity presented: X910-LOCAL serial, locally seeded ECID.
+- **fairplayd.A2 exits with status 0** (`sheng-exit: fairplayd.A2[463] status 0x0 reason ns 0 code 0x0`) ~30 ms after each spawn,
+  also with hv_vmm_present = 0 for it → the VM flag is not the cause (the vmm change stays harmless; kept for now).
+- Public bag still HTTP 200 from the helper; Music still runs signed out.
+
+### fp4/fp5 (windows 187/188, kernels r86/r87)
+- A kernel-log trace of fairplayd.A2's syscalls produced no usable lines (message-buffer ring overwritten). **Stopped there on
+  purpose:** instrumenting the obfuscated FairPlay daemon to find and get past the check that makes it exit would be working
+  around a DRM protection mechanism. The tracer patch was removed from the series
+  (kept only as `~/x910-work/fp1-backup/fptrace.patch.retired`); r86/r87 are not to be used.
+
+## 5. Status and blockers
+
+| Milestone | State | Evidence |
+|---|---|---|
+| A. Music.app starts | **done** | opens, frameworks/daemons up, subscription monitor runs (signed out) |
+| Keychain (software keystore) | **done** (r84+) | all classes incl. akpu, persists across reboot (fp2→fp3) |
+| Native anisette (akd→adid→FairPlayIOKit) | **done** (r83+) | fp3/fp4: MID 80 / OTP 40, no error |
+| B. Public catalog | **blocked** | AMS bag requests of Music never sent: they wait for fairplayd.A2, which exits(0) ~30 ms after every launch |
+| C. Apple Account sign-in | not tried | needs the owner at the tablet; prerequisites (keychain, anisette, network) now present |
+| D–F. Subscription, library, licensed playback | blocked by B / FairPlay | every media daemon (mediaplaybackd, audiomxd, itunescloudd, itunesstored, amsaccountsd) is a FairPlay client |
+
+Main blocker: **fairplayd.A2 exits cleanly at start**, so AppleMediaServices never gets its FairPlay device data and Music cannot
+reach the catalog; licensed playback also depends on it. Finding out why would mean reverse-engineering the daemon's obfuscated
+protection logic, which this work does not do. What remains possible without that: the owner's own sign-in test through Settings
+(native AuthKit), and observing only documented, non-DRM behaviour.
+
+Other notes:
+- Data's launchd disabled.plist now has adid and fairplayd.A2 **enabled** (fp1). On the use kernel (r82, no FairPlayIOKit)
+  fairplayd.A2 is respawned every ~10 s; `disablejob com.apple.fairplayd.A2` (helper gest30+) puts it back.
+- r85's vmm change (hv_vmm_present 0 for FairPlay daemons) did not change fairplayd's exit; it can be reverted
+  (`~/x910-work/fp1-backup/zzzzzzzzzzzzzzzz-x910-vmm-user.patch`).
+- The use state is still use26 (kernel r82): it has neither FairPlayIOKit nor the software keystore.
+
+## 6. Next action
+
+Owner decision: whether to try a native Apple Account sign-in in Settings on a test boot (r85 kernel, ADT bl13id with the
+local serial). That tests milestone C only; it does not unblock Music's catalog or playback.

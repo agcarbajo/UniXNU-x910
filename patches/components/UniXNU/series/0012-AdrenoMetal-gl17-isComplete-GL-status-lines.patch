@@ -1,0 +1,17 @@
+From 185ebfa0426344c8da03a7cabc585ba6bfa16982 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 00:40:58 +0100
+Subject: [PATCH 12/17] AdrenoMetal gl17: isComplete, GL status lines
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index 0b3d999..d4de696 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit 0b3d999e4e72dd9fe5ba2747b142227a5cde7093
++Subproject commit d4de6969af60bdbb55f8097990918a94124e7d05

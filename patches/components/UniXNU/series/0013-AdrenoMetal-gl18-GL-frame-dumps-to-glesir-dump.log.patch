@@ -1,0 +1,17 @@
+From 9c28fc4fbd592aa89c21af32048388def9e33575 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 02:35:51 +0100
+Subject: [PATCH 13/17] AdrenoMetal gl18: GL frame dumps to glesir/dump.log
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index d4de696..be8eb05 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit d4de6969af60bdbb55f8097990918a94124e7d05
++Subproject commit be8eb0554b1b8fb00d60af56736f668a119c722a

@@ -1,0 +1,31 @@
+version = 1
+
+[boot]
+timeout = 3
+fallback_timeout = 0
+connect_all = false
+default = "preflight"
+
+[ui]
+title = "Galaxy Tab S9 Ultra - XNU hardware preflight"
+console = "auto"
+layout = "landscape"
+logo = false
+
+[[entry]]
+id = "preflight"
+title = "Measure XNU handoff environment (not XNU)"
+type = "efi"
+path = "/EFI/UniXNU/X910/X910KernelPreflight.efi"
+
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"
+
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

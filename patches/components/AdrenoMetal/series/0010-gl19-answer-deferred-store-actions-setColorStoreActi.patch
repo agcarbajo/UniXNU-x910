@@ -1,0 +1,90 @@
+From f2eae01d81fc6868d802095c533fb001ebac7862 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 02:56:04 +0100
+Subject: [PATCH 10/13] gl19: answer deferred store actions
+ (setColorStoreAction:atIndex:, setDepthStoreAction:, setStencilStoreAction:)
+
+OpenGL ES on Metal begins every pass with MTLStoreActionUnknown and settles
+it before the pass ends. The frontend lacked the setters, so the runtime
+kept nothing: Geometry Dash's 2960x1848 frames (GMEM) never reached their
+IOSurface (glp10 dump: target all zero, alpha too, under a clear of
+0,0,0,1). New bridge call nmb_render_set_store_action; a refused action is
+noted (8 at most) and dropped. Store action options are no-ops.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 15 +++++++++++++++
+ bridge/NativeMetalObjects.h  |  2 ++
+ bridge/NativeMetalObjects.rs | 20 ++++++++++++++++++++
+ 3 files changed, 37 insertions(+)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 1f49b86..0815456 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2526,6 +2526,21 @@ - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ }
+ - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
++// gl19: the store actions a pass descriptor left Unknown (OpenGL ES on Metal begins every pass so and decides them before the pass ends;
++// unanswered, the runtime kept nothing and Geometry Dash's frames stayed empty). One the runtime refuses (an action over one the descriptor
++// knew, Unknown itself) is noted and dropped, as plain Metal without its validation layer does; the command buffer goes on.
++- (void)storeAction:(MTLStoreAction)action which:(uint32_t)which index:(NSUInteger)index {
++ ENCODE(static std::atomic<unsigned> told{0};
++        if(!nmb_render_set_store_action(self.handle,which,(uint32_t)index,action) && told++<8)
++         noteProblem([NSString stringWithFormat:@"store action %lu (attachment %u/%lu) dropped: %@",(unsigned long)action,which,(unsigned long)index,lastError()]));
++}
++- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {[self storeAction:action which:0 index:index];}
++- (void)setDepthStoreAction:(MTLStoreAction)action {[self storeAction:action which:1 index:0];}
++- (void)setStencilStoreAction:(MTLStoreAction)action {[self storeAction:action which:2 index:0];}
++// Store action options (custom sample positions) change nothing on these GPUs, as on Apple's.
++- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {(void)options;(void)index;}
++- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {(void)options;}
++- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {(void)options;}
+ - (void)setDepthClipMode:(MTLDepthClipMode)mode {
+  static std::atomic<bool> told{false};
+  if(mode!=MTLDepthClipModeClip && !told.exchange(true))NBLOG(@"native-metal: depth clamp requested; drawn with depth clipping");
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index a5ad387..d21c633 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -321,6 +321,8 @@ bool nmb_render_set_stencil_reference(NmbEncoder *, uint32_t front, uint32_t bac
+ bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
+ bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
+ bool nmb_render_set_line_width(NmbEncoder *, float width);
++// which: 0 color attachment `index`, 1 depth, 2 stencil; a store action the descriptor left Unknown.
++bool nmb_render_set_store_action(NmbEncoder *, uint32_t which, uint32_t index, uint64_t action);
+ bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
+ bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
+ bool nmb_render_draw_indexed(NmbEncoder *, uint64_t primitive, uint32_t count, uint64_t index_type, NmbBuffer *indices, uint64_t offset,
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index ccea667..ef14b27 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -2733,6 +2733,26 @@ pub extern "C" fn nmb_render_set_depth_bias(encoder: *mut NmbEncoder, bias: f32,
+     })
+ }
+ 
++/// `setColorStoreAction:atIndex:` (which 0, the color attachment `index`), `setDepthStoreAction:` (1) and `setStencilStoreAction:` (2):
++/// a store action the pass descriptor left `Unknown`, decided before the encoder ends. OpenGL ES on Metal (AppleMetalGLRenderer) begins
++/// every pass so and settles it here; left `Unknown`, the runtime stores nothing (gl19: Geometry Dash's frames, drawn in GMEM, never
++/// reached their drawable).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_set_store_action(encoder: *mut NmbEncoder, which: u32, index: u32, action: u64) -> bool {
++    guard(false, || {
++        let action = StoreAction::from_raw(action).map_err(e("store action"))?;
++        let r = render(encoder)?;
++        match which {
++            0 => r.set_color_store_action(action, index),
++            1 => r.set_depth_store_action(action),
++            2 => r.set_stencil_store_action(action),
++            _ => return Err("store action attachment".into()),
++        }
++        .map_err(e("store action"))?;
++        Ok(true)
++    })
++}
++
+ /// SPI `setLineWidth:`: the runtime accepts Metal's default width of 1 and refuses any other (Apple's wide-line rule is unmeasured).
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_render_set_line_width(encoder: *mut NmbEncoder, width: f32) -> bool {

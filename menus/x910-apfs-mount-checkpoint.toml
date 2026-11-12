@@ -1,0 +1,46 @@
+version = 1
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "apfs-mount"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - XNU X910 original Apple APFS module load"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "/EFI/UniXNU/X910/DarwinBootOwned.efi"
+[[entry]]
+id = "apfs-mount"
+title = "APFS restore volume mount (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-apfs-mount.macho"
+initrd = "/EFI/UniXNU/X910/restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0"
+[[entry]]
+id = "apfs-load"
+title = "Apple APFS module load (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-apfs-load.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1"
+[[entry]]
+id = "ramdisk-root"
+title = "RAM disk root selected (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ramdisk-root.macho"
+initrd = "/EFI/UniXNU/X910/ramdisk-root-probe.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 rd=md0"
+[[entry]]
+id = "owned"
+title = "XNU 17 - Typed heap boot"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-source-owned.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"

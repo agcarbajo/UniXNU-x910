@@ -1,0 +1,96 @@
+From 084fe0b74db7b73763c3586b08087c119eb7d762 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 19:28:00 +0100
+Subject: [PATCH 02/13] frontend gl7: newFunctionWithGLESIR: and depth render
+ targets without a swizzle
+
+newFunctionWithGLESIR:inputsDescription:functionType: keeps every GL shader in <cache>/glesir (.glir, .inputs, .result) and offers it to
+the translator; on refusal it answers as _MTLDevice did (Core Image's GL programs assert a non-nil function). The blob is Apple's GLIR
+(u32 length, version 3, section sizes, serialized tables), not LLVM bitcode: the translator refuses it (BadMagic) and drawing with GL
+app shaders needs a GLIR compiler.
+AppleMetalGLRenderer's depth renderbuffers (Depth32Float) carry a swizzle and are rendered to; the runtime refuses a swizzle on a written
+texture, so every GL framebuffer with depth was GL_FRAMEBUFFER_UNSUPPORTED (gl7 gltest: rgba8 and drawable complete, +d16/+d24s8 0x8cdd;
+Geometry Dash logged 0x8CDD). Depth and stencil render targets are now made without the swizzle.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 45 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 45 insertions(+)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index becbe96..0ec7354 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1128,6 +1128,15 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+   if((out->options&MTLResourceStorageModeMask)==MTLResourceStorageModeMemoryless)
+    out->options=(out->options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
+  }
++ // gl7: AppleMetalGLRenderer gives its depth renderbuffers (Depth32Float for GL_DEPTH_COMPONENT16/24 and GL_DEPTH24_STENCIL8) a swizzle and
++ // renders to them; the runtime refuses a swizzle on a written texture (SwizzleWithWrites), the renderbuffer had no texture and every GL
++ // framebuffer with depth was GL_FRAMEBUFFER_UNSUPPORTED (Geometry Dash's 0x8CDD). A depth or stencil attachment is rendered to, not
++ // sampled through the swizzle, so it is made without one.
++ if(out->swizzle!=packedSwizzle(MTLTextureSwizzleChannelsDefault) && (out->usage&MTLTextureUsageRenderTarget)) {
++  const MTLPixelFormat f=(MTLPixelFormat)out->format;
++  if(f==MTLPixelFormatDepth16Unorm||f==MTLPixelFormatDepth32Float||f==MTLPixelFormatStencil8||f==MTLPixelFormatDepth32Float_Stencil8||
++     f==MTLPixelFormatX32_Stencil8) out->swizzle=packedSwizzle(MTLTextureSwizzleChannelsDefault);
++ }
+  if(isPvrtc(out->format)) {
+   static std::atomic<bool> told;
+   if(!told.exchange(true)){const char *note="native-metal: PVRTC textures are made RGBA8 and decoded on the CPU\n";(void)!write(2,note,strlen(note));}
+@@ -4001,6 +4010,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+ @protocol NBOriginalStitching
+ - (NSString *)newDagStringWithGraphs:(NSArray<MTLFunctionStitchingGraph *> *)graphs;
+ @end
++static std::string gCachePath;   // the runtime's cache directory (native_bridge_metal_open): GL shaders are kept beside it
+ @interface NBDeviceMethods : NSObject
+ @end
+ @implementation NBDeviceMethods
+@@ -4140,6 +4150,40 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+  const NSUInteger count=d?d.maxCommandBufferCount:0;
+  return count?[(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:count]:[(id<MTLDevice>)self newCommandQueue];
+ }
++// gl5: AppleMetalGLRenderer's app shaders. Its GLIR is a u32 length and LLVM bitcode in the AIR dialect (libGLProgrammability), entry
++// "#main"; _MTLDevice wraps it in a library of type 3 this runtime does not take. Here the bitcode goes to the translator as bare AIR,
++// and every shader is kept in <cache>/glesir as <hash>-t<type>.glir with its vertex input description (.inputs) and the outcome (.result),
++// so the GL extras the translator refuses can be read back.
++- (id<MTLFunction>)newFunctionWithGLESIR:(const void *)ir inputsDescription:(id)inputs functionType:(NSUInteger)type {
++ if(!ir)return nil;
++ const uint32_t length=*static_cast<const uint32_t *>(ir);
++ const uint8_t *bitcode=static_cast<const uint8_t *>(ir)+4;
++ uint64_t hash=1469598103934665603ull;for(uint32_t i=0;i<length;++i){hash^=bitcode[i];hash*=1099511628211ull;}
++ NSString *base=nil;
++ if(!gCachePath.empty()) {
++  NSString *dir=[@(gCachePath.c_str()) stringByAppendingPathComponent:@"glesir"];
++  [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++  base=[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%016llx-t%lu",(unsigned long long)hash,(unsigned long)type]];
++  [[NSData dataWithBytes:ir length:(NSUInteger)length+4] writeToFile:[base stringByAppendingString:@".glir"] atomically:NO];
++  if([inputs isKindOfClass:[NSData class]])[(NSData *)inputs writeToFile:[base stringByAppendingString:@".inputs"] atomically:NO];
++ }
++ NSString *outcome=nil;id<MTLFunction> function=nil;
++ if(NmbLibrary *handle=nmb_library_new(gDevice,bitcode,length,true)) {
++  NBLibrary *library=[NBLibrary new];library.handle=handle;
++  NSArray<NSString *> *names=[(id<MTLLibrary>)library functionNames];
++  NSString *entry=[names containsObject:@"#main"]?@"#main":names.firstObject;
++  NSError *error=nil;
++  function=entry?[(id<MTLLibrary>)library newFunctionWithName:entry constantValues:[MTLFunctionConstantValues new] error:&error]:nil;
++  outcome=function?[NSString stringWithFormat:@"ok %@ of %@",entry,names]:[NSString stringWithFormat:@"no function %@ of %@: %@ / %@",entry,names,error,lastError()];
++ } else outcome=[NSString stringWithFormat:@"library refused: %@",lastError()];
++ if(base)[[outcome stringByAppendingFormat:@" | inputs %@",[inputs class]] writeToFile:[base stringByAppendingString:@".result"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
++ if(function)return function;
++ NBLOG(@"native-metal: GLES IR %016llx type %lu: %@",(unsigned long long)hash,(unsigned long)type,outcome);
++ // As before gl5: _MTLDevice's own function (a library of type 3 this runtime refuses at pipeline time, so nothing draws with it).
++ // Core Image's GL programs assert a non-nil function ("boundFunc != nil" in loadCurrentProgram): nil ended the process.
++ IMP original=class_getMethodImplementation(objc_getClass("_MTLDevice"),_cmd);
++ return original?((id (*)(id,SEL,const void *,id,NSUInteger))original)(self,_cmd,ir,inputs,type):nil;
++}
+ // The GL renderer marks a framebuffer incomplete when its attachments' bits per sample exceed this (_MTLDevice's reads the limits our empty
+ // initLimits leaves 0). Eight colour targets of 128 bits per sample is what the Adreno 740 renders, Apple4's value.
+ - (NSUInteger)maxFramebufferStorageBits {return 512;}
+@@ -4543,6 +4587,7 @@ static void installAnswers(Class cls) {
+ 
+ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
+  if(gDeviceObject)return gDeviceObject;
++ if(cache)gCachePath=cache;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  if(cache && *cache)configureShaderDiskCache(cache);
+  gDevice=nmb_device_open(loader,cache);

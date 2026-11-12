@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Resolve Linux cross tools explicitly; never pretend Xcode is installed."""
+import os
+from pathlib import Path
+import shutil
+import sys
+
+args=sys.argv[1:]; sdk='iphoneos'; find=None; show=None
+while args:
+    item=args.pop(0)
+    if item in ('-sdk','--sdk'):
+        sdk=args.pop(0)
+    elif item in ('-find','--find','-f'):
+        find=args.pop(0)
+    elif item in ('-show-sdk-path','--show-sdk-path'):
+        show='path'
+    elif item in ('-show-sdk-version','--show-sdk-version','-show-sdk-platform-version'):
+        show='version'
+    elif item in ('-show-sdk-platform-path','--show-sdk-platform-path'):
+        show='platform'
+    elif item in ('-verbose','--verbose','-log','-log-path'):
+        continue
+    else:
+        args.insert(0,item); break
+root=Path(os.environ['X910_LINUX_ROOT'])
+if show:
+    values={'path':str(root/'sdk-overlay'),'version':'16.5',
+            'platform':str(root/'Platforms/iPhoneOS.platform')}
+    print(sdk if show=='path' and sdk.startswith('/') else values[show]);sys.exit(0)
+aliases={'clang':'xnu-clang','clang++':'xnu-clang++','cc':'xnu-clang',
+         'ld':'ld64.lld-22','libtool':'llvm-libtool-darwin-22','nm':'llvm-nm-22',
+         'strip':'llvm-strip-22','lipo':'llvm-lipo-22','otool':'llvm-otool-22',
+         'dsymutil':'dsymutil-22','python3':'python3.12'}
+if find:
+    path=shutil.which(aliases.get(find,find))
+    if not path: sys.exit(1)
+    print(path);sys.exit(0)
+if not args: sys.exit(1)
+args[0]=aliases.get(args[0],args[0])
+os.execvp(args[0],args)

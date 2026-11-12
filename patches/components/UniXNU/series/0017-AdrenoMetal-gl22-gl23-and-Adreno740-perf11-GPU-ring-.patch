@@ -1,0 +1,26 @@
+From 55930d7aa99bcdf472514cc0dc9f8782a9ff2477 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 13:09:26 +0100
+Subject: [PATCH 17/17] AdrenoMetal gl22/gl23 and Adreno740 perf11 (GPU ring
+ latency, GL freeze fix)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/Adreno740   | 2 +-
+ drivers/AdrenoMetal | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/Adreno740 b/drivers/Adreno740
+index dbbc694..cc7e68f 160000
+--- a/drivers/Adreno740
++++ b/drivers/Adreno740
+@@ -1 +1 @@
+-Subproject commit dbbc69462067805f0a2e49861bf49a0dcd757a74
++Subproject commit cc7e68fd2819c5e560e2c5ae1b8ec05ba6efeeff
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index e3fecfd..66f5ea8 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit e3fecfdd96e4cf08bbbd89d63d808d7b86db55f8
++Subproject commit 66f5ea88bb1c343de3131fb41ac0505ce342b25e

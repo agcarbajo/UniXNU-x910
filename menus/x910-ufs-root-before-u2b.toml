@@ -1,0 +1,55 @@
+version = 1
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "ipados-touch-hid"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - iPadOS 17 userland"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "/EFI/UniXNU/X910/DarwinBootUfsDma.efi"
+[[entry]]
+id = "ipados-touch-hid"
+title = "1 - iPadOS: touch + SpringBoard fix"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 native-ufs-diagnostics=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=150 x910-userland-probe-file=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60 x910-mg-cache-reset=1 x910-aks=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 sheng-cpufreq=3 x910-skip-setup=1 x910-touch-probe=5 offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1 text-fixup0=dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9 x910-touch-delay=5 x910-exit-log=1 x910-rt-wimg=2 x910-msgbuf-file=1"
+[[entry]]
+id = "ipados-metal"
+title = "2 - iPadOS: GPU, drivers nuevos (prueba)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 native-ufs-diagnostics=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=150 x910-userland-probe-file=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60 x910-mg-cache-reset=1 x910-aks=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 sheng-cpufreq=3 x910-skip-setup=1 x910-touch-probe=5 offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1 text-fixup0=dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9 x910-touch-delay=5 sheng-gpu-power=9 x910-gpu-delay=0 sheng-gpu-metal=1 sheng-gpu-addon=1 sheng-fb-gpu=1 x910-exit-log=1 x910-rt-wimg=1 sheng-gpu-perf=8 -no_slto_panic ml-timeout-lock-panic-scale=40 x910-msgbuf-file=1"
+[[entry]]
+id = "ipados-c56"
+title = "3 - iPadOS: GPU, C56 anterior (estable)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-c56.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 native-ufs-diagnostics=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=150 x910-userland-probe-file=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60 x910-mg-cache-reset=1 x910-aks=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 sheng-cpufreq=3 x910-skip-setup=1 x910-touch-probe=5 offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1 text-fixup0=dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9 x910-touch-delay=5 sheng-gpu-power=9 x910-gpu-delay=0 sheng-gpu-metal=1 sheng-gpu-addon=1 sheng-fb-gpu=1 x910-exit-log=1 x910-rt-wimg=1 sheng-gpu-perf=8 -no_slto_panic ml-timeout-lock-panic-scale=40 x910-msgbuf-file=1"
+[[entry]]
+id = "ipados-gpu-zap"
+title = "4 - GPU test with zap (report)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 native-ufs-diagnostics=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=150 x910-userland-probe-file=1 x910-ui-exit=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60 x910-mg-cache-reset=1 x910-aks=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 sheng-cpufreq=3 x910-skip-setup=1 sheng-gpu-power=9"
+[[entry]]
+id = "ipados-1cpu"
+title = "5 - Fallback: 1 CPU"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "cpus=1 -v debug=0x14e kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 native-ufs-diagnostics=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=0 x910-ui-exit=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60 x910-mg-cache-reset=1 x910-aks=1 sheng-lite=1 sheng-cpufreq=3 x910-skip-setup=1"
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"

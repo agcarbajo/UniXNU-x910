@@ -1,0 +1,54 @@
+version = 1
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "entry-mmu-sandbox"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - iPadOS 17 userland"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "/EFI/UniXNU/X910/DarwinBootRestore.efi"
+[[entry]]
+id = "entry-mmu-sandbox"
+title = "X910 - Actual kernel entry / MMU markers"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-pmgr-pan.macho"
+initrd = "/EFI/UniXNU/X910/restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0 sheng-pmgr=2"
+[[entry]]
+id = "pmgr-el0"
+title = "iPadOS 17 - First EL0 syscall (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-pmgr-el0.macho"
+initrd = "/EFI/UniXNU/X910/restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0 sheng-pmgr=2"
+[[entry]]
+id = "apfs-tc-panic"
+title = "APFS + trust cache (panic screen)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-apfs-tc-panic.macho"
+initrd = "/EFI/UniXNU/X910/restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0"
+[[entry]]
+id = "apfs-mount"
+title = "APFS restore volume mount (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-apfs-mount.macho"
+initrd = "/EFI/UniXNU/X910/restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0"
+[[entry]]
+id = "owned"
+title = "XNU 17 - Typed heap boot"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-source-owned.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"

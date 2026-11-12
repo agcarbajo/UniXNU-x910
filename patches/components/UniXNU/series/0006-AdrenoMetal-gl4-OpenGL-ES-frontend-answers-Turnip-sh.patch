@@ -1,0 +1,97 @@
+From de9954acd9ab6047910e0e47888988c2c0ffef1b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 18:05:05 +0100
+Subject: [PATCH 06/17] AdrenoMetal gl4 (OpenGL ES frontend answers); Turnip
+ sheng-tum=l
+
+patches/mesa/turnip-linear-load-sysmem.patch: boot-arg sheng-tum=l renders in system memory the passes that load a linear colour
+attachment over a surface's memory (the render server's display surface: in GMEM each such pass loads and stores the whole 21.9 MB
+surface), GMEM and the autotuner elsewhere. Inactive without the boot-arg. Recorded in adreno-compiler-inputs.json.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal                          |  2 +-
+ patches/mesa/turnip-linear-load-sysmem.patch | 52 ++++++++++++++++++++
+ scripts/data/adreno-compiler-inputs.json     |  3 +-
+ 3 files changed, 55 insertions(+), 2 deletions(-)
+ create mode 100644 patches/mesa/turnip-linear-load-sysmem.patch
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index 243d63c..754b3f9 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit 243d63cf43305a85c8119b66b49cb7df4b30b019
++Subproject commit 754b3f97aeff76fa1e6eb84782dcb65e283b5190
+diff --git a/patches/mesa/turnip-linear-load-sysmem.patch b/patches/mesa/turnip-linear-load-sysmem.patch
+new file mode 100644
+index 0000000..ec07685
+--- /dev/null
++++ b/patches/mesa/turnip-linear-load-sysmem.patch
+@@ -0,0 +1,52 @@
++diff --git a/src/freedreno/vulkan/tu_frame_diagnostic.h b/src/freedreno/vulkan/tu_frame_diagnostic.h
++--- a/src/freedreno/vulkan/tu_frame_diagnostic.h
+++++ b/src/freedreno/vulkan/tu_frame_diagnostic.h
++@@ -18,7 +18,9 @@
++    (void)tu_darwin_frame_diagnostic(0x7102,&rec,sizeof(rec));
++ }
++ /* Boot-arg sheng-tum=g renders every pass that can in GMEM, sheng-tum=s every pass in system memory (transient attachments too):
++- * the colour runs of the GMEM swap check, set by the boot so their command lines stay short. 0 when absent. */
+++ * the colour runs of the GMEM swap check, set by the boot so their command lines stay short. sheng-tum=l renders in system memory
+++ * the passes that load a linear attachment over a surface's memory (use_sysmem_rendering), GMEM and the autotuner elsewhere.
+++ * 0 when absent. */
++ #include <sys/sysctl.h>
++ static inline char tu_sheng_render_mode() {
++    static char mode = 1;
++@@ -26,7 +28,7 @@
++       char args[1100] = {};
++       size_t size = sizeof args - 1;
++       const char *at = sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 ? strstr(args, "sheng-tum=") : nullptr;
++-      mode = at && (at[10] == 'g' || at[10] == 's') ? at[10] : 0;
+++      mode = at && (at[10] == 'g' || at[10] == 's' || at[10] == 'l') ? at[10] : 0;
++    }
++    return mode;
++ }
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -1485,6 +1485,25 @@
++       return true;
++    }
++ 
+++   /* sheng-tum=l: a pass that loads a linear colour attachment over a surface's memory (Core Animation's display surface, imported
+++    * from its host pages) renders in system memory. In GMEM every such pass loads and stores the whole surface, 21.9 MB each way
+++    * at 2960x1848: about 1.3 ms of the render server's heavy frames' 5 full-screen passes, where its draws alone touch less. */
+++   if (sheng_mode == 'l') {
+++      for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
+++         const struct tu_image_view *iview = cmd->state.attachments[i];
+++         const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[i];
+++         if (iview && att->load && !vk_format_is_depth_or_stencil(att->format) &&
+++             iview->image->layout[0].tile_mode == TILE6_LINEAR &&
+++             (iview->image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+++              (iview->image->vk.external_handle_types &
+++               (VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
+++                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT)))) {
+++            cmd->state.rp.gmem_disable_reason = "sheng-tum=l: loaded linear surface attachment";
+++            return true;
+++         }
+++      }
+++   }
+++
++    tu_autotune::render_mode optimal_mode =
++       cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
++    bool use_sysmem = optimal_mode == tu_autotune::render_mode::SYSMEM;
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index 7720acd..562329a 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -61,7 +61,8 @@
+     "patches/mesa/turnip-transient-attachments-in-gmem.patch",
+     "patches/mesa/turnip-gmem-swap-trace.patch",
+     "patches/mesa/turnip-thread-render-mode.patch",
+-    "patches/mesa/turnip-gmem-memory-side-swap.patch"
++    "patches/mesa/turnip-gmem-memory-side-swap.patch",
++    "patches/mesa/turnip-linear-load-sysmem.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

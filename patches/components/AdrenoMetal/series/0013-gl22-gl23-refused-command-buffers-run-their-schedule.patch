@@ -1,0 +1,119 @@
+From 66f5ea88bb1c343de3131fb41ac0505ce342b25e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 13:09:20 +0100
+Subject: [PATCH 13/13] gl22/gl23: refused command buffers run their scheduled
+ handlers; wide GL lines drawn at 1; render server at high GPU priority;
+ telemetry.log
+
+gl22: a command buffer the frontend refuses still runs its scheduled handlers (status Error) before its completed ones, as Metal runs
+every handler it was given. OpenGL ES enters a dispatch group at commit and leaves it in a scheduled handler; dropping them left
+GLDContextRec::flushContextInternal waiting forever (Geometry Dash froze with its music on). setLineWidth: other than 1 is drawn at 1
+and noted instead of refusing the command buffer (glLineWidth in GD's levels).
+gl23: backboardd's queues ask priority 0 (SHENG_RS_PRIORITY overrides), so with two kernel rings the compositor has the first one
+alone. With sheng-diag=1 the render server writes its footprint and telemetry table to telemetry.log every 10 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 51 ++++++++++++++++++++++++++++++++----
+ 1 file changed, 46 insertions(+), 5 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index f6db272..cce2170 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -334,10 +334,21 @@ static bool nbForwardPriority(uint32_t foreground,uint32_t background) {
+   if(!fn)return false;
+   setter.store(fn);
+  }
++ // perf11: the render server's queues ask high priority (0), so with the kernel's two rings (sheng-gpu-preempt=2) the compositor has the
++ // first ring to itself and the apps' work (normal, 1) waits on the second. Each queue still asked normal by default, so backboardd sat
++ // in the apps' ring and its frames waited behind their work (gd1: one ring for all made the wait from submission to the GPU's start
++ // worse, 7 ms median and 54 ms at p90, than two rings, 4.9 and 17). SHENG_RS_PRIORITY=<0..5> overrides, -1 keeps what was asked.
++ static const int rs=[]{
++  if(strcmp(getprogname(),"backboardd"))return -1;
++  const char *e=getenv("SHENG_RS_PRIORITY");
++  return e?atoi(e):0;
++ }();
++ if(rs>=0 && rs<=5 && rs!=3){foreground=(uint32_t)rs;background=(uint32_t)rs;}
+  gAskCount.fetch_add(1);
+  if(!fn(foreground,background))return false;
+  gAskSent.fetch_add(1);gAskFg.store(foreground);gAskBg.store(background);return true;
+ }
++static unsigned long inFlightCount();
+ static void traceStartWriter() {
+  // The file is the render server's: SpringBoard, which runs as the same user, opened the same path with O_TRUNC and the two processes'
+  // records overwrote each other's at their own offsets (untagged-3f2bd680: SpringBoard's header, two interleaved stage sequences).
+@@ -361,10 +372,23 @@ static void traceStartWriter() {
+   void (*copyStats)(uint64_t *)=nullptr;
+   uint64_t copyLast[16]={};
+   bool header=false;
++  // perf11: the owner's use15 session ran out of memory with backboardd at 3.2 GB resident after ~12 min. Every 10 s the render server's
++  // footprint and its telemetry table (MEM pool/imports/dedicated, Turnip's BO cache, ...) go to telemetry.log beside frames.trace.
++  int telemetryFd=-1;unsigned turns=0;
+   for(;;) {
+    usleep(250000);
+-   if(render && fd<0)for(const char *path:paths){fd=open(path,O_WRONLY|O_CREAT|O_TRUNC,0644);if(fd>=0)break;}
++   if(render && fd<0)for(const char *path:paths){fd=open(path,O_WRONLY|O_CREAT|O_TRUNC,0644);if(fd>=0){
++    std::string t(path);t.replace(t.rfind("frames.trace"),12,"telemetry.log");telemetryFd=open(t.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0644);break;}}
+    if(render && fd<0)continue;
++   if(telemetryFd>=0 && ++turns%40==0) {
++    task_vm_info_data_t vm={};mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
++    const bool vmOk=task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vm,&count)==KERN_SUCCESS;
++    static char table[8192];table[0]=0;native_bridge_metal_telemetry(table,sizeof table);
++    char head[160];const int n=snprintf(head,sizeof head,"=== t=%llu footprint=%lluM resident=%lluM inflight=%lu\n",
++     (unsigned long long)(nowUs()/1000000),vmOk?(unsigned long long)(vm.phys_footprint>>20):0ull,vmOk?(unsigned long long)(vm.resident_size>>20):0ull,
++     (unsigned long)inFlightCount());
++    if(write(telemetryFd,head,(size_t)n)<0 || write(telemetryFd,table,strlen(table))<0) {}
++   }
+    if(!turnip && !gLoaderPath.empty()) {   // the runtime loads Turnip after this thread may have started
+     turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
+     if(turnip) {
+@@ -904,6 +928,7 @@ - (void)setResponsibleProcess:(int)pid {(void)pid;}
+ // The wait takes a strong snapshot of already-committed buffers; new commits require the
+ // caller's usual resource synchronization. Storage dependency checks are in the runtime.
+ static NSMutableSet *gInFlight;
++static unsigned long inFlightCount() {if(!gInFlight)return 0;@synchronized(gInFlight){return (unsigned long)gInFlight.count;}}
+ static void waitForResource(id resource);
+ static BOOL resourceIdle(id resource);
+ // Resource SPI the runtime has no state for: no protected content (Metal's default options), and no owner transfer
+@@ -2553,7 +2578,17 @@ - (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(sel
+ - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ }
+-- (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
++// gl22: OpenGL ES's glLineWidth reaches here; the runtime lowers only Metal's width of 1 and refused any other, which failed the whole
++// command buffer: Geometry Dash froze (music on) the first time it drew a wide line, about 300-600 frames in. A wider line is drawn
++// 1 pixel wide and noted, so the frame goes on (wide lines are not lowered yet).
++- (void)setLineWidth:(float)width {
++ if(width!=1.0f) {
++  static std::atomic<unsigned> told{0};
++  if(told++<4)noteProblem([NSString stringWithFormat:@"line width %g drawn at 1",width]);
++  width=1.0f;
++ }
++ ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);
++}
+ // gl19: the store actions a pass descriptor left Unknown (OpenGL ES on Metal begins every pass so and decides them before the pass ends;
+ // unanswered, the runtime kept nothing and Geometry Dash's frames stayed empty). One the runtime refuses (an action over one the descriptor
+ // knew, Unknown itself) is noted and dropped, as plain Metal without its validation layer does; the command buffer goes on.
+@@ -3308,12 +3343,18 @@ - (void)finish {
+   NmbCommandBuffer *handle=_handle;_handle=nullptr;
+   nmb_command_buffer_release(handle);
+  }
+- NSArray *completedHandlers;
++ NSArray *completedHandlers,*scheduledHandlers=nil;
+  @synchronized(self){
+-  // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
+-  if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
++  // A frontend refusal or a failed submission never scheduled. gl22: its scheduled handlers still run (status Error), before the
++  // completed ones, as Metal runs every handler a command buffer was given: OpenGL ES enters a dispatch group at commit and leaves it
++  // in a scheduled handler, and dropping them left GLDContextRec::flushContextInternal waiting forever (Geometry Dash froze).
++  if(!_schedulingDelivered){_schedulingDelivered=YES;scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  }
++ if(scheduledHandlers) {
++  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
++  dispatch_group_leave(_schedulingHandlers);
++ }
+  if(!watched.empty()) {
+   // A command buffer refused before its commit never hashed its sources.
+   for(const WatchedSource &source:watched)

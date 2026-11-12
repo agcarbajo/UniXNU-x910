@@ -1,0 +1,28 @@
+From f18251f0ed6a348cb99bd9e0353bb4ee7150e974 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 01:34:32 +0100
+Subject: [PATCH 05/17] Pin Adreno740 and GopFramebuffer: lat2: the display
+ waits for the swapping process's own GPU fence on its own ring
+ (sheng-gpu-dcvs=3); first submit after idle wakes DCVS; W rows end at the
+ latch
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/Adreno740      | 2 +-
+ drivers/GopFramebuffer | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/Adreno740 b/drivers/Adreno740
+index 6fa7bae..dbbc694 160000
+--- a/drivers/Adreno740
++++ b/drivers/Adreno740
+@@ -1 +1 @@
+-Subproject commit 6fa7bae2a5b3b523e790eb3e0348af4d98969e4d
++Subproject commit dbbc69462067805f0a2e49861bf49a0dcd757a74
+diff --git a/drivers/GopFramebuffer b/drivers/GopFramebuffer
+index 2c9b8c7..547cbe1 160000
+--- a/drivers/GopFramebuffer
++++ b/drivers/GopFramebuffer
+@@ -1 +1 @@
+-Subproject commit 2c9b8c74eff4c5c863b2fcb077756ffd6cd914d7
++Subproject commit 547cbe1ac394caa30586128743d414d9d3c874fc

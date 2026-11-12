@@ -1,0 +1,1683 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index cce2170..3448196 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -340,8 +340,10 @@ static bool nbForwardPriority(uint32_t foreground,uint32_t background) {
+  // worse, 7 ms median and 54 ms at p90, than two rings, 4.9 and 17). SHENG_RS_PRIORITY=<0..5> overrides, -1 keeps what was asked.
+  static const int rs=[]{
+   if(strcmp(getprogname(),"backboardd"))return -1;
++  // gl24: off by default. perf13b (r55 + gl23) against perf13a (r50 + gl21), same app opens: with the compositor alone on the high ring
++  // its commit->complete median went from 5.5 to 38 ms and it delivered half the frames (every frame needed a ring switch).
+   const char *e=getenv("SHENG_RS_PRIORITY");
+-  return e?atoi(e):0;
++  return e?atoi(e):-1;
+  }();
+  if(rs>=0 && rs<=5 && rs!=3){foreground=(uint32_t)rs;background=(uint32_t)rs;}
+  gAskCount.fetch_add(1);
+@@ -961,6 +963,10 @@ - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSU
+ @property(nonatomic) NSUInteger heapOffset;
+ @property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
+ - (void)countUse;
++// X910 perf19 (surface twin, NB_SURFACE_PROXY=1): the texture over the display surface's own pages, while `handle` is its private twin
++// (attachProxy); proxySlot is its twin's slot + 1, 0 for any other texture.
++@property(nonatomic) NmbTexture *surfaceHandle;
++@property(nonatomic) uint32_t proxySlot;
+ @end
+ // The render server counts the surfaces it textures in use while the textures live (countUse).
+ static const bool gCountsSurfaceUse=!strcmp(getprogname(),"backboardd");
+@@ -1199,6 +1205,87 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+  }
+  return true;
+ }
++// X910 perf19: the render server's display surfaces get a private twin (NB_SURFACE_PROXY=1 in backboardd's environment). A texture over a
++// surface's pages is a linear image: each of Core Animation's 5-8 full-screen passes a frame loaded and stored the whole 2960x1848 surface
++// through it, 21.9 MB each way at about 44 GB/s (1.1-1.3 ms a pass; the same pass over a tiled image took half). The twin is an optimal
++// image Turnip keeps tiled and compressed: every command renders and samples it, and the command buffers that write it copy it back to
++// the surface once, last (a copy in before the first pass that loads it). Only BGRA8Unorm 2D surfaces of 4 Mpx or more that are render
++// targets, without rotation; one twin per surface, shared by its textures, kept while any texture of it lives (at most kProxySlots).
++// A twin matches its surface by id AND size: iOS reuses a freed surface's id, and a twin of another size made the copy back fail
++// (perf22: "copy back refused ... Copy(Region)"). A twin taken again after its last texture went copies the surface in again.
++struct SurfaceProxy {uint32_t surfaceId;NmbTexture *proxy;uint32_t refs;bool copyIn;uint64_t lastUse;uint64_t width,height;};
++static constexpr unsigned kProxySlots=8;
++static std::mutex gProxyLock;
++static SurfaceProxy gProxies[kProxySlots];
++// [0] twins made, [1] reused by another texture of the surface, [2] copies back, [3] copies in, [4] surfaces not eligible, [5] rotated,
++// [6] twin refused, [7] no free slot, [8] CPU access to a twinned texture, [9] twins released
++static std::atomic<uint64_t> gProxyStats[12];
++// X910 night11 (NB_PROXY_DAMAGE=1): the copy back takes only what the command buffer drew. Each render encoder over a twin adds its
++// scissor rectangles at its draws (the whole texture when a draw comes before any scissor, when the pass clears or does not load the
++// twin, with several scissors, or for a blit); a command buffer whose passes drew nothing into a twin copies nothing. Core Animation
++// redraws its damage rectangles only, so a ticking clock no longer costs a 2960x1848 copy (0.86 ms of GPU) at every frame.
++// gProxyStats [10] partial copies, [11] copies skipped (nothing drawn).
++struct ProxyDamage {bool full=false;uint64_t x0=UINT64_MAX,y0=UINT64_MAX,x1=0,y1=0;};
++static bool proxyDamageOn() {
++ static const bool on=[]{const char *v=getenv("NB_PROXY_DAMAGE");return v && !strcmp(v,"1");}();
++ return on;
++}
++static bool surfaceProxyOn() {
++ static const bool on=[]{const char *v=getenv("NB_SURFACE_PROXY");return isRenderServer() && v && !strcmp(v,"1");}();
++ return on;
++}
++static void attachProxy(NBTexture *texture,MTLTextureDescriptor *d,IOSurfaceRef surface) {
++ if(d.pixelFormat!=MTLPixelFormatBGRA8Unorm || d.textureType!=MTLTextureType2D || d.sampleCount>1 || d.mipmapLevelCount!=1 || d.arrayLength>1 ||
++    !(d.usage&MTLTextureUsageRenderTarget) || (uint64_t)d.width*d.height<4000000){gProxyStats[4]++;return;}
++ if(textureRotation(d)){gProxyStats[5]++;return;}
++ const uint32_t id=IOSurfaceGetID(surface);
++ std::lock_guard<std::mutex> lock(gProxyLock);
++ SurfaceProxy *slot=nullptr,*free=nullptr,*idle=nullptr;
++ for(auto &p:gProxies) {
++  if(p.proxy && p.surfaceId==id) {
++   if(p.width==d.width && p.height==d.height){slot=&p;break;}
++   if(p.refs){gProxyStats[6]++;return;}   // a live twin of another size: this texture renders the surface in place
++   nmb_texture_release(p.proxy);p={};gProxyStats[9]++;
++  }
++  if(!p.proxy){if(!free)free=&p;}
++  else if(!p.refs && (!idle || p.lastUse<idle->lastUse))idle=&p;
++ }
++ if(slot){gProxyStats[1]++;if(!slot->refs)slot->copyIn=true;}
++ else {
++  if(!free && idle){nmb_texture_release(idle->proxy);*idle={};free=idle;gProxyStats[9]++;}
++  if(!free){gProxyStats[7]++;return;}
++  NmbTextureDescriptor desc=texture.descriptor;
++  desc.options=(desc.options&~(uint64_t)MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
++  desc.usage|=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
++  desc.rotation=0;desc.framebuffer_only=0;desc.is_drawable=0;
++  NmbTexture *proxy=nmb_texture_new(gDevice,&desc);
++  if(!proxy){gProxyStats[6]++;NBLOG(@"native-metal: surface twin refused: %@",lastError());return;}
++  *free={id,proxy,0,true,0,d.width,d.height};slot=free;gProxyStats[0]++;
++ }
++ slot->refs++;slot->lastUse=nowUs();
++ texture.surfaceHandle=texture.handle;texture.handle=slot->proxy;texture.proxySlot=(uint32_t)(slot-gProxies)+1;
++}
++static void releaseProxyRef(uint32_t slot) {
++ std::lock_guard<std::mutex> lock(gProxyLock);
++ SurfaceProxy &p=gProxies[slot-1];
++ if(p.refs)p.refs--;
++ p.lastUse=nowUs();
++}
++// The twinned texture a texture or its views render into (nil when none is twinned).
++static NBTexture *proxyRootOf(id candidate) {
++ for(unsigned depth=0;depth<8 && [candidate isKindOfClass:[NBTexture class]];++depth) {
++  NBTexture *t=(NBTexture *)candidate;
++  if(t.proxySlot)return t;
++  candidate=t.parent;
++ }
++ return nil;
++}
++// Takes the twin's pending copy in (true once, for the first pass that loads it).
++static bool takeProxyCopyIn(NBTexture *root) {
++ std::lock_guard<std::mutex> lock(gProxyLock);
++ SurfaceProxy &p=gProxies[root.proxySlot-1];
++ const bool due=p.copyIn;p.copyIn=false;return due;
++}
+ @implementation NBTexture
+ - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
+ - (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
+@@ -1207,7 +1294,12 @@ - (MTLTextureSwizzleChannels)swizzle {
+  const uint64_t s=_descriptor.swizzle;
+  return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(s&255),(MTLTextureSwizzle)((s>>8)&255),(MTLTextureSwizzle)((s>>16)&255),(MTLTextureSwizzle)((s>>24)&255));
+ }
+-- (void)dealloc {DetailSpan timing(5,(uintptr_t)_handle);nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
++- (void)dealloc {
++ DetailSpan timing(5,(uintptr_t)_handle);
++ if(_proxySlot){nmb_texture_release(_surfaceHandle);releaseProxyRef(_proxySlot);}   // the twin stays in its slot (attachProxy)
++ else nmb_texture_release(_handle);
++ if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}
++}
+ - (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
+@@ -1240,7 +1332,7 @@ - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
+  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
+  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
+- if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);[view countUse];}
++ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);if(_counted)[view countUse];}
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+@@ -1702,6 +1794,7 @@ @interface NBRenderPipeline : NBObject
+ @property(nonatomic) NmbRenderPipeline *handle;
+ @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its functions, formats and vertex layout
+ @property(nonatomic) uint32_t stateFormat;   // its colour 0 pixel format (the DF rows)
++@property(nonatomic,copy) NSString *names;   // X910 perf20: label | vertex | fragment (the WATCH rows)
+ @end
+ @implementation NBRenderPipeline
+ - (void)dealloc {DetailSpan timing(11,(uintptr_t)_handle);nmb_render_pipeline_release(_handle);}
+@@ -1711,6 +1804,16 @@ - (NSUInteger)maxTotalThreadsPerThreadgroup {
+  return s[0];
+ }
+ @end
++// X910 perf20: the WATCH rows (noteWatched below, the encoders' watchSize).
++static std::mutex gWatchLock;
++static std::vector<std::string> gWatched;
++static void noteWatched(uint32_t size,NBRenderPipeline *state) {
++ std::string row=std::to_string(size>>16)+"x"+std::to_string(size&0xffff)+" "+(state.names?state.names.UTF8String:"?");
++ std::lock_guard<std::mutex> lock(gWatchLock);
++ if(gWatched.size()>=48)return;
++ for(const auto &seen:gWatched)if(seen==row)return;
++ gWatched.push_back(row);
++}
+ @interface NBSampler : NBObject
+ @property(nonatomic) NmbSampler *handle;
+ @property(nonatomic) NmbSamplerDescriptor descriptor;   // what made it, for a binding that replaces its LOD clamps
+@@ -1863,6 +1966,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+ }
+ @interface NBCommandBuffer : NBObject {
+ @public
++ std::map<void *,ProxyDamage> proxyDamage;   // X910 night11: per twinned root texture, what this command buffer drew into it
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+  uint64_t traceNumber;
+@@ -1879,6 +1983,8 @@ @interface NBCommandBuffer : NBObject {
+ @property(nonatomic) uint32_t commitIndex;
+ @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+ @property(nonatomic,strong) NSMutableSet *surfaces;
++// X910 perf19: the twinned display textures this command buffer writes (attachProxy), copied back to their surfaces at its submit.
++@property(nonatomic,strong) NSMutableSet *proxyWrites;
+ // Runtime handles retain GPU storage, but only the Objective-C owner retains
+ // a no-copy deallocator, its memory owner and texture/heap ancestry.
+ @property(nonatomic,strong) NSMutableSet *resourceOwners;
+@@ -2262,6 +2368,12 @@ @implementation NBEncoder {
+  std::unique_ptr<DrawStateNote> _drawNote;
+ }
+ - (void)dealloc {DetailSpan timing(16,(uintptr_t)_handle);if(_handle)nmb_encoder_discard(_handle);}
++// X910 perf19: a blit that writes a twinned display texture (or a view of one) has it copied back at submit (attachProxy); the write takes
++// the place of the twin's copy in.
++- (void)noteProxyWrite:(id)texture {
++ if(NBTexture *root=proxyRootOf(texture)){[self.commandBuffer.proxyWrites addObject:root];[self.commandBuffer.resourceOwners addObject:root];(void)takeProxyCopyIn(root);
++  self.commandBuffer->proxyDamage[(__bridge void *)root].full=true;}
++}
+ // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
+ - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
+  if(!_drawNote)_drawNote.reset(new DrawStateNote);
+@@ -2461,9 +2573,16 @@ - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {(void)r;(void)
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
+ @end
+ 
++// X910 perf20: the pipelines of the render server's large portrait offscreen passes (the 1850x2962 pass that took 7 ms of every app-open
++// frame, fragment shader tu hash 6cfb0de8): each distinct size and pipeline once, at most 48, for telemetry.log's WATCH rows.
++static void noteWatched(uint32_t size,NBRenderPipeline *state);
+ @interface NBRenderEncoder : NBEncoder
+ @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
+ @property(nonatomic) double flipHeight;  // gl20: above 0, this pass's y is flipped (glDrawableFlip): its render target's height
++@property(nonatomic) uint32_t watchSize; // X910 perf20: width << 16 | height of a large portrait offscreen pass whose pipelines are noted
++@property(nonatomic) void *damageRoot;   // X910 night11: the twinned root this pass draws into (NB_PROXY_DAMAGE), else NULL
++@property(nonatomic) BOOL scissorSet,scissorNoted;
++@property(nonatomic) MTLScissorRect damageScissor;
+ @end
+ // gl20: OpenGL ES on Metal (AppleMetalGLRenderer, every pass openGLModeEnabled) stores a framebuffer bottom row first (a viewport of
+ // negative height) unless its context's configuration marks the drawable inverted (GLDContextRec::drawableInvert, config bit 0x20 for
+@@ -2485,6 +2604,7 @@ @implementation NBRenderEncoder
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+  if(dumpRange().first)self.dumpPipeline=state;
++ if(_watchSize)noteWatched(_watchSize,(NBRenderPipeline *)state);
+  noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
+  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
+  ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
+@@ -2545,8 +2665,18 @@ - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
+  }
+  ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
+ }
++// X910 night11: this draw's reach into the twin (see ProxyDamage). Once per scissor.
++- (void)noteDamage {
++ ProxyDamage &d=self.commandBuffer->proxyDamage[_damageRoot];
++ _scissorNoted=YES;
++ if(!_scissorSet){d.full=true;return;}
++ const MTLScissorRect q=_damageScissor;
++ if(!q.width || !q.height)return;
++ d.x0=std::min<uint64_t>(d.x0,q.x);d.y0=std::min<uint64_t>(d.y0,q.y);d.x1=std::max<uint64_t>(d.x1,q.x+q.width);d.y1=std::max<uint64_t>(d.y1,q.y+q.height);
++}
+ - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
+  if(!r || !count || count>16){[self.commandBuffer refuse:@"invalid scissor array"];return;}
++ if(_damageRoot){if(count==1){_damageScissor=_flipHeight>0?flippedScissor(r[0],_flipHeight):r[0];_scissorSet=YES;}else _scissorSet=NO;_scissorNoted=NO;}
+  std::vector<uint64_t> values;values.reserve(count*4);
+  for(NSUInteger i=0;i<count;i++) {
+   const MTLScissorRect q=_flipHeight>0?flippedScissor(r[i],_flipHeight):r[i];
+@@ -2556,6 +2686,7 @@ - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
+  if(_flipHeight>0)r=flippedScissor(r,_flipHeight);
++ if(_damageRoot){_damageScissor=r;_scissorSet=YES;_scissorNoted=NO;}
+  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
+                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
+@@ -2682,6 +2813,7 @@ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount
+  }
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];
++ if(_damageRoot && !_scissorNoted)[self noteDamage];
+  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
+                  (unsigned long)i,(unsigned long)b]];
+  ENCODE([self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"]);
+@@ -2710,6 +2842,7 @@ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n index
+  [self.commandBuffer.resourceOwners addObject:b];
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];
++ if(_damageRoot && !_scissorNoted)[self noteDamage];
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1)) {
+   const uint8_t *indices=(const uint8_t *)b.contents;const unsigned size=k==MTLIndexTypeUInt16?2:4;
+   NSMutableString *first=[NSMutableString string];
+@@ -2748,6 +2881,7 @@ - (void)patches:(NSUInteger)points start:(NSUInteger)start count:(NSUInteger)cou
+  if(![self own:pi what:@"patch index buffer"] || ![self own:ci what:@"control point index buffer"] || ![self own:ib what:@"indirect buffer"])return;
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];
++ if(_damageRoot && !_scissorNoted)[self noteDamage];
+  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"patches %lu start %lu count %lu instances %lu base %lu%@",(unsigned long)points,(unsigned long)start,
+                  (unsigned long)count,(unsigned long)instances,(unsigned long)base,ib?@" indirect":@""]];
+  ENCODE([self check:nmb_render_draw_patches(self.handle,(uint32_t)points,(uint32_t)start,(uint32_t)count,pi?[(NBBuffer *)pi handle]:nullptr,po,
+@@ -2809,6 +2943,7 @@ - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
+               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
++ [self noteProxyWrite:d];
+  if(![self textures:NB_OBJECTS(s,d) count:2])return;
+  const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};
+  ENCODE([self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a.data(),size.data(),[(NBTexture *)d handle],ds,dl,b.data())
+@@ -2816,6 +2951,7 @@ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)d
+  destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)ns levelCount:(NSUInteger)nl {
++ [self noteProxyWrite:d];
+  if(![self textures:NB_OBJECTS(s,d) count:2])return;
+  auto slices=[](id<MTLTexture> t)->NSUInteger {return t.arrayLength*((t.textureType==MTLTextureTypeCube || t.textureType==MTLTextureTypeCubeArray)?6:1);};
+  if(sl>s.mipmapLevelCount || nl>s.mipmapLevelCount-sl || dl>d.mipmapLevelCount || nl>d.mipmapLevelCount-dl ||
+@@ -2828,6 +2964,7 @@ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel
+  }
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
++ [self noteProxyWrite:d];
+  if(![self textures:NB_OBJECTS(s,d) count:2])return;
+  const NSUInteger levels=MIN(s.mipmapLevelCount,d.mipmapLevelCount),slices=MIN(s.arrayLength,d.arrayLength);
+  for(NSUInteger slice=0;slice<slices;slice++)for(NSUInteger level=0;level<levels;level++) {
+@@ -2839,6 +2976,7 @@ - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
+ - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)o sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)image
+             sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
+      destinationOrigin:(MTLOrigin)dO {
++ [self noteProxyWrite:d];
+  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
+  if(gLogTextures && textureLogTurn()) {
+   const NmbTextureDescriptor t=[(NBTexture *)d descriptor];
+@@ -3055,7 +3193,7 @@ - (id)userDictionary {
+ // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
+ - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+ - (instancetype)init {
+- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
++ if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_proxyWrites=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+  return self;
+ }
+@@ -3147,6 +3285,8 @@ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSStri
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+  NmbRenderPassDescriptor pass={};
+  std::vector<SingleSampleCopy> resolveCopies;
++ struct ProxyCopyIn {NmbTexture *surface,*twin;uint64_t width,height;};
++ std::vector<ProxyCopyIn> proxyCopyIns;   // X910 perf19: surface -> twin copies before this pass (attachProxy)
+  _dumpPasses++;
+  if(dumpMaybe(self)) {
+   if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
+@@ -3193,12 +3333,25 @@ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSStri
+   }
+  }
+  unsigned traceAttachment=0;
++ void *damageRoot=nullptr;unsigned damageRoots=0;
+  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
+   const unsigned attachmentIndex=traceAttachment++;
+   if(!a.texture)return true;
+   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
+   NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
+   [_resourceOwners addObject:texture];
++  // X910 perf19: a twinned display texture (or a view of one) renders into the twin; written, it is copied back at submit, and the first
++  // pass that loads it takes the surface's texels into the twin first.
++  if(NBTexture *root=proxyRootOf(texture)) {
++   [_resourceOwners addObject:root];
++   // X910 night11: one twin drawn through its level 0 with its contents loaded is tracked by scissor; anything else is the whole twin.
++   ProxyDamage &damage=proxyDamage[(__bridge void *)root];
++   if(a.loadAction!=MTLLoadActionLoad || a.level || a.slice || damageRoots++)damage.full=true;
++   else damageRoot=(__bridge void *)root;
++   if(damageRoots>1 && damageRoot){proxyDamage[damageRoot].full=true;damageRoot=nullptr;}
++   if(a.storeAction!=MTLStoreActionDontCare)[_proxyWrites addObject:root];
++   if(takeProxyCopyIn(root) && a.loadAction==MTLLoadActionLoad)proxyCopyIns.push_back({root.surfaceHandle,root.handle,root.width,root.height});
++  }
+   const size_t copiesBefore=resolveCopies.size();
+   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
+   if(a.resolveTexture) {
+@@ -3259,10 +3412,24 @@ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSStri
+   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
+  }
+  NmbCommandBuffer *handle=_handle;
+- id<MTLRenderCommandEncoder> made=[self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
++ id<MTLRenderCommandEncoder> made=[self encoder:[NBRenderEncoder new] make:^{
++  if(!proxyCopyIns.empty()) {   // X910 perf19: the surface's texels into its twin, once, before the first pass that loads it
++   if(NmbEncoder *blit=nmb_blit_encoder_new(handle)) {
++    for(const ProxyCopyIn &c:proxyCopyIns) {
++     const uint64_t origin[3]={0,0,0},size[3]={c.width,c.height,1};
++     if(nmb_blit_copy_texture(blit,c.surface,0,0,origin,size,c.twin,0,0,origin))gProxyStats[3]++;
++    }
++    nmb_encoder_end(blit);
++   }
++  }
++  return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
+  if(made) {
++  if(proxyDamageOn())((NBRenderEncoder *)made).damageRoot=damageRoot;
+   ((NBRenderEncoder *)made).resolveCopies=std::move(resolveCopies);
+   id<MTLTexture> t0=d.colorAttachments[0].texture;
++  // X910 perf20: the render server's large offscreen passes (not a surface, 4 Mpx or more) note their pipelines (WATCH rows).
++  if(isRenderServer() && [(id)t0 isKindOfClass:[NBTexture class]] && !((NBTexture *)t0).surface && (uint64_t)t0.width*t0.height>=4000000)
++   ((NBRenderEncoder *)made).watchSize=(uint32_t)(t0.width<<16|(t0.height&0xffff));
+   const uint64_t big=t0 && (uint64_t)t0.width*t0.height>=2000000;
+   ((NBRenderEncoder *)made).passKey=(t0?(uint64_t)t0.pixelFormat:0)|((uint64_t)d.colorAttachments[0].loadAction<<16)|
+    (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
+@@ -3329,7 +3496,7 @@ - (void)finish {
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+  frontStage(traceNumber,self.commitIndex,10);
+- [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
++ [_surfaces removeAllObjects];[_proxyWrites removeAllObjects];[_resourceOwners removeAllObjects];proxyDamage.clear();
+  self.wallpaperOutput=nil;
+  @synchronized(gInFlight){[gInFlight removeObject:self];}
+  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
+@@ -3418,6 +3585,28 @@ - (void)submit {
+  }
+  if(!self.encodeFailure) {
+   frontStage(traceNumber,self.commitIndex,4);
++  // X910 perf19: each twinned display texture this command buffer wrote goes back to its surface, last, so the display reads it once the
++  // command buffer completes, as it read the surface rendered in place (attachProxy).
++  if(_proxyWrites.count) {
++   if(NmbEncoder *blit=nmb_blit_encoder_new(_handle)) {
++    for(NBTexture *root in _proxyWrites) {
++     uint64_t origin[3]={0,0,0},size[3]={root.width,root.height,1};
++     if(proxyDamageOn()) {
++      auto found=proxyDamage.find((__bridge void *)root);
++      if(found!=proxyDamage.end() && !found->second.full) {
++       const ProxyDamage &d=found->second;
++       const uint64_t x1=std::min<uint64_t>(d.x1,root.width),y1=std::min<uint64_t>(d.y1,root.height);
++       if(d.x0>=x1 || d.y0>=y1){gProxyStats[11]++;continue;}   // nothing drawn into it
++       origin[0]=d.x0;origin[1]=d.y0;size[0]=x1-d.x0;size[1]=y1-d.y0;
++       if(size[0]!=root.width || size[1]!=root.height)gProxyStats[10]++;
++      }
++     }
++     if(nmb_blit_copy_texture(blit,root.handle,0,0,origin,size,root.surfaceHandle,0,0,origin))gProxyStats[2]++;
++     else NBLOG(@"native-metal: surface twin copy back refused: %@",lastError());
++    }
++    nmb_encoder_end(blit);
++   } else NBLOG(@"native-metal: surface twin copy back: no blit encoder: %@",lastError());
++  }
+   const uint64_t flushed=flushSurfaces(_surfaces);
+   frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
+   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
+@@ -4553,7 +4742,14 @@ - (NSUInteger)maxFramebufferStorageBits {return 512;}
+  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
+- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
++ // X910 vlong1 (2026-11-11): a two-plane surface is a video frame from a decoder's pixel buffer pool, and the pool recycles a
++ // surface only once nobody counts it in use. Core Animation keeps the textures of the surfaces it has shown (expecting the same few
++ // surfaces back), so counting those in use for the texture's life meant no frame's surface was ever recycled: a new surface, a new
++ // import and two new textures for every frame, until the cache's 512 entries (backboardd from 0.5 to 4.4 GB in 15 s of 720p; at
++ // 1080p the memory ran out: blank video, then the Wi-Fi went). The import still retains the surface, so its pages stay valid.
++ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);if(planes<2)[texture countUse];
++ if(planes==0 && surfaceProxyOn())attachProxy(texture,d,surface);
++ return (id<MTLTexture>)texture;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
+@@ -4643,6 +4839,22 @@ - (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)opt
+   return nil;
+  }
+  gStitchMade++;
++ // X910 glyph1: NB_STITCH_DUMP=1 writes each stitched library's request (DAG text, function names) and the compiler's metallib to
++ // <cache>/stitch/<pid>-<n>.* (Settings' wide SF Symbol glyphs come out transparent from Core Image's stitched downscale).
++ if(const char *dump=getenv("NB_STITCH_DUMP"); dump && dump[0]=='1' && !gCachePath.empty()) {
++  static std::atomic<uint32_t> serial;
++  NSString *dir=[@(gCachePath.c_str()) stringByAppendingPathComponent:@"stitch"];
++  [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++  NSString *stem=[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%d-%u",getpid(),serial.fetch_add(1)]];
++  NSMutableString *names=[NSMutableString string];
++  for(id function in functions)[names appendFormat:@"%@ %@\n",[function name],[function isKindOfClass:[NBFunction class]]?@"bitcode":@"-"];
++  [dag writeToFile:[stem stringByAppendingString:@".dag"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
++  [names writeToFile:[stem stringByAppendingString:@".names"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
++  [metallib writeToFile:[stem stringByAppendingString:@".metallib"] atomically:NO];
++  NSData *req=[NSData dataWithBytes:request.data() length:request.size()];
++  [req writeToFile:[stem stringByAppendingString:@".req"] atomically:NO];
++  NBLOG(@"native-metal: stitched library dumped to %@",stem);
++ }
+  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
+  return [(id<MTLDevice>)self newLibraryWithData:data error:error];
+ }
+@@ -4750,6 +4962,14 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d
+   char text[96];snprintf(text,sizeof text," cache hit=%llu miss=%llu wr=%llu",(unsigned long long)(after[7]-cacheBefore[7]),(unsigned long long)(after[8]-cacheBefore[8]),
+    (unsigned long long)(after[9]-cacheBefore[9]));
+   cost+=text;
++  // gl26: the vertex and fragment shader hashes (tu_hash32) of the program Turnip built for this pipeline on this thread
++  // (tu_darwin_last_program), the names the frame trace's pass records (type 13 cpu0) are joined to.
++  typedef void (*LastProgram)(uint32_t *,uint32_t *);
++  static std::atomic<LastProgram> lastProgram{nullptr};
++  if(!lastProgram.load() && !gLoaderPath.empty())
++   if(void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD)){lastProgram.store((LastProgram)dlsym(turnip,"tu_darwin_last_program"));dlclose(turnip);}
++  uint32_t vsHash=0,fsHash=0;if(LastProgram fn=lastProgram.load())fn(&vsHash,&fsHash);
++  snprintf(text,sizeof text," vsh=%08x fsh=%08x",vsHash,fsHash);cost+=text;
+  }
+  journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),cost);
+  if(!handle) {
+@@ -4763,6 +4983,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d
+   return nil;
+  }
+  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;gPipelines++;if(error)*error=nil;
++ if(isRenderServer())state.names=[NSString stringWithFormat:@"%@ | %@ | %@",d.label,d.vertexFunction.name,d.fragmentFunction.name];
+  if(dumpRange().first)state.dumpInfo=renderDumpInfo(d);
+  return (id<MTLRenderPipelineState>)state;
+ }
+@@ -4909,6 +5130,43 @@ static void installAnswers(Class cls) {
+  }
+ }
+ 
++// limits1: Metal's own limits table (-[_MTLDevice limits], the struct right after isa) is read directly by frameworks, not only through the
++// getters: IconRendering (iPadOS 26+ icons, most Settings icons) checks every texture against limits->maxTextureWidth2D/Height2D (+0x84/+0x88).
++// initLimits is empty here, so the table stayed zero and iconservicesagent refused every texture ("Attempting to create too large MTLTexture
++// (max: 0x0)", own18: thousands per boot) and those icons stayed blank. Each field whose getter this class answers itself (installAnswers:
++// the runtime's measured answer) is written into the table at the getter's offset, so the table says what the getters say and nothing more;
++// a field nothing answers stays 0. Offsets: iPadOS 27 24A446 Metal, each -[_MTLDevice X] calls limits and loads a 32-bit field.
++static void fillLimits(id device,Class cls,Class base) {
++ static const struct {uint16_t offset;const char *selector;} fields[]={
++  {0x0c,"maxTileBuffers"},{0x10,"maxTileTextures"},{0x14,"maxTileSamplers"},{0x18,"maxTileInlineDataSize"},{0x20,"maxColorAttachments"},
++  {0x24,"maxVertexAttributes"},{0x28,"maxVertexBuffers"},{0x2c,"maxVertexTextures"},{0x30,"maxVertexSamplers"},{0x34,"maxVertexInlineDataSize"},
++  {0x3c,"maxFragmentBuffers"},{0x40,"maxFragmentTextures"},{0x44,"maxFragmentSamplers"},{0x48,"maxFragmentInlineDataSize"},
++  {0x4c,"maxComputeBuffers"},{0x50,"maxComputeTextures"},{0x54,"maxComputeSamplers"},{0x58,"maxComputeInlineDataSize"},
++  {0x5c,"maxComputeLocalMemorySizes"},{0x60,"maxTotalComputeThreadsPerThreadgroup"},{0x64,"maxComputeThreadgroupMemory"},
++  {0x78,"minConstantBufferAlignmentBytes"},{0x7c,"minBufferNoCopyAlignmentBytes"},{0x80,"maxTextureWidth1D"},{0x84,"maxTextureWidth2D"},
++  {0x88,"maxTextureHeight2D"},{0x8c,"maxTextureWidth3D"},{0x90,"maxTextureHeight3D"},{0x94,"maxTextureDepth3D"},{0x98,"maxTextureDimensionCube"},
++  {0x9c,"maxTextureLayers"},{0xb4,"maxFunctionConstantIndices"},{0xb8,"maxComputeThreadgroupMemoryAlignmentBytes"},{0xc0,"maxTessellationFactor"},
++  {0xc4,"maxIndirectBuffers"},{0xc8,"maxIndirectTextures"},{0xcc,"maxIndirectSamplers"},{0xd0,"maxIndirectSamplersPerDevice"},
++  {0xd8,"maxViewportCount"},{0xe0,"maxVertexAmplificationFactor"},{0xe4,"maxVertexAmplificationCount"},{0xe8,"maxTextureBufferWidth"},
++  {0xec,"maxComputeAttributes"}};
++ const SEL limitsSel=sel_registerName("limits");
++ if(!device || !base || base==[NSObject class] || !class_respondsToSelector(base,limitsSel) || class_getInstanceSize(base)<8+0x100)return;
++ uint8_t *table=(uint8_t *)((void *(*)(id,SEL))objc_msgSend)(device,limitsSel);
++ // Only the layout measured above: the table inside the object, right after isa.
++ if(table!=(uint8_t *)(__bridge void *)device+8){NBLOG(@"native-metal: limits table not at +8, left alone");return;}
++ unsigned filled=0;
++ for(const auto &f:fields) {
++  const SEL sel=sel_registerName(f.selector);
++  const IMP own=class_getMethodImplementation(cls,sel);
++  if(!own || own==class_getMethodImplementation(base,sel) || own==(IMP)_objc_msgForward)continue;   // the base getter reads this table
++  const NSUInteger value=((NSUInteger (*)(id,SEL))objc_msgSend)(device,sel);
++  const uint32_t word=value>UINT32_MAX?UINT32_MAX:(uint32_t)value;
++  memcpy(table+f.offset,&word,sizeof word);filled++;
++ }
++ uint32_t w=0,h=0;memcpy(&w,table+0x84,4);memcpy(&h,table+0x88,4);
++ NBLOG(@"native-metal: limits table filled %u fields, max 2D %ux%u",filled,w,h);
++}
++
+ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
+  if(gDeviceObject)return gDeviceObject;
+  if(cache)gCachePath=cache;
+@@ -4962,6 +5220,7 @@ static void installAnswers(Class cls) {
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
+  objc_registerClassPair(cls);
+  gDeviceObject=[cls new];
++ fillLimits(gDeviceObject,cls,base);
+  return gDeviceObject;
+ }
+ 
+@@ -5182,10 +5441,25 @@ static size_t native_bridge_metal_formats_locked(char *out,size_t size) {
+    static void (*modeStats)(uint64_t *)=turnip?(void (*)(uint64_t *))dlsym(turnip,"tu_render_mode_stats"):nullptr;
+    if(modeStats) {
+     modeStats(rm);
+-    row("RM gmem %llu %lluM | sys auto %llu %lluM other %llu %lluM | exact %llu",(unsigned long long)rm[0],(unsigned long long)(rm[1]/1000),
+-     (unsigned long long)rm[2],(unsigned long long)(rm[3]/1000),(unsigned long long)rm[4],(unsigned long long)(rm[5]/1000),(unsigned long long)rm[6]);
++    row("RM gmem %llu %lluM | sys auto %llu %lluM other %llu %lluM | exact %llu | slim %llu",(unsigned long long)rm[0],(unsigned long long)(rm[1]/1000),
++     (unsigned long long)rm[2],(unsigned long long)(rm[3]/1000),(unsigned long long)rm[4],(unsigned long long)(rm[5]/1000),(unsigned long long)rm[6],
++     (unsigned long long)rm[7]);
+    }
+   }
++  // X910 perf19: the display surfaces' twins (attachProxy): made, reused, copies back, copies in, not eligible, rotated, refused, no slot,
++  // CPU access, released.
++  {   // X910 perf20: the large offscreen passes' pipelines, each row once
++   static size_t printed=0;
++   std::lock_guard<std::mutex> lock(gWatchLock);
++   for(;printed<gWatched.size();++printed)row("WATCH %s",gWatched[printed].c_str());
++  }
++  if(surfaceProxyOn()) {
++   uint64_t s[12];for(unsigned i=0;i<12;++i)s[i]=gProxyStats[i].load();
++   row("TWIN made %llu reused %llu back %llu in %llu | skip %llu rot %llu refused %llu full %llu cpu %llu freed %llu | part %llu none %llu",
++    (unsigned long long)s[0],(unsigned long long)s[1],(unsigned long long)s[2],(unsigned long long)s[3],(unsigned long long)s[4],
++    (unsigned long long)s[5],(unsigned long long)s[6],(unsigned long long)s[7],(unsigned long long)s[8],(unsigned long long)s[9],
++    (unsigned long long)s[10],(unsigned long long)s[11]);
++  }
+   // The tile-memory side of GMEM loads and stores (tu_gmem_side_stats), per site: 3D store source, 3D load source, 2D store source, input attachment; each
+   // transfers / of them with a swap other than WZYX / with MUTABLEEN / of a linear image. The second number must stay 0 for linear images.
+   {
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index ef14b27..5157c4a 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -660,7 +660,8 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
+         "supportsYCBCRPackedFormats12" => format_supported(PixelFormat::YCBCR124202PPACKED) as u64,
+         "minimumLinearTextureAlignmentForPixelFormat:" => p
+             .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(arg, "pixel format")?)
+-            .map_err(e("minimum linear texture alignment"))?,
++            .map_err(e("minimum linear texture alignment"))?
++            .max(ADRENO_LINEAR_ROW_ALIGNMENT),
+         "supportsTextureSampleCount:" => gap(p.supports_texture_sample_count(arg))?,
+         "supportsVertexAmplificationCount:" => gap(p.supports_vertex_amplification_count(arg))?,
+         "supportsRasterizationRateMapWithLayerCount:" => gap(p.supports_rasterization_rate_map_with_layer_count(arg))?,
+@@ -691,6 +692,12 @@ pub unsafe extern "C" fn nmb_device_answer(device: *const NmbDevice, selector: *
+     })
+ }
+ 
++/// X910 2026-11-09: the alignment this device answers for a linear texture's offset and rows in a buffer or surface: 64 bytes, the
++/// Adreno's own (fd6_layout takes an imported image's rows at 64-byte multiples only). The runtime answers Metal's 16: clients laid
++/// rows at 16 (a 375-texel BGRA8 row of 1504 bytes), no in-place image took them, and each became a shadow copied in and back
++/// (perf23: 725 refused for their pitch, 36 000 copies, 2.3 GB copied back, most of the render server's GPU time outside passes).
++const ADRENO_LINEAR_ROW_ALIGNMENT: u64 = 64;
++
+ /// `requiredLinearTextureBytesPerRowForDescriptor:` (Apple SPI): a row of `width` texels of `format` rounded up to the format's
+ /// linear alignment, from the runtime's format description; 0, with the reason, for a format no buffer can back.
+ #[unsafe(no_mangle)]
+@@ -700,7 +707,8 @@ pub extern "C" fn nmb_device_linear_bytes_per_row(device: *const NmbDevice, form
+         let alignment = d
+             .properties()
+             .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(format, "pixel format")?)
+-            .map_err(e("linear texture"))?;
++            .map_err(e("linear texture"))?
++            .max(ADRENO_LINEAR_ROW_ALIGNMENT);
+         let info = d.pixel_format_info(format);
+         // Flags bit 0x400: a format of blocks, which the alignment query has refused already.
+         if info.flags & 0x400 != 0 || info.words[0] == 0 {
+diff --git a/bridge/patches/0033-bounded-spare-image-blocks.patch b/bridge/patches/0033-bounded-spare-image-blocks.patch
+new file mode 100644
+index 0000000..d95e0a6
+--- /dev/null
++++ b/bridge/patches/0033-bounded-spare-image-blocks.patch
+@@ -0,0 +1,59 @@
++--- a/crates/metal2vulkan-runtime/src/memory.rs
+++++ b/crates/metal2vulkan-runtime/src/memory.rs
++@@ -99,8 +99,14 @@
++ /// pooled blocks kept empty, the spares go when a block of their type cannot be made
++ /// ([`Memory::release_kept`]) and when the system reports memory pressure
++ /// ([`Memory::release_spare`]).
++-pub(super) const SPARE_FOR: Duration = Duration::from_secs(10);
+++pub(super) const SPARE_FOR: Duration = Duration::from_secs(3);
++ 
+++/// The most spare image backing a device keeps ([`Memory::keep_spare`]), oldest first out. Without a
+++/// limit the render server kept up to 900 MiB of spares and kept empty blocks on an iPadOS 27
+++/// tablet that sees 6.7 GB of memory (perf13b, telemetry.log), and the system ran out of memory
+++/// within minutes (jetsam killed chronod, lsd and the widget renderer; backboardd 3.2 GB).
+++const SPARE_BYTES: u64 = 192 << 20;
+++
++ /// Maximum backing waiting for physical release on the room worker.
++ const RETIRED_BYTES: u64 = 128 << 20;
++ /// Small frees do not need another thread handoff.
++@@ -1600,12 +1606,27 @@
++     fn keep_spare(&mut self, device: &ash::Device, pool: (Holds, u32), block: Block, now: Instant) {
++         let id = trace_memory(pool, block.size, 0, 3);
++         trace_handle(id, block.memory);
++-        let _ = device;
+++        if block.size > SPARE_BYTES {
+++            // SAFETY: the block has no placement or pending GPU reader.
+++            drop(unsafe { self.let_go(device, block, FreeCause::KeptStale, None) });
+++            return;
+++        }
++         self.spare.push(Spare {
++             pool,
++             block,
++             since: now,
++         });
+++        while self.spare.iter().map(|spare| spare.block.size).sum::<u64>() > SPARE_BYTES {
+++            let Some(index) = (self.spare.iter().enumerate())
+++                .min_by_key(|(_, spare)| spare.since)
+++                .map(|(i, _)| i)
+++            else {
+++                break;
+++            };
+++            let old = self.spare.remove(index);
+++            // SAFETY: spare backing is unused.
+++            drop(unsafe { self.let_go(device, old.block, FreeCause::KeptStale, None) });
+++        }
++         let bytes = self.spare.iter().map(|spare| spare.block.size).sum::<u64>();
++         if id != 0 {
++             crate::stage_trace::mark(
++@@ -2681,8 +2702,9 @@
++         for raw in 1..=5 {
++             memory.keep_spare(&driver, (Holds::Images, 0), block(raw, 64 << 20), now);
++         }
++-        assert_eq!(memory.spare.len(), 5);
++-        assert_eq!(FREED.load(Ordering::Relaxed), 0);
+++        // SPARE_BYTES keeps three of the five, the oldest two go.
+++        assert_eq!(memory.spare.len(), 3);
+++        assert_eq!(FREED.load(Ordering::Relaxed), 2);
++         let room = memory.take_spare_for_room((Holds::Images, 0), 32 << 20).expect("spare");
++         assert_eq!(room.size, 64 << 20);
++         assert!(memory.take_spare_for_room((Holds::Images, 1), 1).is_none());
+diff --git a/bridge/patches/0034-own-texture-view-list.patch b/bridge/patches/0034-own-texture-view-list.patch
+new file mode 100644
+index 0000000..44cf635
+--- /dev/null
++++ b/bridge/patches/0034-own-texture-view-list.patch
+@@ -0,0 +1,80 @@
++diff --git a/crates/metal2vulkan-runtime/src/image_plan.rs b/crates/metal2vulkan-runtime/src/image_plan.rs
++index b58697d8..99a95db8 100644
++--- a/crates/metal2vulkan-runtime/src/image_plan.rs
+++++ b/crates/metal2vulkan-runtime/src/image_plan.rs
++@@ -924,6 +924,45 @@ pub(super) fn view_formats(
++     out
++ }
++ 
+++/// X910 (0034): the format list of a device's own color texture planned mutable to any format of
+++/// its class (`PixelFormatView` usage, or a usage Metal keeps uncompressed): its format and the
+++/// views the runtime itself makes of it and of its sRGB twin, as a texture of no such usage lists
+++/// them. A driver that compresses keeps such an image tiled and compressed where the list allows it
+++/// (Turnip on Adreno 740 lays a mutable image of no list out linear and uncompressed: every pass
+++/// over Core Animation's textures moved them whole). A view of another format of its class is held
+++/// apart as a texture of no `PixelFormatView` usage holds one (`texture/view_shadow.rs`). `None`
+++/// where the plan lists formats already, is not mutable, is depth or stencil, or compressed;
+++/// `M2V_ANY_FORMAT_VIEWS=1` in the environment keeps the unlisted plan.
+++pub(super) fn own_view_list(plan: &ImagePlan, profile: &DeviceProfile) -> Option<Vec<Format>> {
+++    if !plan.flags.contains(ImageCreateFlags::MUTABLE_FORMAT)
+++        || !plan.view_formats.is_empty()
+++        || is_depth_stencil(plan.pixel_format)
+++        || plan.format.block().is_none_or(|b| is_compressed(&b))
+++    {
+++        return None;
+++    }
+++    if std::env::var_os("M2V_ANY_FORMAT_VIEWS").is_some_and(|v| v == "1") {
+++        return None;
+++    }
+++    let mut list = vec![plan.format];
+++    let mut add = |f: Format| {
+++        if !list.contains(&f) && compatible(plan.format, f, true) {
+++            list.push(f);
+++        }
+++    };
+++    view_formats(plan.pixel_format, plan.usage, profile)
+++        .into_iter()
+++        .for_each(&mut add);
+++    if let Some(twin) = srgb_twin(plan.pixel_format) {
+++        let twin_word = WordAttachment::of(twin, profile).map(|w| w.word_format());
+++        view_formats(twin, plan.usage, profile)
+++            .into_iter()
+++            .filter(|&f| Some(f) != twin_word)
+++            .for_each(&mut add);
+++    }
+++    Some(list)
+++}
+++
++ /// Whether an image of `plan` takes the views the runtime makes of a texture of `pf` on
++ /// `profile` (`view_formats`, for the plan's usages): each is the image's format, or the image is
++ /// mutable and takes any compatible format (no format list: `PixelFormatView` usage) or lists it.
++diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
++index a6a0e92b..ade53fd0 100644
++--- a/crates/metal2vulkan-runtime/src/texture.rs
+++++ b/crates/metal2vulkan-runtime/src/texture.rs
++@@ -79,7 +79,8 @@ use super::heap::{Heap, HeapProblem, HeapType};
++ use super::heap_sets;
++ use super::host_bytes::HostBytes;
++ use super::image_plan::{
++-    check_image_limits, plan_image, DepthImageFacts, ImageFacts, ImagePlan, ImageRefusal,
+++    check_image_limits, own_view_list, plan_image, DepthImageFacts, ImageFacts, ImagePlan,
+++    ImageRefusal,
++ };
++ use super::in_place::{self, PagesClass, Refusal, ShadowCause, Verdict};
++ use super::key_hash::KeyMap;
++@@ -2098,7 +2099,14 @@ impl Device {
++             true => plan,
++             false => self.with_undeclared_usage(plan, &layout, usage, &facts)?,
++         };
++-        let plan = self.with_free_usage(plan, layout.texture_type)?;
+++        let mut plan = self.with_free_usage(plan, layout.texture_type)?;
+++        // X910 (0034): its views listed, so the driver keeps it tiled and compressed
+++        // (`image_plan::own_view_list`). Not a memoryless one: its image never leaves the tile.
+++        if !memoryless {
+++            if let Some(list) = own_view_list(&plan, self.compile_device().profile()) {
+++                plan.view_formats = list;
+++            }
+++        }
++         let image = self.new_texture_image(plan, &layout, descriptor, hazard)?;
++         // A multisampled depth the device renders faster out of `GENERAL` rests in the attachment
++         // layout between the passes that hold it (`texture/held_depth.rs`).
+diff --git a/bridge/patches/0035-turnip-dont-care-store.patch b/bridge/patches/0035-turnip-dont-care-store.patch
+new file mode 100644
+index 0000000..50af75b
+--- /dev/null
++++ b/bridge/patches/0035-turnip-dont-care-store.patch
+@@ -0,0 +1,33 @@
++diff --git a/crates/metal2vulkan/src/device/driver_facts.rs b/crates/metal2vulkan/src/device/driver_facts.rs
++index 87531f0b..e51431d5 100644
++--- a/crates/metal2vulkan/src/device/driver_facts.rs
+++++ b/crates/metal2vulkan/src/device/driver_facts.rs
++@@ -607,6 +607,9 @@ const fn nvidia_on<F>(fact: F, device: u32) -> Measured<F> {
++ /// AMD's `vendorID`.
++ const AMD_VENDOR_ID: u32 = 0x1002;
++ 
+++/// Qualcomm's `vendorID` (X910, 0035).
+++const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+++
++ /// The `deviceID` of the Radeon 780M it was measured under, Phoenix's (the committed capture
++ /// `amd-780m-radv`); Hawk Point's 0x1900 is the same GPU, so it takes these rows too
++ /// ([`DeviceDescription::canonical_device_id`]).
++@@ -2090,6 +2093,18 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
++         DriverId::INTEL_OPEN_SOURCE_MESA,
++         (INTEL_VENDOR_ID, INTEL_IRIS_XE_RPL_P),
++     ),
+++    // X910 (0035): Turnip on Qualcomm's Adreno (the 740 of the SM8550 measured): a `DONT_CARE`
+++    // store skips the tile's resolve where the pass renders in GMEM, so memory keeps the texel
+++    // from before the pass, and where it renders in system memory the draws wrote memory itself,
+++    // which holds the texel `STORE` would: one of Metal's two answers at each texel, never a
+++    // third. Core Animation's scratch attachments (RGBA16Float, R32Float) stored `DontCare` were
+++    // resolved to memory at every pass, 12 bytes a pixel, and kept the pass from GMEM's slim tiling.
+++    Measured {
+++        fact: DriverFact::DontCareStoreIsOneOfMetals,
+++        driver: DriverId::MESA_TURNIP,
+++        vendor: Some(QUALCOMM_VENDOR_ID),
+++        device: None,
+++    },
++     mesa_on(
++         DriverFact::ColorBlockDecodeIsMetals,
++         DriverId::MESA_RADV,
+diff --git a/bridge/patches/0036-memoryless-passes-not-inline.patch b/bridge/patches/0036-memoryless-passes-not-inline.patch
+new file mode 100644
+index 0000000..587ff5d
+--- /dev/null
++++ b/bridge/patches/0036-memoryless-passes-not-inline.patch
+@@ -0,0 +1,21 @@
++diff --git a/crates/metal2vulkan-runtime/src/render/inline_first.rs b/crates/metal2vulkan-runtime/src/render/inline_first.rs
++index 7dad3828..5f08e96c 100644
++--- a/crates/metal2vulkan-runtime/src/render/inline_first.rs
+++++ b/crates/metal2vulkan-runtime/src/render/inline_first.rs
++@@ -224,6 +224,16 @@ pub(super) fn opens_inline(
++         // 2D level and layer that a backing arriving later takes, cleared by transfer (the module
++         // docs).
++         if color.memoryless || super::memoryless(target) {
+++            // X910 (0036): a pass with a memoryless color records as before, at its end. Core
+++            // Animation's passes carry memoryless RGBA16Float and R32Float colors that a later
+++            // draw often writes: recorded inline, that draw split the pass, and the instance after
+++            // the split rendered them through backings cleared by transfer, loaded and stored
+++            // (12 bytes a pixel each way at 2960x1848, 533 splits in a minute of app opens on the
+++            // Adreno 740). Recorded at its end, the pass is one instance in which they are
+++            // cleared and stay in tile memory; its secondary costs microseconds.
+++            if std::env::var_os("M2V_INLINE_MEMORYLESS").is_none() {
+++                return Err(NotInline::Memoryless);
+++            }
++             let profile = device.compile_device().profile();
++             let formats = device.shared().textures.facts(profile);
++             let unheld = color.load == LoadAction::DontCare
+diff --git a/bridge/patches/0037-row-copies-merged.patch b/bridge/patches/0037-row-copies-merged.patch
+new file mode 100644
+index 0000000..51555a1
+--- /dev/null
++++ b/bridge/patches/0037-row-copies-merged.patch
+@@ -0,0 +1,62 @@
++diff --git a/crates/metal2vulkan-runtime/src/row_copies.rs b/crates/metal2vulkan-runtime/src/row_copies.rs
++index d251f51b..06c7b146 100644
++--- a/crates/metal2vulkan-runtime/src/row_copies.rs
+++++ b/crates/metal2vulkan-runtime/src/row_copies.rs
++@@ -80,6 +80,29 @@ struct RowsDispatch {
++     groups: [u32; 2],
++ }
++ 
+++/// X910 (0037): `regions` with each run of rows that lie back to back in both buffers made one region:
+++/// the same bytes, in fewer copies. A shadow's copy back of a 2960x1848 `BGRA8Unorm` surface, whose
+++/// rows are its pitch long, was 1848 regions, each its own 2D blit on Turnip (9-11 ms of the Adreno
+++/// 740 a frame); back to back they are one copy. Regions in no such run stay as they were.
+++fn merged(regions: Vec<vk::BufferCopy>) -> Vec<vk::BufferCopy> {
+++    if regions.len() < 2 {
+++        return regions;
+++    }
+++    let mut out: Vec<vk::BufferCopy> = Vec::with_capacity(regions.len());
+++    for region in regions {
+++        if let Some(last) = out.last_mut() {
+++            if last.src_offset + last.size == region.src_offset
+++                && last.dst_offset + last.size == region.dst_offset
+++            {
+++                last.size += region.size;
+++                continue;
+++            }
+++        }
+++        out.push(region);
+++    }
+++    out
+++}
+++
++ impl RowCopies {
++     /// The copy on `device` of `regions` from `src` into `dst`: a dispatch where the rows take
++     /// one (the module docs), else the regions.
++@@ -89,6 +112,7 @@ impl RowCopies {
++         dst: vk::Buffer,
++         regions: Vec<vk::BufferCopy>,
++     ) -> RowCopies {
+++        let regions = merged(regions);
++         let dispatch = RowsDispatch::new(device, src, dst, &regions);
++         device
++             .shared()
++diff --git a/crates/metal2vulkan/src/device/driver_facts.rs b/crates/metal2vulkan/src/device/driver_facts.rs
++index e51431d5..65d1b95d 100644
++--- a/crates/metal2vulkan/src/device/driver_facts.rs
+++++ b/crates/metal2vulkan/src/device/driver_facts.rs
++@@ -2168,6 +2168,15 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
++         device: None,
++     },
++     nvidia_on(DriverFact::RowCopiesDispatchFaster, NVIDIA_RTX_5080_LAPTOP),
+++    // X910 (0037): Turnip records each region of a `vkCmdCopyBuffer` as a 2D blit of its own; the
+++    // 1848 rows of a 2960x1848 surface's copy back took 9-11 ms of the Adreno 740, where one
+++    // dispatch writes the same rows in one pass over them.
+++    Measured {
+++        fact: DriverFact::RowCopiesDispatchFaster,
+++        driver: DriverId::MESA_TURNIP,
+++        vendor: Some(QUALCOMM_VENDOR_ID),
+++        device: None,
+++    },
++     Measured {
++         fact: DriverFact::SubmissionsWithoutSignalsMerge,
++         driver: DriverId::MESA_LLVMPIPE,
+diff --git a/bridge/patches/0038-rotate-texels-2d.patch b/bridge/patches/0038-rotate-texels-2d.patch
+new file mode 100644
+index 0000000..07e6e56
+--- /dev/null
++++ b/bridge/patches/0038-rotate-texels-2d.patch
+@@ -0,0 +1,227 @@
++diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
++index 71c8137d..0621f46f 100644
++--- a/crates/metal2vulkan-runtime/src/rotated.rs
+++++ b/crates/metal2vulkan-runtime/src/rotated.rs
++@@ -176,7 +176,9 @@ impl RotatedCopies {
++             span,
++         } = frame;
++         let [stored_width, stored_height] = stored_extent(rotation, [width, height]);
++-        let tight_pitch = u64::from(width) * texel_bytes;
+++        // X910 (0038): rows a multiple of 4 bytes apart, the kernel's words (`buffer_row_length`
+++        // names the padding to the copies where a row's texels are fewer bytes).
+++        let tight_pitch = (u64::from(width) * texel_bytes).next_multiple_of(4);
++         let tight_bytes = (tight_pitch * u64::from(height)).next_multiple_of(4);
++         let staged_bytes = span.next_multiple_of(4);
++         let limits = &device.properties().description.limits;
++@@ -192,32 +194,31 @@ impl RotatedCopies {
++         let (shapes_raw, shapes_at) = shapes.at(0);
++         let (staging_raw, staging_at) = (staging.raw(), staging.into.dst_offset);
++         let narrow = |v: u64| u32::try_from(v).map_err(|_| internal("a rotated frame past u32"));
++-        let grid = |words: u64| -> Result<[u32; 2], Error> {
++-            let local = u64::from(RotateTexelsModule::LOCAL_SIZE);
++-            let groups = words.div_ceil(local).max(1);
++-            let across = groups.min(u64::from(limits.max_compute_work_group_count[0]));
++-            let down = groups.div_ceil(across);
++-            if down > u64::from(limits.max_compute_work_group_count[1]) {
+++        // X910 (0038): a two-dimensional grid, one invocation a destination word of a row
+++        // (`bind::RotateTexelsModule::LOCAL_X` by `LOCAL_Y` a group): no division in the kernel.
+++        let grid = |row_words: u64, rows: u32| -> Result<[u32; 2], Error> {
+++            let across = row_words.div_ceil(u64::from(RotateTexelsModule::LOCAL_X)).max(1);
+++            let down = u64::from(rows).div_ceil(u64::from(RotateTexelsModule::LOCAL_Y)).max(1);
+++            if across > u64::from(limits.max_compute_work_group_count[0])
+++                || down > u64::from(limits.max_compute_work_group_count[1])
+++            {
++                 return Err(Error::NotImplemented(RuntimeGap::RotatedTexture));
++             }
++             Ok([narrow(across)?, narrow(down)?])
++         };
++         let texel = narrow(texel_bytes)?;
++-        let tight_words = tight_bytes / 4;
++-        let stored_words = (row_pitch * u64::from(stored_height - 1)
++-            + u64::from(stored_width) * texel_bytes)
++-            .div_ceil(4);
++-        let into_groups = grid(tight_words)?;
++-        let back_groups = grid(stored_words)?;
++-        let local = RotateTexelsModule::LOCAL_SIZE;
+++        let into_row_words = (u64::from(width) * texel_bytes).div_ceil(4);
+++        let back_row_words = (u64::from(stored_width) * texel_bytes).div_ceil(4);
+++        let into_groups = grid(into_row_words, height)?;
+++        let back_groups = grid(back_row_words, stored_height)?;
++         let into_shape = |turn: Turn| -> Result<[u8; 52], Error> {
++             Ok(RotateTexelsModule::shape(
++                 texel,
++                 [narrow(tight_pitch)?, width, height],
++                 narrow(row_pitch)?,
++                 source_map(rotation, [width, height], turn),
++-                narrow(tight_words)?,
++-                into_groups[0] * local,
+++                narrow(into_row_words)?,
+++                0,
++             ))
++         };
++         let keep = into_shape(Turn::Keep)?;
++@@ -233,8 +234,8 @@ impl RotatedCopies {
++                     [narrow(row_pitch)?, stored_width, stored_height],
++                     narrow(tight_pitch)?,
++                     source_map(rotation, [width, height], Turn::Store),
++-                    narrow(stored_words)?,
++-                    back_groups[0] * local,
+++                    narrow(back_row_words)?,
+++                    0,
++                 ),
++                 at: shapes_at + SHAPE_SLOT,
++                 groups: back_groups,
++@@ -261,7 +262,10 @@ impl RotatedCopies {
++         )?;
++         let regions = [vk::BufferImageCopy {
++             buffer_offset: tight_at,
++-            buffer_row_length: 0,
+++            buffer_row_length: match tight_pitch == u64::from(width) * texel_bytes {
+++                true => 0,
+++                false => narrow(tight_pitch / texel_bytes)?,
+++            },
++             buffer_image_height: 0,
++             image_subresource: vk::ImageSubresourceLayers {
++                 aspect_mask: vk::ImageAspectFlags::COLOR,
++diff --git a/crates/metal2vulkan/src/bind/rotate_texels.rs b/crates/metal2vulkan/src/bind/rotate_texels.rs
++index 8db5185e..e7c6ba82 100644
++--- a/crates/metal2vulkan/src/bind/rotate_texels.rs
+++++ b/crates/metal2vulkan/src/bind/rotate_texels.rs
++@@ -79,6 +79,11 @@ impl RotateTexelsModule {
++     pub const SHAPE_WORDS: u32 = 13;
++     /// Invocations of one workgroup, along x: one destination word each.
++     pub const LOCAL_SIZE: u32 = 64;
+++    /// X910 (0038): the workgroup's invocations along x (destination words of a row) and y (rows)
+++    /// of the two-dimensional grid: dispatch `ceil(row_words / LOCAL_X)` by `ceil(height /
+++    /// LOCAL_Y)` groups, `row_words` the shape's word 11.
+++    pub const LOCAL_X: u32 = 8;
+++    pub const LOCAL_Y: u32 = 8;
++ 
++     /// The shape's bytes of a move of `texel_bytes` texels into a destination of `width` by
++     /// `height` texels whose rows are `pitch` bytes apart, from a source whose rows are
++@@ -166,17 +171,25 @@ struct Shape {
++     m: [Value; 6],
++ }
++ 
++-/// Where destination byte `k` reads: whether it lies in a texel, the source word holding its
++-/// byte (word 0 for one outside, which every source holds), and the byte's place in that word
++-/// in bits.
++-fn source_of(f: &mut FunctionBuilder<'_>, s: Shape, k: Value) -> BResult<(Value, Value, Value)> {
+++/// X910 (0038): where byte `column` of destination row `row` reads: whether it lies in a texel,
+++/// the source word holding its byte (word 0 for one outside, which every source holds), and the
+++/// byte's place in that word in bits. `shift` is log2 of the texel's bytes (a power of two), so
+++/// no division runs (the Adreno emulates integer division: four a word took the old kernel 8 ms
+++/// over a 1850x2962 `BGRA8Unorm` frame).
+++fn source_of(
+++    f: &mut FunctionBuilder<'_>,
+++    s: Shape,
+++    shift: Value,
+++    row: Value,
+++    column: Value,
+++) -> BResult<(Value, Value, Value)> {
++     let zero = u32_value(f, 0)?;
+++    let one = u32_value(f, 1)?;
++     let two = u32_value(f, 2)?;
++     let three = u32_value(f, 3)?;
++-    let row = f.binary(BinOp::UDiv, k, s.pitch)?;
++-    let column = f.binary(BinOp::UMod, k, s.pitch)?;
++-    let x = f.binary(BinOp::UDiv, column, s.texel_bytes)?;
++-    let in_texel = f.binary(BinOp::UMod, column, s.texel_bytes)?;
+++    let x = f.binary(BinOp::ShiftRightLogical, column, shift)?;
+++    let texel_mask = f.binary(BinOp::ISub, s.texel_bytes, one)?;
+++    let in_texel = f.binary(BinOp::BitwiseAnd, column, texel_mask)?;
++     let in_row = f.binary(BinOp::ULessThan, x, s.width)?;
++     let in_rows = f.binary(BinOp::ULessThan, row, s.height)?;
++     let inside = f.binary(BinOp::LogicalAnd, in_row, in_rows)?;
++@@ -189,19 +202,21 @@ fn source_of(f: &mut FunctionBuilder<'_>, s: Shape, k: Value) -> BResult<(Value,
++     let sx = affine(f, s.m[0], s.m[1], s.m[2])?;
++     let sy = affine(f, s.m[3], s.m[4], s.m[5])?;
++     let at_row = f.binary(BinOp::IMul, sy, s.source_pitch)?;
++-    let at_texel = f.binary(BinOp::IMul, sx, s.texel_bytes)?;
+++    let at_texel = f.binary(BinOp::ShiftLeftLogical, sx, shift)?;
++     let at = f.binary(BinOp::IAdd, at_row, at_texel)?;
++     let at = f.binary(BinOp::IAdd, at, in_texel)?;
++     let word = f.binary(BinOp::ShiftRightLogical, at, two)?;
++     let word = f.select(inside, word, zero)?;
++     let byte = f.binary(BinOp::BitwiseAnd, at, three)?;
++-    let shift = f.binary(BinOp::ShiftLeftLogical, byte, three)?;
++-    Ok((inside, word, shift))
+++    let bit = f.binary(BinOp::ShiftLeftLogical, byte, three)?;
+++    Ok((inside, word, bit))
++ }
++ 
++ /// The module as a typed module, before serialization: the module [`rotate_texels_module`]
++ /// serializes, which the CPU interpreter runs. Its bindings are the symbols `SOURCE`,
++-/// `DESTINATION` and `SHAPE` (the module docs).
+++/// `DESTINATION` and `SHAPE` (the module docs). X910 (0038): a two-dimensional grid,
+++/// invocation `(gx, gy)` writing word `gx` of destination row `gy` (shape word 11 the words a
+++/// row writes, word 12 unused); the bytes past a row's words are left alone.
++ fn typed_module() -> BResult<TypedModule> {
++     let mut b = ModuleBuilder::new();
++     let u32_ = b.ty(Type::Int {
++@@ -243,21 +258,32 @@ fn typed_module() -> BResult<TypedModule> {
++             field(&mut f, 10)?,
++         ],
++     };
++-    let words = field(&mut f, 11)?;
++-    let grid_width = field(&mut f, 12)?;
++-    let row = f.binary(BinOp::IMul, gy, grid_width)?;
++-    let i = f.binary(BinOp::IAdd, row, gx)?;
++-    let inside = f.binary(BinOp::ULessThan, i, words)?;
+++    let row_words = field(&mut f, 11)?;
+++    // log2 of the texel's bytes (1, 2, 4, 8 or 16).
+++    let mut shift = zero;
+++    for bound in [2u32, 4, 8, 16] {
+++        let bound_v = u32_value(&mut f, bound)?;
+++        let below = f.binary(BinOp::ULessThan, s.texel_bytes, bound_v)?;
+++        let one = u32_value(&mut f, 1)?;
+++        let step = f.select(below, zero, one)?;
+++        shift = f.binary(BinOp::IAdd, shift, step)?;
+++    }
+++    let in_words = f.binary(BinOp::ULessThan, gx, row_words)?;
+++    let in_rows = f.binary(BinOp::ULessThan, gy, s.height)?;
+++    let inside = f.binary(BinOp::LogicalAnd, in_words, in_rows)?;
++     let moved: ArmFn<'_, ()> = Box::new(move |f, _| {
++         let two = u32_value(f, 2)?;
++         let three = u32_value(f, 3)?;
++-        let first = f.binary(BinOp::ShiftLeftLogical, i, two)?;
+++        let pitch_words = f.binary(BinOp::ShiftRightLogical, s.pitch, two)?;
+++        let row_at = f.binary(BinOp::IMul, gy, pitch_words)?;
+++        let i = f.binary(BinOp::IAdd, row_at, gx)?;
+++        let first = f.binary(BinOp::ShiftLeftLogical, gx, two)?;
++         let at_word = f.access_chain(destination, &[zero, i])?;
++         let partial = f.binary(BinOp::BitwiseAnd, s.texel_bytes, three)?;
++         let whole = f.binary(BinOp::IEqual, partial, zero)?;
++         // A word of one texel, moved as one.
++         let as_word: ArmFn<'_, ()> = Box::new(move |f, _| {
++-            let (inside, word, _) = source_of(f, s, first)?;
+++            let (inside, word, _) = source_of(f, s, shift, gy, first)?;
++             let p = f.access_chain(source, &[zero, word])?;
++             let v = f.load(p, MemAccess::default())?;
++             let v = f.select(inside, v, zero)?;
++@@ -270,11 +296,11 @@ fn typed_module() -> BResult<TypedModule> {
++             let mut assembled = zero;
++             for j in 0..4u32 {
++                 let offset = u32_value(f, j)?;
++-                let k = f.binary(BinOp::IAdd, first, offset)?;
++-                let (inside, word, shift) = source_of(f, s, k)?;
+++                let column = f.binary(BinOp::IAdd, first, offset)?;
+++                let (inside, word, bit) = source_of(f, s, shift, gy, column)?;
++                 let p = f.access_chain(source, &[zero, word])?;
++                 let v = f.load(p, MemAccess::default())?;
++-                let v = f.binary(BinOp::ShiftRightLogical, v, shift)?;
+++                let v = f.binary(BinOp::ShiftRightLogical, v, bit)?;
++                 let v = f.binary(BinOp::BitwiseAnd, v, mask)?;
++                 let v = f.select(inside, v, zero)?;
++                 let place = u32_value(f, 8 * j)?;
++@@ -294,8 +320,8 @@ fn typed_module() -> BResult<TypedModule> {
++         ExecModel::GLCompute,
++         id,
++         vec![ExecMode::LocalSize {
++-            x: RotateTexelsModule::LOCAL_SIZE,
++-            y: 1,
+++            x: RotateTexelsModule::LOCAL_X,
+++            y: RotateTexelsModule::LOCAL_Y,
++             z: 1,
++         }],
++     )?;
+diff --git a/bridge/patches/0039-shadow-copy-back-not-merged.patch b/bridge/patches/0039-shadow-copy-back-not-merged.patch
+new file mode 100644
+index 0000000..6d555d6
+--- /dev/null
++++ b/bridge/patches/0039-shadow-copy-back-not-merged.patch
+@@ -0,0 +1,35 @@
++diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
++index e6d852a3..701cdf46 100644
++--- a/crates/metal2vulkan-runtime/src/shadow.rs
+++++ b/crates/metal2vulkan-runtime/src/shadow.rs
++@@ -516,6 +516,21 @@ impl ShadowStaging {
++     }
++ }
++ 
+++/// X910 (0039): whether a shadow over bytes another writer may write merges its commands' writes
+++/// back (`shadow_merge.rs`) rather than copying its texels back. On the Adreno 740 the merge of a
+++/// 1850x2962 `BGRA8Unorm` surface's shadow took a kernel of 8.3 ms after two copies of the box,
+++/// in every frame of an app's open and close animation; a copy back takes about 1 ms. The render
+++/// server alone writes the surfaces it renders, so the copy back writes the bytes the merge would.
+++/// Opt-in: only a process with `M2V_SHADOW_COPY_BACK=1` in its environment copies back (the render
+++/// server's job sets it); every other process keeps the merge (a CPU or another queue writing the
+++/// same bytes while the command buffer runs, whose writes to texels no command wrote Metal keeps).
+++/// With the copy back on in every process, the system froze as the widget renderer drew its first
+++/// widgets (perf33, perf34).
+++fn merges_enabled() -> bool {
+++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+++    *ON.get_or_init(|| !std::env::var_os("M2V_SHADOW_COPY_BACK").is_some_and(|v| v == "1"))
+++}
+++
++ impl ShadowCopies {
++     /// Whether the shadow is a large IOSurface plane's, from which its copies in count apart
++     /// (`WorkCounts::shadow_texels_first_copied_in_large_surfaces` and kin): a texture over an
++@@ -814,7 +829,7 @@ impl ShadowCopies {
++     pub(super) fn merges_back(&self) -> bool {
++         let bytes = matches!(&self.source, ShadowSource::Bytes { .. });
++         let other_writer = self.backing != Backing::PrivateBuffer || !self.tracked;
++-        bytes && other_writer && !self.drops_writes && self.unmerged().is_none()
+++        bytes && other_writer && !self.drops_writes && self.unmerged().is_none() && merges_enabled()
++     }
++ 
++     /// Whether two shadowed textures copy some of the same truth.
+diff --git a/bridge/patches/0040-padded-rows-in-place.patch b/bridge/patches/0040-padded-rows-in-place.patch
+new file mode 100644
+index 0000000..dc8af52
+--- /dev/null
++++ b/bridge/patches/0040-padded-rows-in-place.patch
+@@ -0,0 +1,35 @@
++diff --git a/crates/metal2vulkan-runtime/src/linear_plan.rs b/crates/metal2vulkan-runtime/src/linear_plan.rs
++index ab2551eb..cc5d3af6 100644
++--- a/crates/metal2vulkan-runtime/src/linear_plan.rs
+++++ b/crates/metal2vulkan-runtime/src/linear_plan.rs
++@@ -875,10 +875,29 @@ pub(super) fn aliases(
++         && image.offset == 0
++         && image.row_pitch == layout.row_pitch
++         && (layout.slices == 1 || image.array_pitch == layout.slice_pitch)
++-        && texels_alone(layout, image.subresource, image.array_pitch)
+++        && (texels_alone(layout, image.subresource, image.array_pitch)
+++            || padded_alone(layout, image.subresource, room))
++         && image.size <= room
++ }
++ 
+++/// X910 (0040): with `M2V_PADDED_IN_PLACE=1` in a process's environment, a one-slice texture whose
+++/// rows lie with bytes between them aliases a linear image whose subresource ends within the
+++/// buffer. Those are the rows `HostPageTexturePolicy::InPlaceWrites` lets an image hold (it lifts
+++/// `holding`'s refusal before any image is made, a written texture's only where its tile stores
+++/// stay within its rows and the buffer, `tile_store_fits`), yet `texels_alone` refused every one,
+++/// so each was a shadow: a copy in, a copy back and a merge around every pass that drew into it, in
+++/// every frame of an animation (a window server's icons and snapshots, 52 to 1850 texels wide, rows
+++/// padded to 64 bytes). The bytes such an image holds past the texels are the rows' padding, which
+++/// the policy gives up, and the last row's, which lie within the buffer.
+++fn padded_alone(layout: &BufferLayout, size: u64, room: u64) -> bool {
+++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+++    *ON.get_or_init(|| std::env::var_os("M2V_PADDED_IN_PLACE").is_some_and(|v| v == "1"))
+++        && layout.slices == 1
+++        && layout.shared_bytes() == 0
+++        && apart(layout).0
+++        && size <= room
+++}
+++
++ /// Whether an image over `layout`'s texels, for a texture of Metal `usage`, may hold them: where
++ /// its rows (and slices) lie one after another, or it has one row (one slice); else why not,
++ /// where consecutive rows share bytes (an IOSurface plane's on Metal's GPU, which no image holds
+diff --git a/bridge/patches/0041-shadow-log.patch b/bridge/patches/0041-shadow-log.patch
+new file mode 100644
+index 0000000..d090b69
+--- /dev/null
++++ b/bridge/patches/0041-shadow-log.patch
+@@ -0,0 +1,66 @@
++diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
++index ade53fd0..91c3ffd2 100644
++--- a/crates/metal2vulkan-runtime/src/texture.rs
+++++ b/crates/metal2vulkan-runtime/src/texture.rs
++@@ -2433,6 +2433,17 @@ impl Device {
++             });
++         }
++         let (offset, bytes_per_row) = (texels.layout.offset, texels.layout.row_pitch);
+++        shadow_log(|| {
+++            let [width, height, _] = layout.extent;
+++            format!(
+++                "{width}x{height} {:?} offset {offset} pitch {bytes_per_row} row_bytes {} buffer {} usage {:#x} class {:?}: {why}",
+++                descriptor.pixel_format,
+++                texels.layout.row_bytes,
+++                texels.buffer.length(),
+++                usage.as_raw(),
+++                class
+++            )
+++        });
++         self.degrade(Degradation::ShadowedTexture, || {
++             let format = descriptor.pixel_format;
++             let [width, height, _] = layout.extent;
++@@ -6108,3 +6119,22 @@ impl Upload<'_> {
++         }
++     }
++ }
+++
+++/// X910 (0041): with `M2V_SHADOW_LOG=<file>` in a process's environment, each texture made a shadow over a buffer or host
+++/// pages appends one line to the file (its size, format, offset, row pitch, row bytes, buffer length, usage, pages class and why),
+++/// the first 4000: the reasons a window server's per-frame shadows are made, which the notices announce once per kind.
+++fn shadow_log(line: impl FnOnce() -> String) {
+++    use std::io::Write;
+++    use std::sync::atomic::{AtomicU32, Ordering};
+++    static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+++    static COUNT: AtomicU32 = AtomicU32::new(0);
+++    let Some(path) = PATH.get_or_init(|| std::env::var_os("M2V_SHADOW_LOG")) else {
+++        return;
+++    };
+++    if COUNT.fetch_add(1, Ordering::Relaxed) >= 4000 {
+++        return;
+++    }
+++    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+++        let _ = writeln!(file, "{}", line());
+++    }
+++}
++diff --git a/crates/metal2vulkan-runtime/src/texture/heap.rs b/crates/metal2vulkan-runtime/src/texture/heap.rs
++index f33c13af..a701ee01 100644
++--- a/crates/metal2vulkan-runtime/src/texture/heap.rs
+++++ b/crates/metal2vulkan-runtime/src/texture/heap.rs
++@@ -3251,6 +3251,16 @@ impl Device {
++         if let Some(stand_in) = stand_in {
++             drop(image.present_stand_in(stand_in));
++         }
+++        if route != AliasRoute::Direct {
+++            super::shadow_log(|| {
+++                let [width, height, depth] = p.layout.extent;
+++                format!(
+++                    "heap {width}x{height}x{depth} {:?} usage {:#x} route {route:?} host {host} at {at}",
+++                    p.layout.pixel_format,
+++                    descriptor.usage.as_raw()
+++                )
+++            });
+++        }
++         self.degrade_alias_route(route, &p.layout);
++         let image = match twinned {
++             true => self.with_decoded_twin(image, &p.layout, descriptor, false)?,
+diff --git a/bridge/patches/0042-read-textures-past-host-memory.patch b/bridge/patches/0042-read-textures-past-host-memory.patch
+new file mode 100644
+index 0000000..222d560
+--- /dev/null
++++ b/bridge/patches/0042-read-textures-past-host-memory.patch
+@@ -0,0 +1,36 @@
++diff --git a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
++index d6df1d2c..26f13032 100644
++--- a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
+++++ b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
++@@ -140,6 +140,7 @@ impl Device {
++         };
++         let raw = made.raw;
++         let raw_device = self.shared().vk();
+++        let room = room + read_overshoot_slack(descriptor, &layout, room);
++         if let Err(refused) = placed(&made.requirements, at, room, type_index) {
++             // SAFETY: the image is live and unbound, and no command uses it.
++             unsafe { release::object(raw_device, raw) };
++@@ -640,6 +641,23 @@ fn watched(watch: &InPlaceWatch) -> Option<Arc<Image>> {
++     image.upgrade()?.downcast::<Image>().ok()
++ }
++ 
+++/// X910 (0042): with `M2V_READ_OVERSHOOT=1` in a process's environment, the bytes past the buffer's memory an image made for
+++/// host allocations may take where Metal reads the texture alone (usage `ShaderRead`, no render target, shader write or
+++/// atomics) and its texels lie inside the memory: two pages. The driver's linear image rounds its rows up to four and its size
+++/// up to a page (Turnip), so a texture over the last rows of a host allocation (a window server's labels, glyphs and images,
+++/// 64 bytes to a page short) was a shadow copied in at every use. A read stays inside the texels and a copy inside its region:
+++/// no access reaches the rows the rounding adds.
+++fn read_overshoot_slack(descriptor: &TextureDescriptor, layout: &BufferLayout, room: u64) -> u64 {
+++    use metal2vulkan::metal::TextureUsage;
+++    static ON: OnceLock<bool> = OnceLock::new();
+++    let on = *ON.get_or_init(|| std::env::var_os("M2V_READ_OVERSHOOT").is_some_and(|v| v == "1"));
+++    let writes = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE | TextureUsage::SHADER_ATOMIC;
+++    if !on || descriptor.usage.intersects(writes) || layout.end() - layout.offset > room {
+++        return 0;
+++    }
+++    2 * 4096
+++}
+++
++ /// Whether an image of `requirements` bound at `at` of memory of type `type_index`, with `room`
++ /// bytes from there to the memory's end, lies in its place: at a multiple of its alignment, its
++ /// size inside the memory, in a type it takes; why not.
+diff --git a/bridge/patches/0043-no-kept-barriers-switch.patch b/bridge/patches/0043-no-kept-barriers-switch.patch
+new file mode 100644
+index 0000000..85bc627
+--- /dev/null
++++ b/bridge/patches/0043-no-kept-barriers-switch.patch
+@@ -0,0 +1,17 @@
++diff --git a/crates/metal2vulkan-runtime/src/command_buffer/kept_barriers.rs b/crates/metal2vulkan-runtime/src/command_buffer/kept_barriers.rs
++index 27c5b6be..5802ab2f 100644
++--- a/crates/metal2vulkan-runtime/src/command_buffer/kept_barriers.rs
+++++ b/crates/metal2vulkan-runtime/src/command_buffer/kept_barriers.rs
++@@ -316,6 +316,12 @@ impl KeptBarriers {
++         stamps: Option<SlotStamps>,
++         at: u64,
++     ) -> Result<Option<vk::CommandBuffer>, Error> {
+++        // X910 (0043): `M2V_NO_KEPT_BARRIERS=1` keeps none, so each batch records its barriers in a command buffer of its own
+++        // (a diagnostic: a driver trace that stamps a command buffer as it is recorded times every one of them).
+++        static NONE_KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+++        if *NONE_KEPT.get_or_init(|| std::env::var_os("M2V_NO_KEPT_BARRIERS").is_some_and(|v| v == "1")) {
+++            return Ok(None);
+++        }
++         let shared = device.shared();
++         let completed = shared.queues[queue].completed_value();
++         if self.queues.len() <= queue {
+diff --git a/bridge/patches/0044-heap-textures-device-sizes.patch b/bridge/patches/0044-heap-textures-device-sizes.patch
+new file mode 100644
+index 0000000..4463499
+--- /dev/null
++++ b/bridge/patches/0044-heap-textures-device-sizes.patch
+@@ -0,0 +1,39 @@
++diff --git a/crates/metal2vulkan-runtime/src/texture/heap.rs b/crates/metal2vulkan-runtime/src/texture/heap.rs
++index a701ee01..fa2542da 100644
++--- a/crates/metal2vulkan-runtime/src/texture/heap.rs
+++++ b/crates/metal2vulkan-runtime/src/texture/heap.rs
++@@ -1804,6 +1804,24 @@ impl Device {
++             };
++             match held_to_metal(images, metal, shape) {
++                 HeldToMetal::Images => size_and_align = metal,
+++                // X910 (0044): with `M2V_HEAP_DEVICE_SIZES=1`, a colour texture whose images do not fit Metal's answer
+++                // keeps the device's answer (the larger of the two) and its image in the heap's memory, as one that
+++                // cannot be a shadow does, instead of a shadow of the heap's bytes in memory of its own: a window
+++                // server sizes and places its heaps' textures by the answers it is given, and every pass that draws
+++                // into a shadow copies it in and back (iPadOS 27's backboardd: about 3,400 heap textures in Metal's
+++                // tiles per run of app opens, icons to a 1850x2962 snapshot, every frame of an animation).
+++                HeldToMetal::Shadow
+++                    if heap_device_sizes()
+++                        && !shape.multisample
+++                        && !shape.four_two_two
+++                        && !matches!(image.route, AliasRoute::Shadow | AliasRoute::MemoryShadow) =>
+++                {
+++                    past_metal = Some(metal);
+++                    size_and_align = SizeAndAlign {
+++                        size: size_and_align.size.max(metal.size),
+++                        align: size_and_align.align.max(metal.align),
+++                    };
+++                }
++                 HeldToMetal::Shadow => {
++                     // A multisample image, which no copy of rows shadows, lies in memory of its
++                     // own, as one the heap's memory cannot hold (above); any other is a shadow of
++@@ -3878,3 +3896,9 @@ impl Device {
++         })
++     }
++ }
+++
+++/// Whether `M2V_HEAP_DEVICE_SIZES=1` is in the process's environment (0044).
+++fn heap_device_sizes() -> bool {
+++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+++    *ON.get_or_init(|| std::env::var_os("M2V_HEAP_DEVICE_SIZES").is_some_and(|v| v == "1"))
+++}
+diff --git a/bridge/patches/0045-kept-empty-cap.patch b/bridge/patches/0045-kept-empty-cap.patch
+new file mode 100644
+index 0000000..3459f56
+--- /dev/null
++++ b/bridge/patches/0045-kept-empty-cap.patch
+@@ -0,0 +1,77 @@
++diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
++index f8962ff4..b07d9a7a 100644
++--- a/crates/metal2vulkan-runtime/src/memory.rs
+++++ b/crates/metal2vulkan-runtime/src/memory.rs
++@@ -78,6 +78,22 @@ pub(super) const KEPT_EMPTY_BLOCKS: usize = 2;
++ /// ([`Pool::stale`]): a frame's dip comes back well within it.
++ pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(1);
++ 
+++/// X910 (bridge patch 0045): the most bytes of kept empty pooled blocks a device holds over all of
+++/// its pools ([`Memory::cap_kept`]), `M2V_KEPT_EMPTY_MIB` (unset or 0 = no limit; t3 with 128 saw
+++/// three times the block allocations for little memory). Every pool
+++/// kept one empty block for good ([`KEPT_EMPTY_BLOCKS`], [`Pool::stale`] keeps the last), so an
+++/// iPadOS render server with seven pools held 442 MiB of empty wired GPU memory at rest (t1
+++/// telemetry `MEM ... empty 442`) while the system killed Safari's web content for memory.
+++fn kept_empty_cap() -> u64 {
+++    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+++    *CAP.get_or_init(|| {
+++        match std::env::var("M2V_KEPT_EMPTY_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+++            Some(0) | None => u64::MAX,
+++            Some(mib) => mib.saturating_mul(1 << 20),
+++        }
+++    })
+++}
+++
++ /// The least bytes of a pooled placement the memory log names as it is placed and returned
++ /// (`memory_log.rs`): a few such placements fill a block, so their comings and goings are what
++ /// makes and frees blocks.
++@@ -1530,6 +1546,11 @@ impl Memory {
++         let now = Instant::now();
++         let pool = self.pool(holds, type_index);
++         let (freed, stale) = (pool.release(block, offset, size, now), pool.stale(now));
+++        let kept_now = freed.is_none()
+++            && (pool.blocks.get(block).and_then(Option::as_ref)).is_some_and(PoolBlock::kept);
+++        if kept_now {
+++            self.cap_kept(device);
+++        }
++         if let Some(stale) = stale {
++             if holds == Holds::Images && stale.plain() {
++                 self.keep_spare(device, (holds, type_index), stale, now);
++@@ -1556,6 +1577,37 @@ impl Memory {
++         }
++     }
++ 
+++    /// Free kept empty pooled blocks, the one that emptied earliest first over all pools, until
+++    /// they hold at most [`kept_empty_cap`] bytes (bridge patch 0045). A block made for room and
+++    /// never placed in (no emptied time) stays: the encodings are about to place in it.
+++    fn cap_kept(&mut self, device: &ash::Device) {
+++        let cap = kept_empty_cap();
+++        loop {
+++            let mut total = 0u64;
+++            let mut oldest: Option<(usize, usize, Instant)> = None;
+++            for (p, pool) in self.pools.iter().enumerate() {
+++                for (i, slot) in pool.blocks.iter().enumerate() {
+++                    let Some(kept) = slot.as_ref().filter(|b| b.kept()) else {
+++                        continue;
+++                    };
+++                    total += kept.payload.size;
+++                    if let Some(at) = kept.emptied {
+++                        if oldest.map_or(true, |(_, _, o)| at < o) {
+++                            oldest = Some((p, i, at));
+++                        }
+++                    }
+++                }
+++            }
+++            if total <= cap {
+++                return;
+++            }
+++            let Some((p, i, _)) = oldest else { return };
+++            let Some(block) = self.pools[p].take(i) else { return };
+++            // SAFETY: nothing is placed in a kept empty block, and no command reads it.
+++            drop(unsafe { self.let_go(device, block, FreeCause::KeptStale, None) });
+++        }
+++    }
+++
++     /// Release every kept empty pooled block of memory type `type_index`, of buffers and of
++     /// images, as a block of that type fails to be made ([`place`]): how many went.
++     fn release_kept(&mut self, device: &ash::Device, type_index: u32) -> usize {
+diff --git a/bridge/patches/0046-linked-function-constants.patch b/bridge/patches/0046-linked-function-constants.patch
+new file mode 100644
+index 0000000..1985520
+--- /dev/null
++++ b/bridge/patches/0046-linked-function-constants.patch
+@@ -0,0 +1,125 @@
++diff --git a/crates/metal2vulkan-air/src/canon/link.rs b/crates/metal2vulkan-air/src/canon/link.rs
++index 87bdea79..1f521b54 100644
++--- a/crates/metal2vulkan-air/src/canon/link.rs
+++++ b/crates/metal2vulkan-air/src/canon/link.rs
++@@ -677,7 +677,7 @@ fn unimported_samplers(
++                     src_imports.insert(items)
++                 }
++             };
++-            let plan = match plan(code, f, src_imports, layout, m, held)? {
+++            let plan = match plan(code, f, src_imports, layout, false, m, held)? {
++                 Ok(plan) => plan,
++                 Err(_) => {
++                     unknown = true;
++@@ -747,9 +747,32 @@ fn import_linked(
++         Err(e) => return Ok((Err(e.clone()), tables)),
++         Ok(code) => code,
++     };
+++    // X910 (bridge patch 0046): a linked module that declares function constants or has a static
+++    // initializer is specialized with the values its MTLFunction was made with (Metal resolves
+++    // them before linking, see `plan`), so RenderBox's ABI-1 custom effects (`glassBackground_v1`,
+++    // `displacementMap_v1`: `[[function_constant(1)]] RB::shaderVariant`, copied by a static
+++    // initializer) link into `custom_effect_fragment` as `custom_fn`. Icon glyphs and glass
+++    // effects were refused as `Linking` before.
+++    let folded_code;
+++    let folded_name;
+++    let (code, f, folded) = if !code.abi.function_constants.is_empty() || static_initializer(code) {
+++        match specialize_linked_code(code, f, m)? {
+++            Err(refusal) => return Ok((Err(refusal), tables)),
+++            Ok(c) => {
+++                folded_code = c;
+++                folded_name = LinkedName {
+++                    constants: Ok(BTreeMap::new()),
+++                    ..f.clone()
+++                };
+++                (&folded_code, &folded_name, true)
+++            }
+++        }
+++    } else {
+++        (code, f, false)
+++    };
++     let src_imports = imports(code.module.parts(), m)?;
++     *held += src_imports.len() * std::mem::size_of::<Item>();
++-    let plan = match plan(code, f, &src_imports, brought.layout, m, held)? {
+++    let plan = match plan(code, f, &src_imports, brought.layout, folded, m, held)? {
++         Err(refusal) => return Ok((Err(refusal), tables)),
++         Ok(plan) => plan,
++     };
++@@ -783,6 +806,7 @@ fn plan(
++     f: &LinkedName,
++     imports: &[Item],
++     layout: &DataLayout,
+++    folded: bool,
++     m: &mut Meter,
++     held: &mut usize,
++ ) -> Result<Result<Plan, Error>, Error> {
++@@ -823,7 +847,9 @@ fn plan(
++     if l.module.data_layout() != layout {
++         return Ok(Err(link_problem(name, LinkProblem::DataLayout)));
++     }
++-    if static_initializer(l) {
+++    // A folded module (`specialize_linked_code`) keeps its static initializer function, reached
+++    // only through `llvm.global_ctors`: its stores are already the globals' initializers.
+++    if !folded && static_initializer(l) {
++         return Ok(Err(not_implemented(name, "air.static_init")));
++     }
++     let visible = l.abi.visible_functions.iter().find(|v| {
++@@ -841,6 +867,58 @@ fn plan(
++     reach(l, Item::Func(func), imports, m, held)
++ }
++ 
+++/// X910 (bridge patch 0046): `code` specialized with the function-constant values of `f`, as Metal
+++/// resolves a specialized `MTLFunction`'s constants before linking it: the values become the
+++/// constant globals' initializers, the static initializers are evaluated into initializers, and
+++/// the ABI declares no constant any more. `Ok(Err)` is the stub's refusal (a constant left without
+++/// a value, a value of the wrong type, an initializer the interpreter cannot evaluate); an outer
+++/// error is a budget stop, a cancellation or an internal failure.
+++fn specialize_linked_code(
+++    code: &LinkedCode,
+++    f: &LinkedName,
+++    m: &mut Meter,
+++) -> Result<Result<LinkedCode, Error>, Error> {
+++    // A budget stop or a cancellation stops the whole attempt; anything else refuses this import
+++    // the way linking refused it before (not implemented), naming the linked function.
+++    let sorted = |e: Error, key: &'static str| -> Result<Error, Error> {
+++        match e {
+++            Error::Budget(_) | Error::Cancelled => Err(e),
+++            Error::InvalidRequest(r) => Ok(Error::InvalidRequest(r)),
+++            _ => Ok(not_implemented(&f.name, key)),
+++        }
+++    };
+++    let consts = match &f.constants {
+++        Ok(c) => c,
+++        Err(e) => return Ok(Err(e.clone())),
+++    };
+++    let (pending, fcs) = match super::fc::check(&code.module, &code.abi, consts, m) {
+++        Ok(v) => v,
+++        Err(e) => return Ok(Err(sorted(e, "air.function_constants")?)),
+++    };
+++    if fcs.values().any(|state| !state.supplied) {
+++        return Ok(Err(not_implemented(&f.name, "air.function_constants")));
+++    }
+++    let mut parts = code.module.clone().into_parts();
+++    if let Err(e) = super::fc::bind(&parts.types, &mut parts.consts, &mut parts.globals, &pending, m) {
+++        return Ok(Err(sorted(e, "air.function_constants")?));
+++    }
+++    if let Err(e) = super::static_init::evaluate(
+++        &mut parts,
+++        &fcs,
+++        super::static_init::Unevaluable::Refuse,
+++        m,
+++    ) {
+++        return Ok(Err(sorted(e, "air.static_init")?));
+++    }
+++    let module = match Module::new(parts, m) {
+++        Ok(module) => module,
+++        Err(e) => return Ok(Err(sorted(e, "air.static_init")?)),
+++    };
+++    let mut abi = code.abi.clone();
+++    abi.function_constants.clear();
+++    Ok(Ok(LinkedCode { module, abi }))
+++}
+++
++ /// Whether `l` defines a static initializer, which linking does not run.
++ fn static_initializer(l: &LinkedCode) -> bool {
++     l.module
+diff --git a/bridge/patches/0047-relaxed-half.patch b/bridge/patches/0047-relaxed-half.patch
+new file mode 100644
+index 0000000..5849066
+--- /dev/null
++++ b/bridge/patches/0047-relaxed-half.patch
+@@ -0,0 +1,49 @@
++diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
++index 5c5d8c3a..e2566cce 100644
++--- a/crates/metal2vulkan/src/device/profile.rs
+++++ b/crates/metal2vulkan/src/device/profile.rs
++@@ -438,6 +438,10 @@ fn fingerprint_of(fields: &ProfileFields) -> Hash256 {
++     note_fingerprint_derived();
++     let mut h = Hashing(Sha256::new());
++     h.0.update(b"metal2vulkan/device-profile/v1\0");
+++    // X910 (bridge patch 0047): modules made with `half` results unrounded are another kind.
+++    if crate::lower::arith::narrow::relaxed_half() {
+++        h.0.update(b"x910-relaxed-half\0");
+++    }
++     // `Hashing` never fails, and `Debug` of these plain-data types only fails when the
++     // writer does.
++     let _ = write!(h, "{:?}", fields);
++diff --git a/crates/metal2vulkan/src/lower/arith/narrow.rs b/crates/metal2vulkan/src/lower/arith/narrow.rs
++index a6fdb79d..57bd7fd2 100644
++--- a/crates/metal2vulkan/src/lower/arith/narrow.rs
+++++ b/crates/metal2vulkan/src/lower/arith/narrow.rs
++@@ -109,6 +109,9 @@ pub fn round_words_in(q: QuantizeForm, f: Form) -> u32 {
++ pub fn round(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
++     match f.held {
++         Held::Float(FloatFmt::Half) => {
+++            if relaxed_half() {
+++                return Ok(x);
+++            }
++             let wide = f.with(Held::Float(FloatFmt::F32));
++             match fb.module().quantize_form() {
++                 QuantizeForm::Converted => converted(fb, wide, x),
++@@ -128,6 +131,19 @@ pub fn round(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value>
++     }
++ }
++ 
+++/// X910 (bridge patch 0047): with `M2V_RELAXED_HALF=1` in the process's environment, a `half`
+++/// result held widened in `f32` is not rounded to `half` ([`round`]): Core Animation's shaders do
+++/// most of their arithmetic in `half`, and every rounding was a conversion to 16 bits and back
+++/// (two `OpFConvert`s, `NoContraction` under [`QuantizeForm::Controlled`]) after each operation, so
+++/// its full-screen material passes ran 400-900 instructions a pixel on the Adreno (perf44a). The
+++/// values only gain precision; stores to `half` memory still convert. Opt-in (set in the render
+++/// server's job environment); the device profile's fingerprint changes with it, so the pipeline
+++/// cache keeps the two kinds of module apart.
+++pub fn relaxed_half() -> bool {
+++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+++    *ON.get_or_init(|| std::env::var("M2V_RELAXED_HALF").is_ok_and(|v| v.trim() == "1"))
+++}
+++
++ /// How profile `p`'s modules round an `f32` to `half` ([`QuantizeForm`]): the device's conversion
++ /// to 16 bits and back under the float controls that make it Metal's by the Vulkan spec where the
++ /// profile has `shaderFloat16` and them ([`QuantizeForm::Controlled`], [`controlled_modes`]), else
+diff --git a/bridge/patches/0048-log-compute-spec.patch b/bridge/patches/0048-log-compute-spec.patch
+new file mode 100644
+index 0000000..1398076
+--- /dev/null
++++ b/bridge/patches/0048-log-compute-spec.patch
+@@ -0,0 +1,38 @@
++diff --git a/crates/metal2vulkan-runtime/src/pipeline/dispatch_making.rs b/crates/metal2vulkan-runtime/src/pipeline/dispatch_making.rs
++index 662bcf7c..51f84dca 100644
++--- a/crates/metal2vulkan-runtime/src/pipeline/dispatch_making.rs
+++++ b/crates/metal2vulkan-runtime/src/pipeline/dispatch_making.rs
++@@ -153,6 +153,16 @@ impl Variant {
++                 None => RegionPipeline::Making(pending),
++             },
++             Begun::Yours(ticket) => {
+++                // X910 (bridge patch 0048): M2V_LOG_COMPUTE_SPEC=1 prints each pooled region pipeline's specialization values and the
+++                // pixel formats bound at kernel texture slots 0-3 on standard error.
+++                static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+++                if *LOG.get_or_init(|| std::env::var("M2V_LOG_COMPUTE_SPEC").is_ok_and(|v| v.trim() == "1")) {
+++                    use metal2vulkan::pipeline::{SlotClass, SlotRef, Stage};
+++                    let bound: Vec<_> = (0..4)
+++                        .map(|index| formats(SlotRef { stage: Stage::Kernel, class: SlotClass::Texture, index }))
+++                        .collect();
+++                    eprintln!("m2v pooled region pipeline: {:?} textures {:?}", self.constants(&key), bound);
+++                }
++                 let counts = &self.objects.device.shared().counts;
++                 match tile {
++                     true => counts.tile_pipeline_pooled(),
++diff --git a/crates/metal2vulkan-runtime/src/pipeline/mod.rs b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
++index 0f549a8f..d02b148e 100644
++--- a/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+++++ b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
++@@ -1689,6 +1689,12 @@ impl Variant {
++     ) -> Result<Arc<RawPipeline>, Error> {
++         let key = RegionKey::of(region);
++         let made = self.pipelines.get_or_make(&key, || {
+++            // X910 (bridge patch 0048): M2V_LOG_COMPUTE_SPEC=1 prints each new compute region pipeline's specialization values
+++            // on standard error (Core Image's stitched 2x Lanczos came out transparent: is its sampler state what it reads?).
+++            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+++            if *LOG.get_or_init(|| std::env::var("M2V_LOG_COMPUTE_SPEC").is_ok_and(|v| v.trim() == "1")) {
+++                eprintln!("m2v compute region pipeline: {:?}", self.constants(&key));
+++            }
++             let made = self
++                 .objects
++                 .pipeline(&key, graphics::Notices::Now(Some(formats)))?;

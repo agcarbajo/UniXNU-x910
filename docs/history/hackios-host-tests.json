@@ -1,0 +1,19 @@
+{
+  "date": "2026-10-22",
+  "commit": "8e61187098f2c26c5daee8f9f72b6416aa64b9ab",
+  "hardware_access": false,
+  "environment": "WSL Ubuntu; clean LF checkout of the inspected commit",
+  "scope": "QMI helpers without external ath11k tables, and synthetic WPA2 vectors only",
+  "results": [
+    {
+      "suite": "qmi-test",
+      "exit_code": 0,
+      "output": "qmi-test: no ath11k sources in /home/agcar/hackios-reference-20261022/xnu-deps/build/ath11k/src/ath11k: only the tests that need none\nok    the coding, tables of our own, bytes by hand (23 checks)\nqmi: a message nobody handles: type 4, id 0x99, 7 bytes (said once)\nqmi: message 0x78 (type 4, 11 bytes) cannot be decoded: -22 (said once)\nqmi: a datagram of 5 bytes from 7:16385 is no message we take (said once)\nok    the helpers over a made-up router (35 checks)\n58 checks, 0 failed\n"
+    },
+    {
+      "suite": "wpa-test",
+      "exit_code": 0,
+      "output": "195 checks, 0 failed\n"
+    }
+  ]
+}

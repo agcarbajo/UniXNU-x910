@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+driver=clang-22
+[[ "$(basename "$0")" == *++ ]] && driver=clang++-22
+args=()
+for option in "$@"; do
+  case "$option" in
+    -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang|-fapple-kext-vtable-verify) ;;
+    *) args+=("$option");;
+  esac
+done
+exec "$driver" --target=arm64-apple-ios17.0 -fuse-ld=/usr/bin/ld64.lld-22 \
+  -include "$X910_LINUX_ROOT/hostinc/xnu_clang_compat.h" "${args[@]}"

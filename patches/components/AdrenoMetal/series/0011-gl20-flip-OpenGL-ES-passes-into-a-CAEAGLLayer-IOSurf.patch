@@ -1,0 +1,109 @@
+From 69a5e5b77515ee1718afe6d7361675eb36dbfb9c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 03:18:18 +0100
+Subject: [PATCH 11/13] gl20: flip OpenGL ES passes into a CAEAGLLayer
+ IOSurface in y
+
+AppleMetalGLRenderer stores a framebuffer bottom row first (negative-height
+viewport) unless the context marks the drawable inverted
+(GLDContextRec::drawableInvert, config bit 0x20 for the default
+framebuffer), which here it never does, while QuartzCore shows the
+CAEAGLLayer image queue's IOSurface top row first: Geometry Dash showed
+upside down (glp11). A pass with openGLModeEnabled whose colour 0 is an
+IOSurface texture gets its viewports, scissors and front face flipped as
+the renderer would set them for an inverted drawable. Switch off with
+/private/var/ngpu/debug/no-gl-flip.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 40 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 0815456..9caee65 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2438,7 +2438,24 @@ - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
+ 
+ @interface NBRenderEncoder : NBEncoder
+ @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
++@property(nonatomic) double flipHeight;  // gl20: above 0, this pass's y is flipped (glDrawableFlip): its render target's height
+ @end
++// gl20: OpenGL ES on Metal (AppleMetalGLRenderer, every pass openGLModeEnabled) stores a framebuffer bottom row first (a viewport of
++// negative height) unless its context's configuration marks the drawable inverted (GLDContextRec::drawableInvert, config bit 0x20 for
++// the default framebuffer), which here it never does; QuartzCore shows a CAEAGLLayer's IOSurface top row first (rotation 0), so Geometry
++// Dash showed upside down. A GL pass that draws into an IOSurface (a CAEAGLLayer drawable) has its viewports, scissors and front face
++// flipped to what the renderer sets for an inverted drawable (originY = height - top, a positive height). Off while
++// /private/var/ngpu/debug/no-gl-flip exists when the process starts.
++static bool glDrawableFlip(MTLRenderPassDescriptor *d,id<MTLTexture> t0) {
++ static const bool off=access("/private/var/ngpu/debug/no-gl-flip",F_OK)==0;
++ if(off || !t0 || ![(id)t0 isKindOfClass:[NBTexture class]] || !((NBTexture *)t0).surface)return false;
++ static const SEL mode=sel_registerName("openGLModeEnabled");
++ return [d respondsToSelector:mode] && ((BOOL (*)(id,SEL))objc_msgSend)(d,mode);
++}
++static MTLViewport flippedViewport(MTLViewport v,double height) {v.originY=height-v.originY;v.height=-v.height;return v;}
++static MTLScissorRect flippedScissor(MTLScissorRect r,double height) {
++ const uint64_t h=(uint64_t)height;r.y=r.y+r.height<=h?h-r.y-r.height:0;return r;
++}
+ @implementation NBRenderEncoder
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+@@ -2487,6 +2504,7 @@ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+  ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
+ }
+ - (void)setViewport:(MTLViewport)v {
++ if(_flipHeight>0)v=flippedViewport(v,_flipHeight);
+  const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
+                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
+@@ -2496,16 +2514,23 @@ - (void)setViewport:(MTLViewport)v {
+ - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
+  if(!v || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
+  std::vector<double> values;values.reserve(count*6);
+- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{v[i].originX,v[i].originY,v[i].width,v[i].height,v[i].znear,v[i].zfar});
++ for(NSUInteger i=0;i<count;i++) {
++  const MTLViewport w=_flipHeight>0?flippedViewport(v[i],_flipHeight):v[i];
++  values.insert(values.end(),{w.originX,w.originY,w.width,w.height,w.znear,w.zfar});
++ }
+  ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
+ }
+ - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
+  if(!r || !count || count>16){[self.commandBuffer refuse:@"invalid scissor array"];return;}
+  std::vector<uint64_t> values;values.reserve(count*4);
+- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{r[i].x,r[i].y,r[i].width,r[i].height});
++ for(NSUInteger i=0;i<count;i++) {
++  const MTLScissorRect q=_flipHeight>0?flippedScissor(r[i],_flipHeight):r[i];
++  values.insert(values.end(),{q.x,q.y,q.width,q.height});
++ }
+  ENCODE([self check:nmb_render_set_scissors(self.handle,values.data(),count) what:"setScissorRects"]);
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
++ if(_flipHeight>0)r=flippedScissor(r,_flipHeight);
+  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
+                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
+@@ -2520,7 +2545,10 @@ - (void)raster {
+  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"]);
+ }
+ - (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
+-- (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
++- (void)setFrontFacingWinding:(MTLWinding)w {
++ if(_flipHeight>0)w=w==MTLWindingClockwise?MTLWindingCounterClockwise:MTLWindingClockwise;   // gl20: a flipped pass turns its faces over
++ objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];
++}
+ - (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+ - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+@@ -3203,6 +3231,12 @@ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSStri
+   const uint64_t big=t0 && (uint64_t)t0.width*t0.height>=2000000;
+   ((NBRenderEncoder *)made).passKey=(t0?(uint64_t)t0.pixelFormat:0)|((uint64_t)d.colorAttachments[0].loadAction<<16)|
+    (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
++  if(glDrawableFlip(d,t0)) {
++   const NSUInteger level=d.colorAttachments[0].level;
++   ((NBRenderEncoder *)made).flipHeight=(double)(d.renderTargetHeight?:std::max<NSUInteger>(1,t0.height>>level));
++   // A pass that leaves the default viewport and scissor (the whole target) is the same flipped; the default winding (clockwise) is not.
++   [(NBRenderEncoder *)made setFrontFacingWinding:MTLWindingClockwise];
++  }
+  }
+  return made;
+ }

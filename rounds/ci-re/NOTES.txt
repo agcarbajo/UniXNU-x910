@@ -1,0 +1,116 @@
+CoreImage "Failed to load '<lib>' Metal library." on the X910 iPadOS 27.0.1 (24A446) port — RE notes, 2026-11-07
+Tools: cbdis.py/xref.py/dsc.py (copied here, paths fixed), kdis.py (capstone over r44-kernel.macho), addon_ls.py (NGPUADD2 lister).
+Disassembly dumps: dis_*.txt in this directory.
+
+== 1. Where the message comes from (VERIFIED, CoreImage 24A446)
+CI::MetalContext::init(queue,label) 0x1a5791d14
+  +0x1a5791d54  str queue -> ctx+0x188          (the only device source: CI::MetalContext::device() 0x1a5795174 = [ctx->+0x188 device])
+  samplers (CIMetalSamplerCreate x8), MetalTextureManager, CIMetalDeviceGetLimits 0x1a5791fc4, CIMetalDeviceGetFeatures 0x1a57a3ee4
+  (they store answers only; nothing here gates the library loads)
+  +0x1a5791ecc  CI::new_precompiled_kernels -> DAGPrecompiledKernels(ctx) 0x1a5791928
+  +0x1a5791ed8  CI::new_stitchable_kernels  -> StitchableKernels(ctx) 0x1a57b9050 (block 0x1a57b30b0)
+  +0x1a5791ee4  new_uber_functions, +0x1a5791ef0 new_ci_dylib (CoreImage.metallib), +0x1a5791efc load_archives
+DAGPrecompiledKernels: for name in ci_stdlib, ci_filters, ci_raw [, ci_stdlib_h if CI_ENABLE_HALF_KERNELS && ctx+0x2b==1]:
+    lib = [CIKernelLibrary internalLibraryWithName:name device:MetalContext::device()]   (0x1a57919d4 / a28 / a7c / af8)
+    lib ? [[lib externFunctionNames] count], addObject:, later setLabel:<ctx label>, externFunctionNames
+        : NSLog(@"Failed to load '<name>' Metal library.")                                (0x1a5791a10 / a68 / abc / c60)
+StitchableKernels block: same with ci_stdlib_stitchable, ci_filters_stitchable, ci_raw_stitchable [, ci_stdlib_stitchable_h]
+    (functionNames instead of externFunctionNames; NSLog at 0x1a57b313c / 3188 / 31d0 / 336c)
++[CIKernelLibrary(Internal) internalLibraryWithName:device:] 0x1a57aae8c  — the whole loader:
+    url = [[NSBundle bundleForClass:[self class]] URLForResource:name withExtension:@"metallib"]   (0x1a57aaec4, 0x1a57aaed4)
+    if (!url) return nil;                                   <- silent, no log at all             (0x1a57aaed8 -> 0x1a57aaf68)
+    lib = [device newLibraryWithURL:url error:&err]          (0x1a57aaeec; stub 0x1a805bc50 verified = newLibraryWithURL:error:)
+    if (err) os_log INFO (subsystem com.apple.coreimage, category compile):
+        "Failed loading internal library: %{public}@ from %{public}@: %{public}@"   (0x1a57aaf4c)
+    return lib;            (returned even if err set; nil only if the device returned nil)
+=> The message means exactly: URL nil, or newLibraryWithURL:error: returned nil (incl. a nil device). Nothing else.
+NOT on this path (verified by reading every call): newLibraryWithURL:options:, MTLLibraryDescriptor/newLibraryWithDescriptor:,
+newLibraryWithData:, newLibraryWithStitchedDescriptor:, MTL4*, binary archives, per-GPU-family file names, caches, name/architecture/
+location/registry checks. supportsFamily: is asked only (a) before the context exists: CIMetalDeviceIsSupported 0x1a5933c00 =
+supportsFamily:1002 (NO -> GL fallback, which is nil on this port, i.e. ctx nil), and (b) CIMetalDeviceGetFeatures (1003.. stored only).
+No env var/default changes the library name or path (CI_* list scanned).
+
+== 2. How the device gets there (VERIFIED)
+[[CIContext alloc] init] -> -[CIContext initWithOptions:] 0x1a580def4: can_use_metal 0x1a5933afc (CI_ENABLE_METAL_GPU, default 1, then
+MTLCreateSystemDefaultDevice) -> CIMetalCopyDefaultDevice 0x1a5933bc8 (= MTLCreateSystemDefaultDevice unless CI_ENABLE_METAL_GPU=0) ->
+CIMetalDeviceIsSupported -> +internalContextWithMTLDevice:options: 0x1a58113f0 -> CIMetalCommandQueueCreate 0x1a5934edc
+([device newCommandQueue]; setBackgroundGPUPriority:2 for SDK>=new; setLabel: only with CI_ENABLE_METAL_LABEL) ->
++internalContextWithMTLCommandQueue:options: -> MetalContext(queue) 0x1a57938dc (call at 0x1a5765664, x1 = that queue) -> init.
+Second route with an UNCHECKED device: MetalContext(const Context&, label) 0x1a5a14f0c (used by GLContext::MTLShadow 0x1a5a16f64,
+SWContext::MTLShadow 0x1a5a16ff4, -[CIImageProcessorOutput metalContext]): device = CIMetalCopyDefaultDevice() (may be nil),
+queue = CIMetalCommandQueueCreate(label, device) -> nil -> MetalContext::device() nil -> every internalLibraryWithName: nil ->
+the same six "Failed to load" lines. This is what a process with CI_ENABLE_METAL_GPU=0 prints when it renders through a SW/GL
+context's Metal shadow: iconservicesagent's launchd env has CI_ENABLE_METAL_GPU=0 (app38 wifi-addon.json job_environment).
+In the helper's citest children CI_* is stripped, so their default context is the Metal one (route 1).
+
+== 3. Frontend vs. this path (VERIFIED by source)
+Everything CI sends on the way is implemented in NativeBridgeMetalFrontend.mm: newCommandQueue (4080), setBackgroundGPUPriority:
+(3340), NBObject -device -> gDeviceObject (865), newLibraryWithURL:error: -> newLibraryWithFile: (4212/4204), externFunctionNames
+(1529), functionNames (1517), label, newSamplerStateWithDescriptor: (4446), the limit/feature answers. Only one copy of the frontend
+exists in the GPU addon (addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal), so -device cannot come from a second, unopened copy.
+Nothing the frontend lacks or answers differently explains a nil here. Next gap after the kernels (new_ci_dylib):
++[CIKernelLibrary coreImageDylibWithDevice:] block 0x1a5a374ac calls newDynamicLibraryWithURL:error: (0x1a5a374e8/0x1a5a375bc)
+and serializeToURL:error: on the result; the frontend has no newDynamicLibraryWithURL:error:, so _MTLDevice's own
+(Metal 0x1a560a1c0 -> newDynamicLibraryWithURL:options:error: -> validateDynamicLibraryURL + initWithURL:device:options:error:) runs.
+
+== 4. Environment facts found while checking (VERIFIED from logs/sources)
+- Same GPU-addon input 15f5a4c9fb4a72ae (wifi-addon.json input_addon_sha256) in app29 (bl9) and app36/37/38 (ci2/ci3/ci4): the bridge
+  that "fails" under CI and the one that loads ci_stdlib in mtllib are the same build.
+- The plugin unsets SHENG_LOG_GPU unless the boot args have log-gpu=1 (NativeAdrenoMetalPlugin.mm:250-251, before clientDevice), and
+  bl9's config (v122) has no log-gpu=1 (v130's file was not found to check): ci2's "citest def SHENG_LOG_GPU=1" most likely could
+  not show the bridge's refusal. NMB_LOG_STDERR=1
+  (frontend 532) is not touched by the plugin and prints every NBLOG (incl. failWith "native-metal: library refused: ...") to stderr.
+- citest children are denied IOSurfaceRootUserClient by MACF (ci2 pids 489/490/492, bl10 pids 466-470: "IOUC IOSurfaceRootUserClient
+  failed MACF in process pid N, x910-helper"), plus AGXDeviceUserClient; mtllib children (ci4) only AGXDeviceUserClient. So in the
+  helper createCGImage cannot get IOSurfaces whatever the libraries do. Helper fix: entitlement com.apple.security.iokit-user-client-class
+  = [IOSurfaceRootUserClient, AGXDeviceUserClient] in tools/x910-helper/entitlements.plist (or test CI in an app).
+- ci4 mtllib children 460/461/463/465 left corpses ("Corpse allowed"): some of the six mtllib runs crashed after/while loading.
+- Union readdir: r44 getdirentries_common calls lookup_traverse_union at 0xfffffff00af8ace8 (then vnode_isdir, mac_vnode_check_open,
+  vnode_ref, VNOP_OPEN, fg_set_data); CF lists bundle resources with opendir/readdir (_CFIterateDirectory 0x18063e93c via
+  _CFBundleReadDirectory 0x1806a84e8); +[NSBundle bundleForClass:] 0x180b21688 = class_getImageName -> _normalizedPath (strips
+  /private/preboot/Cryptexes/OS/ and /System/Cryptexes/OS/) -> framework path -> initWithPath:. So the bundle is the union view
+  /System/Library/Frameworks/CoreImage.framework and its listing should include the OS volume's ci_*.metallib.
+  CoreImage.framework and QuartzCore.framework are the only two framework directories present in BOTH volumes (all other SystemOS
+  frameworks are symlinks in OS); SystemOS's CoreImage.framework holds only CoreImage.metallib, its QuartzCore.framework only
+  default.metallib. If a listing ever showed only the SystemOS layer, exactly ci_* would go missing while QuartzCore's default.metallib
+  and CoreImage.metallib still resolve.
+
+== 5. Inference
+With a Metal context (ctx non-nil) the device is the frontend's, so the six failures are either (a) URLForResource nil (bundle
+listing) or (b) the bridge refusing in-process (identical bridge and files succeed in an mtllib child). Static analysis cannot separate
+them; the evidence that would (bridge stderr) was suppressed by the SHENG_LOG_GPU unset.
+
+== 6. Decisive test (no code change)
+helper.txt:  citest def NMB_LOG_STDERR=1
+  - "x910-helper: native-metal: library refused: <reason>" before the Failed-to-load lines -> (b): fix the reason in the bridge.
+  - Failed-to-load lines and no "library refused" -> (a) (newLibraryWithFile: only stays silent on URL nil or NSData read failure).
+Full discriminator (add to x910-helper, run as a citest-like child):
+  Class K=NSClassFromString(@"CIKernelLibrary"); NSBundle *b=[NSBundle bundleForClass:K];
+  printf("bundle %s\n",b.bundlePath.UTF8String);
+  for(NSString *n in @[@"ci_stdlib",@"ci_filters",@"ci_stdlib_stitchable",@"CoreImage"])
+    printf("url %s %s\n",n.UTF8String,[b URLForResource:n withExtension:@"metallib"].path.UTF8String?:"(nil)");
+  id dev=MTLCreateSystemDefaultDevice(),q=[dev newCommandQueue],qd=[q device];
+  printf("dev %p queue %p queue.device %p\n",dev,q,qd);
+  id lib=((id(*)(id,SEL,id,id))objc_msgSend)(K,sel_registerName("internalLibraryWithName:device:"),@"ci_stdlib",qd);
+  printf("internalLibraryWithName -> %p\n",lib);
+  DIR *dp=opendir("/System/Library/Frameworks/CoreImage.framework");int all=0,ci=0;struct dirent *e;
+  while((e=readdir(dp))){all++;if(!strncmp(e->d_name,"ci_",3))ci++;} closedir(dp); printf("readdir %d entries, %d ci_*\n",all,ci);
+
+== 7. Fixes
+(a) URL nil: the root fix is the union listing (kernel side), the readdir check above shows it. Port-side fallback without touching
+    CoreImage's text: at native_bridge_metal_open (CI calls MTLCreateSystemDefaultDevice inside -initWithOptions:, before
+    MetalContext::init, so CoreImage is loaded), replace the class method of CIKernelLibrary:
+      static id (*gCILib)(id,SEL,NSString *,id);
+      static id nbCILib(id self,SEL cmd,NSString *name,id device){
+        id lib=gCILib(self,cmd,name,device); if(lib||!name||!device)return lib;
+        NSString *path=[NSString stringWithFormat:@"/System/Library/Frameworks/CoreImage.framework/%@.metallib",name];
+        NSError *error=nil; lib=[(id<MTLDevice>)device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+        NBLOG(@"native-metal: CoreImage %@: bundle URL %@, by path %@ %@",name,
+              [[NSBundle bundleForClass:self] URLForResource:name withExtension:@"metallib"].path?:@"nil",lib?@"loaded":@"refused",error?:@"");
+        return lib;}
+      Method m=class_getInstanceMethod(objc_getMetaClass("CIKernelLibrary"),sel_registerName("internalLibraryWithName:device:"));
+      if(m)gCILib=(id(*)(id,SEL,NSString *,id))method_setImplementation(m,(IMP)nbCILib);
+    (an ObjC runtime replacement of an Apple method, not a shared-cache text fixup; still the owner's call.)
+(b) bridge refusal: the stderr reason names it.
+Device-nil route (CI_ENABLE_METAL_GPU=0): nothing to load with; drop that env from iconservicesagent once Metal CI works.
+Then: newDynamicLibraryWithURL:error: (+ serializeToURL:error: on its result) for CoreImage.metallib, and the helper's IOSurface entitlement.

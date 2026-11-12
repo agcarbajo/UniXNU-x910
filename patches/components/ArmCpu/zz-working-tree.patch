@@ -1,0 +1,15 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 2dc44dd..19ef823 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -537,7 +537,9 @@ void ArmCpu::startThread (void *argument, wait_result_t)
+   static uint32_t started = 0;
+   // armcpu-edge=0 leaves the Edge matrix all-disallowed (no thread moves between clusters). On iPadOS 27 the matrix fails the scheduler's
+   // own consistency check, which the kernel now reports instead of asserting.
+-  unsigned edge = 0;
++  // X910 (night 2026-11-11): on by default here. No X910 menu ever carried armcpu-edge, so the Edge matrix, the realtime scheduler's
++  // init and every scheduler change made at sched_edge_cpu_init_completed (the X3 preference) never ran; armcpu-edge=0 turns it off.
++  unsigned edge = 1;
+   PE_parse_boot_argn ("armcpu-edge", &edge, sizeof (edge));
+   if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == ml_get_topology_info ()->num_cpus && edge != 0) { ml_cpu_init_completed (); }
+   thread_terminate (current_thread ());

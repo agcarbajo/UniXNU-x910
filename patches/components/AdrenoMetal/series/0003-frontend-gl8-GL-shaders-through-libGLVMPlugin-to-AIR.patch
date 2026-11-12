@@ -1,0 +1,120 @@
+From 500ff0913650487ee57b2700db63beadfe613590 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 21:21:46 +0100
+Subject: [PATCH 03/13] frontend gl8: GL shaders through libGLVMPlugin to AIR
+
+newFunctionWithGLESIR: converts the GLIR as Apple's Metal compiler does (MTLCompiler OGLCodeGenService): libGLVMPlugin's
+oglCodeGenServiceInitialize once, then oglCodeGenServiceGenerateIR(WithPluginData: the vertex input description) with an LLVMContext
+of GPUCompiler 32023's libLLVM; the llvm::Module (air64-apple-ios, !air.vertex/!air.fragment, the GLSL language version) is written
+to bitcode through the LLVM C API and handed to the translator as AIR. Every shader keeps .glir/.inputs/.bc/.ll/.result in
+<cache>/glesir. glp1 (X910): the conversion works on the tablet; with the translator's patch 0031 every Core Image GL vertex and
+fragment pair compiles to SPIR-V on the host.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 79 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 0ec7354..822e42a 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4154,6 +4154,77 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+ // "#main"; _MTLDevice wraps it in a library of type 3 this runtime does not take. Here the bitcode goes to the translator as bare AIR,
+ // and every shader is kept in <cache>/glesir as <hash>-t<type>.glir with its vertex input description (.inputs) and the outcome (.result),
+ // so the GL extras the translator refuses can be read back.
++// gl8: GLIR to LLVM as Apple's Metal compiler does it (MTLCompiler OGLCodeGenService): libGLVMPlugin's oglCodeGenServiceGenerateIR
++// (llvm::LLVMContext &, GLIR, size) and ...WithPluginData (+ the vertex input description) return an llvm::Module of AIR, here written to
++// bitcode through the C API of the LLVM it links (GPUCompiler 32023's libLLVM). Initialized once; one context, serialized under a lock.
++struct GLVM {
++ bool ok=false;
++ void *(*generate)(void *,const void *,size_t)=nullptr;
++ void *(*generateWithData)(void *,const void *,size_t,const void *,size_t)=nullptr;
++ void *(*contextCreate)(void)=nullptr;
++ void *(*writeBitcode)(void *)=nullptr;
++ const char *(*bufferStart)(void *)=nullptr;
++ size_t (*bufferSize)(void *)=nullptr;
++ void (*disposeBuffer)(void *)=nullptr;
++ void (*disposeModule)(void *)=nullptr;
++ char *(*printModule)(void *)=nullptr;
++ void (*disposeMessage)(char *)=nullptr;
++ void *context=nullptr;
++ std::mutex lock;
++ std::string why;
++};
++static GLVM &glvm() {
++ static GLVM g;
++ static std::once_flag once;
++ std::call_once(once,[]{
++  void *plugin=dlopen("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib",RTLD_LAZY|RTLD_LOCAL);
++  void *llvm=dlopen("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",RTLD_LAZY|RTLD_LOCAL);
++  if(!plugin||!llvm){g.why=std::string("dlopen: ")+(dlerror()?:"?");return;}
++  auto initialize=(void (*)(void))dlsym(plugin,"oglCodeGenServiceInitialize");
++  g.generate=(void *(*)(void *,const void *,size_t))dlsym(plugin,"oglCodeGenServiceGenerateIR");
++  g.generateWithData=(void *(*)(void *,const void *,size_t,const void *,size_t))dlsym(plugin,"oglCodeGenServiceGenerateIRWithPluginData");
++  g.contextCreate=(void *(*)(void))dlsym(llvm,"LLVMContextCreate");
++  g.writeBitcode=(void *(*)(void *))dlsym(llvm,"LLVMWriteBitcodeToMemoryBuffer");
++  g.bufferStart=(const char *(*)(void *))dlsym(llvm,"LLVMGetBufferStart");
++  g.bufferSize=(size_t (*)(void *))dlsym(llvm,"LLVMGetBufferSize");
++  g.disposeBuffer=(void (*)(void *))dlsym(llvm,"LLVMDisposeMemoryBuffer");
++  g.disposeModule=(void (*)(void *))dlsym(llvm,"LLVMDisposeModule");
++  g.printModule=(char *(*)(void *))dlsym(llvm,"LLVMPrintModuleToString");
++  g.disposeMessage=(void (*)(char *))dlsym(llvm,"LLVMDisposeMessage");
++  if(!initialize||!g.generate||!g.contextCreate||!g.writeBitcode||!g.bufferStart||!g.bufferSize||!g.disposeBuffer||!g.disposeModule){g.why="missing entry points";return;}
++  initialize();
++  g.context=g.contextCreate();
++  g.ok=g.context!=nullptr;
++  if(!g.ok)g.why="no LLVM context";
++ });
++ return g;
++}
++// The AIR bitcode of one GL shader, or an empty vector with the reason. The textual IR is kept beside the dump when there is one.
++static std::vector<uint8_t> glirToBitcode(const void *ir,uint32_t length,NSData *inputs,NSString *base,NSString **why) {
++ GLVM &g=glvm();
++ if(!g.ok){*why=[NSString stringWithFormat:@"GLVM plugin: %s",g.why.c_str()];return {};}
++ std::lock_guard<std::mutex> hold(g.lock);
++ void *module=nullptr;
++ const struct {const void *bytes;size_t size;} tries[2]={{ir,(size_t)length+4},{static_cast<const uint8_t *>(ir)+4,length}};
++ int used=-1;
++ for(int i=0;i<2 && !module;++i) {
++  module=inputs.length && g.generateWithData?g.generateWithData(g.context,tries[i].bytes,tries[i].size,inputs.bytes,inputs.length)
++                                             :g.generate(g.context,tries[i].bytes,tries[i].size);
++  if(module)used=i;
++ }
++ if(!module){*why=@"oglCodeGenServiceGenerateIR returned no module";return {};}
++ if(base && g.printModule && g.disposeMessage) {
++  if(char *text=g.printModule(module)){[[NSString stringWithUTF8String:text] writeToFile:[base stringByAppendingString:@".ll"] atomically:NO encoding:NSUTF8StringEncoding error:nil];g.disposeMessage(text);}
++ }
++ std::vector<uint8_t> out;
++ if(void *buffer=g.writeBitcode(module)) {
++  const uint8_t *start=reinterpret_cast<const uint8_t *>(g.bufferStart(buffer));out.assign(start,start+g.bufferSize(buffer));g.disposeBuffer(buffer);
++ }
++ g.disposeModule(module);
++ if(out.empty())*why=@"no bitcode written";
++ else *why=[NSString stringWithFormat:@"bitcode %zu bytes (GLIR %s)",out.size(),used==0?"with its length":"after its length"];
++ return out;
++}
+ - (id<MTLFunction>)newFunctionWithGLESIR:(const void *)ir inputsDescription:(id)inputs functionType:(NSUInteger)type {
+  if(!ir)return nil;
+  const uint32_t length=*static_cast<const uint32_t *>(ir);
+@@ -4168,14 +4239,18 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+   if([inputs isKindOfClass:[NSData class]])[(NSData *)inputs writeToFile:[base stringByAppendingString:@".inputs"] atomically:NO];
+  }
+  NSString *outcome=nil;id<MTLFunction> function=nil;
+- if(NmbLibrary *handle=nmb_library_new(gDevice,bitcode,length,true)) {
++ NSString *conversion=nil;
++ const std::vector<uint8_t> air=glirToBitcode(ir,length,[inputs isKindOfClass:[NSData class]]?(NSData *)inputs:nil,base,&conversion);
++ if(base && !air.empty())[[NSData dataWithBytes:air.data() length:air.size()] writeToFile:[base stringByAppendingString:@".bc"] atomically:NO];
++ if(air.empty()) outcome=[NSString stringWithFormat:@"GLIR conversion: %@",conversion];
++ else if(NmbLibrary *handle=nmb_library_new(gDevice,air.data(),air.size(),true)) {
+   NBLibrary *library=[NBLibrary new];library.handle=handle;
+   NSArray<NSString *> *names=[(id<MTLLibrary>)library functionNames];
+   NSString *entry=[names containsObject:@"#main"]?@"#main":names.firstObject;
+   NSError *error=nil;
+   function=entry?[(id<MTLLibrary>)library newFunctionWithName:entry constantValues:[MTLFunctionConstantValues new] error:&error]:nil;
+   outcome=function?[NSString stringWithFormat:@"ok %@ of %@",entry,names]:[NSString stringWithFormat:@"no function %@ of %@: %@ / %@",entry,names,error,lastError()];
+- } else outcome=[NSString stringWithFormat:@"library refused: %@",lastError()];
++ } else outcome=[NSString stringWithFormat:@"%@; library refused: %@",conversion,lastError()];
+  if(base)[[outcome stringByAppendingFormat:@" | inputs %@",[inputs class]] writeToFile:[base stringByAppendingString:@".result"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
+  if(function)return function;
+  NBLOG(@"native-metal: GLES IR %016llx type %lu: %@",(unsigned long long)hash,(unsigned long)type,outcome);

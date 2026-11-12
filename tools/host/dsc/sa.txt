@@ -1,0 +1,112 @@
+1a879e300: mov	w1, #0
+1a879e304: bl	#80397148   -> 1ad44a660
+1a879e308: cbz	w0, #1108   -> 1a879e75c
+1a879e30c: strh	wzr, [sp]
+1a879e310: adrp	x0, #-65536   page 1a878e000
+1a879e314: add	x0, x0, #0
+1a879e318: adrp	x3, #180224   page 1a87ca000
+1a879e31c: add	x3, x3, #2560
+1a879e320: b	#1064   -> 1a879e748
+1a879e324: adrp	x8, #1074180096   page 1e8809000
+1a879e328: ldr	x0, [x8, #2128]
+1a879e32c: bl	#265652   -> 1a87df0e0
+1a879e330: cbz	w0, #52   -> 1a879e364
+1a879e334: bl	#-56656   -> 1a87905e4
+1a879e338: bl	#80396364   -> 1ad44a384
+1a879e33c: mov	x19, x0
+1a879e340: mov	w1, #0
+1a879e344: bl	#80397084   -> 1ad44a660
+1a879e348: cbz	w0, #1044   -> 1a879e75c
+1a879e34c: strh	wzr, [sp]
+1a879e350: adrp	x0, #-65536   page 1a878e000
+1a879e354: add	x0, x0, #0
+1a879e358: adrp	x3, #180224   page 1a87ca000
+1a879e35c: add	x3, x3, #2626
+1a879e360: b	#1000   -> 1a879e748
+1a879e364: cbz	w19, #52   -> 1a879e398
+1a879e368: bl	#-56708   -> 1a87905e4
+1a879e36c: bl	#80396312   -> 1ad44a384
+1a879e370: mov	x19, x0
+1a879e374: mov	w1, #0
+1a879e378: bl	#80397032   -> 1ad44a660
+1a879e37c: cbz	w0, #-252   -> 1a879e280
+1a879e380: strh	wzr, [sp]
+1a879e384: adrp	x0, #-65536   page 1a878e000
+1a879e388: add	x0, x0, #0
+1a879e38c: adrp	x3, #180224   page 1a87ca000
+1a879e390: add	x3, x3, #2688
+1a879e394: b	#-296   -> 1a879e26c
+1a879e398: bl	#3180   -> 1a879f004
+1a879e39c: bl	#285828   -> 1a87e4020
+1a879e3a0: bl	#80396260   -> 1ad44a384
+1a879e3a4: mov	x19, x0
+1a879e3a8: bl	#286200   -> 1a87e41a0
+1a879e3ac: mov	x20, x0
+1a879e3b0: bl	#80396448   -> 1ad44a450
+1a879e3b4: cbz	w20, #52   -> 1a879e3e8
+1a879e3b8: bl	#-56788   -> 1a87905e4
+1a879e3bc: bl	#80396232   -> 1ad44a384
+1a879e3c0: mov	x19, x0
+1a879e3c4: mov	w1, #0
+1a879e3c8: bl	#80396952   -> 1ad44a660
+1a879e3cc: cbz	w0, #912   -> 1a879e75c
+1a879e3d0: strh	wzr, [sp]
+1a879e3d4: adrp	x0, #-65536   page 1a878e000
+1a879e3d8: add	x0, x0, #0
+1a879e3dc: adrp	x3, #180224   page 1a87ca000
+1a879e3e0: add	x3, x3, #2773
+1a879e3e4: b	#868   -> 1a879e748
+1a879e3e8: adrp	x0, #1074139136   page 1e87ff000
+1a879e3ec: add	x0, x0, #432
+1a879e3f0: bl	#5580   -> 1a879f9bc
+1a879e3f4: cmp	w0, #10
+1a879e3f8: b.hi	#104   -> 1a879e460
+1a879e3fc: adrp	x0, #1074139136   page 1e87ff000
+1a879e400: add	x0, x0, #976
+1a879e404: adrp	x1, #1074139136   page 1e87ff000
+1a879e408: add	x1, x1, #1008
+1a879e40c: mov	x2, #0
+1a879e410: bl	#80395032   -> 1ad449f28
+1a879e414: mov	x20, x0
+1a879e418: bl	#-56884   -> 1a87905e4
+1a879e41c: bl	#80396136   -> 1ad44a384
+1a879e420: mov	x19, x0
+1a879e424: mov	w1, #0
+1a879e428: bl	#80396856   -> 1ad44a660
+1a879e42c: cbz	w20, #316   -> 1a879e568
+1a879e430: cbz	w0, #44   -> 1a879e45c
+1a879e434: strh	wzr, [sp]
+1a879e438: adrp	x0, #-65536   page 1a878e000
+1a879e43c: add	x0, x0, #0
+1a879e440: adrp	x3, #180224   page 1a87ca000
+1a879e444: add	x3, x3, #2844
+1a879e448: mov	x4, sp
+1a879e44c: mov	x1, x19
+1a879e450: mov	w2, #0
+1a879e454: mov	w5, #2
+1a879e458: bl	#80395632   -> 1ad44a1c8
+1a879e45c: bl	#80396276   -> 1ad44a450
+1a879e460: adrp	x0, #1074139136   page 1e87ff000
+1a879e464: add	x0, x0, #496
+1a879e468: adrp	x1, #1074139136   page 1e87ff000
+1a879e46c: add	x1, x1, #400
+1a879e470: bl	#2804   -> 1a879ef64
+1a879e474: cbz	w0, #52   -> 1a879e4a8
+1a879e478: bl	#-56980   -> 1a87905e4
+1a879e47c: bl	#80396040   -> 1ad44a384
+1a879e480: mov	x19, x0
+1a879e484: mov	w1, #0
+1a879e488: bl	#80396760   -> 1ad44a660
+1a879e48c: cbz	w0, #720   -> 1a879e75c
+1a879e490: strh	wzr, [sp]
+1a879e494: adrp	x0, #-65536   page 1a878e000
+1a879e498: add	x0, x0, #0
+1a879e49c: adrp	x3, #180224   page 1a87ca000
+1a879e4a0: add	x3, x3, #2987
+1a879e4a4: b	#676   -> 1a879e748
+1a879e4a8: adrp	x0, #1074139136   page 1e87ff000
+1a879e4ac: add	x0, x0, #528
+1a879e4b0: adrp	x1, #1074139136   page 1e87ff000
+1a879e4b4: add	x1, x1, #400
+1a879e4b8: bl	#2732   -> 1a879ef64
+1a879e4bc: cbz	w0, #100   -> 1a879e520

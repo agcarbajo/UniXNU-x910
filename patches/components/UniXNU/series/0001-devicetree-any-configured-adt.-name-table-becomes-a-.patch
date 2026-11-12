@@ -1,0 +1,27 @@
+From 3ddff2158efab79d561ae299ce77aca04996be14 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Fri, 6 Nov 2026 08:39:51 +0100
+Subject: [PATCH 01/17] devicetree: any configured [adt.<name>] table becomes a
+ root node (X910 bl7: backlight, core-brightness)
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ scripts/unixnu/devicetree.py | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+index bbb1fe6..c859110 100644
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -378,6 +378,11 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
+     for name in ('defaults', 'options', 'product', 'buttons'):
+         if name in platform or name in ('defaults', 'options', 'product'):
+             children.append(platform_node(name, platform.get(name, {})))
++    # X910 bl7: any other configured [adt.<name>] table is one more root node (e.g. backlight and core-brightness, which CoreBrightness
++    # reads: "Cannot initialize Display.m without backlight configuration"); root and chosen keep their own handling above.
++    for name, table in platform.items():
++        if name in ('defaults', 'options', 'product', 'buttons', 'root', 'chosen') or not isinstance(table, dict): continue
++        children.append(platform_node(name, table))
+     # A configured root 'compatible' goes before the hardware DTS's own entries: an OS identity's board name comes first (the OS
+     # reads the first entry as the hardware model) and the board's compatible strings stay matchable after it.
+     configured = dict(typed_properties(platform.get('root', {})))

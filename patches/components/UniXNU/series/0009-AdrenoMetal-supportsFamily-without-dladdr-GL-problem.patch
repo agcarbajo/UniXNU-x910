@@ -1,0 +1,18 @@
+From fab60103782be61dd9cba214c438093bc20b97a9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 23:11:27 +0100
+Subject: [PATCH 09/17] AdrenoMetal: supportsFamily: without dladdr, GL
+ problems.log, air.mad in patch 0031
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index 2114c91..8d2f1e2 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit 2114c91ceab0d429eb59515812d9280507981040
++Subproject commit 8d2f1e278934af866302541cf521f161e6b6b2e3

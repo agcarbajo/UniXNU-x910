@@ -1,0 +1,34 @@
+From 321da731613bfcf1cf21fca061cdef7bb5f19733 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 21:21:57 +0100
+Subject: [PATCH 08/17] AdrenoMetal gl8: GL shaders through libGLVMPlugin to
+ AIR; bridge patch 0031 (GLSL AIR modules) recorded
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal                  | 2 +-
+ scripts/build-adreno-metal-bridge.py | 4 +++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index 084fe0b..2114c91 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit 084fe0b74db7b73763c3586b08087c119eb7d762
++Subproject commit 2114c91ceab0d429eb59515812d9280507981040
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index c89881a..dbf9496 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -75,7 +75,9 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     '0029-latency-stage-selection.patch',
+     # Spare image blocks have no byte limit (they age, go when a block cannot be made and on memory pressure), and the room keeper takes
+     # a spare block before it makes a new one: the limit freed spares the render server made again within seconds, each a fresh wiring.
+-    '0030-spare-image-blocks-give-room.patch']]
++    '0030-spare-image-blocks-give-room.patch',
++    # OpenGL ES through AppleMetalGLRenderer: the AIR libGLVMPlugin makes from GLIR states its GLSL version as air.language_version.
++    '0031-opengl-es-glsl-air-modules.patch']]
+ 
+ 
+ def git_tree(*steps):

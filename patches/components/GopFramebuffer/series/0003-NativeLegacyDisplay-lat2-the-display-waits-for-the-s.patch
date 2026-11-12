@@ -1,0 +1,113 @@
+From 547cbe1ac394caa30586128743d414d9d3c874fc Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 01:34:32 +0100
+Subject: [PATCH 3/3] NativeLegacyDisplay lat2: the display waits for the
+ swapping process's own GPU fence on its own ring (sheng-gpu-dcvs=3); first
+ submit after idle wakes DCVS; W rows end at the latch
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 62 +++++++++++++++++++++++++++++++----------
+ 1 file changed, 48 insertions(+), 14 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 630957d..924ce0b 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -55,6 +55,10 @@ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
+ extern "C" {volatile uint32_t native_legacy_direct[14];}
+ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
+ extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
++// sheng-gpu-dcvs=3 (Adreno740 NativeAdrenoPublish.cpp): the swapping process's own newest GPU fence and its ring, read without the GPU lock.
++extern "C" bool native_adreno_owner_fence(uint32_t pid,uint32_t *fence,uint32_t *ring) __attribute__((weak_import));
++extern "C" int native_adreno_fence_passed(uint32_t fence,uint32_t ring,uint32_t *done) __attribute__((weak_import));
++extern "C" int proc_selfpid(void);
+ // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
+ // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
+ // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
+@@ -353,34 +357,60 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     // compositor submits the swap once the frame's command buffer is scheduled), not what had been submitted when the display first
+     // polled it: with a frame still latching, that first poll came later and also waited for the next frame's work (apps4: 95 % of
+     // flips held, 14 ms mean). Up to 8 validated swaps keep their target; a swap without one falls back to the first-poll capture.
+-    struct FenceAt {const OriginalLegacySwapRequest *request;uint32_t target;};
++    // sheng-gpu-dcvs=3: the target is the newest submission of the process that submits the swap (the compositor, the surface's only
++    // writer; its command buffer was submitted before the scheduled handler that submits the swap), checked on that submission's own
++    // ring without the GPU lock. Work other processes submitted after it, the other ring's queued jobs and a busy GPU lock no longer
++    // hold the flip. A process that has no recorded fence (or a kernel thread) falls back to the =2 global capture. `ring` is the
++    // submission's ring + 1, kGlobalPrefix (0) the global prefix: zero is the default of a zero-allocated IOKit object (no initializer).
++    static constexpr uint32_t kGlobalPrefix=0;
++    struct FenceAt {const OriginalLegacySwapRequest *request;uint32_t target,ring;};
+     FenceAt fenceAt[8]={};unsigned fenceAtNext=0;
+     void noteValidatedFence(const OriginalLegacySwapRequest *request) {
+-        if(nativeCachedArg(gArgPerfProfile)!=2 || !&native_adreno_fences)return;
+-        uint32_t submitted=0,retired=0;
+-        if(!native_adreno_fences(&submitted,&retired))return;
+-        for(FenceAt &f: fenceAt) if(f.request==request){f.target=submitted;return;}
+-        fenceAt[fenceAtNext++&7]={request,submitted};
+-    }
+-    bool validatedFence(const OriginalLegacySwapRequest *request,uint32_t *target) {
+-        for(FenceAt &f: fenceAt) if(f.request==request){*target=f.target;f.request=nullptr;return true;}
++        const unsigned mode=nativeCachedArg(gArgPerfProfile);
++        if(mode<2)return;
++        uint32_t target=0,ring=kGlobalPrefix;
++        const int pid=mode==3 && &native_adreno_owner_fence && &native_adreno_fence_passed?proc_selfpid():0;
++        if(pid>0 && native_adreno_owner_fence(uint32_t(pid),&target,&ring) && target)ring+=1;
++        else {
++            uint32_t submitted=0,retired=0;ring=kGlobalPrefix;
++            if(!&native_adreno_fences || !native_adreno_fences(&submitted,&retired))return;
++            target=submitted;
++        }
++        for(FenceAt &f: fenceAt) if(f.request==request){f.target=target;f.ring=ring;return;}
++        fenceAt[fenceAtNext++&7]={request,target,ring};
++    }
++    bool validatedFence(const OriginalLegacySwapRequest *request,uint32_t *target,uint32_t *ring) {
++        for(FenceAt &f: fenceAt) if(f.request==request){*target=f.target;*ring=f.ring;f.request=nullptr;return true;}
+         return false;
+     }
++    uint32_t fenceRing,fenceEarly;bool fenceHasEarly;   // zero-allocated: fenceRing starts at kGlobalPrefix
+     bool gpuWrote(const OriginalLegacySwapRequest *request) {
+         traceGpuComplete=false;
+         if(fenceFor!=request) {
+             fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
++            fenceHasEarly=validatedFence(request,&fenceEarly,&fenceRing);
++            if(fenceHasEarly && fenceRing!=kGlobalPrefix){fenceTarget=fenceEarly;fenceCaptured=true;}
++            else fenceRing=kGlobalPrefix;
+         }
+         uint32_t submitted=0,retired=0,detail[3]={0,0,4};
+         // Preserve the CPU-only backend when no GPU fence interface is linked.
+         if(!&native_adreno_fences_detail && !&native_adreno_fences) {
+             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);return true;
+         }
+-        const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
+-            (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
+-        if(known && !fenceCaptured) {
+-            uint32_t early=0;
+-            fenceTarget=validatedFence(request,&early) && int32_t(submitted-early)>=0 ? early : submitted;fenceCaptured=true;
++        bool known=false;
++        if(fenceRing!=kGlobalPrefix) {
++            // The producer's own fence on its own ring (query reason 5 in the trace): no lock, no other process's work.
++            uint32_t done=0;
++            const int state=native_adreno_fence_passed(fenceTarget,fenceRing-1,&done);
++            if(state>=0){known=true;submitted=fenceTarget;retired=state?fenceTarget:fenceTarget-1;detail[(fenceRing-1)&1]=done;detail[2]=5;}
++            else {fenceRing=kGlobalPrefix;fenceCaptured=false;}   // unknown (a restart renumbered it): the global prefix as before
++        }
++        if(fenceRing==kGlobalPrefix) {
++            known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
++                (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
++            if(known && !fenceCaptured) {
++                fenceTarget=fenceHasEarly && int32_t(submitted-fenceEarly)>=0 ? fenceEarly : submitted;fenceCaptured=true;
++            }
+         }
+         if(known && int32_t(retired-fenceTarget)>=0) {
+             traceGpuComplete=true;
+@@ -420,6 +450,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+         shownSlot=pendingSlot;pendingSlot=-1;
+         stat(10);note(5,shownSlot,latchRequest);
++        // The swap timeline (LegacyDisplayProbe native_legacy_swap_stage): a direct flip ends at its latch. Without this stage 2 no
++        // flipped swap was ever done, so a blank frame's stage 2 marked the oldest flipped swap instead of the blank one, the blank swap
++        // kept offered=0 and took the next flip: every later W row's offer= was the flip of the swap 1 (launch2) or 2 (launch1) after it.
++        native_legacy_swap_stage(2);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         finishTransfer(request,true);
+     }

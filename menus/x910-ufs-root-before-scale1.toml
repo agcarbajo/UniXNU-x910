@@ -1,0 +1,82 @@
+version = 1
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "ipados"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - iPadOS 17 userland"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "/EFI/UniXNU/X910/DarwinBootUfsDma.efi"
+[[entry]]
+id = "ipados"
+title = "1 - X910 iPadOS 17: UFS root + SystemOS + Data"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 native-ufs-diagnostics=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=0 x910-ui-exit=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60"
+[[entry]]
+id = "ufs-wake"
+title = "2 - X910 UFS root: media report (reference)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-probe=12 native-ufs-diagnostics=1 x910-ufs-wake-first=1"
+[[entry]]
+id = "ufs-fwcmd"
+title = "X910 - UFS firmware last command dump (read-only)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-probe=22"
+[[entry]]
+id = "ufs-link"
+title = "X910 - UFS link state report (read-only)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-probe=20"
+[[entry]]
+id = "ufs-windows"
+title = "X910 - UFS root: read-only window check"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-probe=11 native-ufs-diagnostics=1"
+[[entry]]
+id = "owned-launchd"
+title = "X910 - iPadOS owned handoff + launchd markers"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-pmgr-pan.macho"
+initrd = "/EFI/UniXNU/X910/restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0 sheng-pmgr=2"
+[[entry]]
+id = "pmgr-el0"
+title = "iPadOS 17 - First EL0 syscall (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-pmgr-el0.macho"
+initrd = "/EFI/UniXNU/X910/restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0 sheng-pmgr=2"
+[[entry]]
+id = "apfs-tc-panic"
+title = "APFS + trust cache (panic screen)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-apfs-tc-panic.macho"
+initrd = "/EFI/UniXNU/X910/restore-apfs.img"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120 offline-apfs-load=1 rd=md0"
+[[entry]]
+id = "owned"
+title = "XNU 17 - Typed heap boot"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-source-owned.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"

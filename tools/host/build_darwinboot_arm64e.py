@@ -1,0 +1,241 @@
+"""DarwinBoot X910 arm64e variant: the qualified UFS-DMA loader plus what an iPadOS 27 kernel needs.
+
+Source: artifacts/darwinboot-ufs-dma/DarwinBoot.c (the loader installed on the ESP, driver ef349c1e...).
+Changes, each applied once against checked context:
+1. Kernel parser from upstream DarwinBoot 3c75734 (ParseKernelHeader + MH_FILESET ParseKernel): accepts
+   cpusubtype 0 or 2 (arm64e) and a fileset whose com.apple.kernel entry matches the root LC_UNIXTHREAD.
+   For a plain MH_EXECUTE arm64 kernel (iOS 17) the checks are the same as before.
+2. Optional unattended-return arming, only when the boot arguments ask for it (no current menu entry does):
+   - x910-loader-misc=1: before ExitBootServices write "boot-recovery" into the bootloader message of the
+     GPT partition named "misc" (exactly one, 1 MiB of 4 KiB blocks, first 2048 bytes zero as measured, or
+     already holding this same message), then read it back. Any later reset lands in TWRP, which clears it.
+     This is the same write the iOS 17 kernel's x910-return-twrp makes (ci/x910-native-ufs-return.py).
+   - x910-loader-wdt=<60..600>: arm the Gunyah watchdog (SMCCC 0x86000005..8, as that kernel does) for that many
+     seconds, never pinged by the loader. Only armed after misc was armed by this loader, so that a bite
+     cannot restart into the same menu entry. A bite has not been observed on hardware yet.
+   If misc arming fails without a watchdog request, the kernel boots anyway (a refused boot leaves the menu waiting
+   for a key forever, and the iOS 17 kernel has its own return). With a watchdog request the boot is refused.
+The hand-off blob, owned-RAM binding, UFS DMA block and every other path are unchanged.
+Writes artifacts/darwinboot-arm64e/DarwinBoot.c; with X910_UEFI_REPO set, also the package and the .efi.
+"""
+from pathlib import Path
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+base = ROOT/'artifacts/darwinboot-ufs-dma'
+out = ROOT/'artifacts/darwinboot-arm64e'
+UPSTREAM = Path(os.environ.get('X910_DARWINBOOT_3C75734',
+                               Path.home()/'x910-build/27/UniXNU-ipados27/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c'))
+out.mkdir(exist_ok=True)
+c = (base/'DarwinBoot.c').read_text()
+up = UPSTREAM.read_text()
+
+
+def replace(old, new):
+    global c
+    if c.count(old) != 1:
+        raise SystemExit('UFS-DMA DarwinBoot context changed: ' + old[:70])
+    c = c.replace(old, new)
+
+
+def between(text, start, end):
+    if text.count(start) != 1:
+        raise SystemExit('Upstream 3c75734 context changed: ' + start[:70])
+    a = text.index(start)
+    b = text.index(end, a) + len(end)
+    return text[a:b]
+
+
+# 1. Parser.
+old_start = 'STATIC\nEFI_STATUS\nParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)\n{'
+old = between(c, old_start, '      (Kernel->End - Kernel->Base > WINDOW_SIZE - SIZE_2MB)) { return EFI_LOAD_ERROR; }\n  return EFI_SUCCESS;\n}\n')
+new = between(up, 'STATIC\nEFI_STATUS\nParseKernelHeader (CONST UINT8 *Data, UINTN Size, UINTN Header, KERNEL *Kernel)\n{',
+              '  return Found ? EFI_SUCCESS : EFI_LOAD_ERROR;\n}\n')
+if new.count('ParseKernelHeader (Data, Size, 0, Kernel)') != 1 or 'MH_FILESET' in old:
+    raise SystemExit('Unexpected parser shape')
+replace(old, new)
+
+# 2. Return arming.
+replace('#include <Protocol/SimpleFileSystem.h>\n',
+        '#include <Protocol/SimpleFileSystem.h>\n#include <Protocol/BlockIo.h>\n#include <Protocol/PartitionInfo.h>\n')
+helpers = r'''
+//
+// X910 unattended return (see tools/build_darwinboot_arm64e.py). Off unless the boot arguments ask for it.
+//
+STATIC
+BOOLEAN
+X910Arg (CONST CHAR8 *CommandLine, CONST CHAR8 *Name, UINTN *Value)
+{
+  UINTN  Length;
+  UINTN  Index;
+  UINTN  Number;
+
+  Length = AsciiStrLen (Name);
+  for (Index = 0; CommandLine[Index] != 0; Index++) {
+    if (((Index == 0) || (CommandLine[Index - 1] == ' ')) && (AsciiStrnCmp (CommandLine + Index, Name, Length) == 0) &&
+        (CommandLine[Index + Length] == '=')) {
+      Number = 0;
+      for (Index += Length + 1; (CommandLine[Index] >= '0') && (CommandLine[Index] <= '9'); Index++) {
+        if (Number > 100000) { return FALSE; }
+        Number = Number * 10 + (CommandLine[Index] - '0');
+      }
+      if ((CommandLine[Index] != 0) && (CommandLine[Index] != ' ')) { return FALSE; }
+      *Value = Number;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+STATIC
+UINT64
+X910Smc (UINT64 Function, UINT64 A1, UINT64 A2)
+{
+  register UINT64 X0 __asm__ ("x0") = Function;
+  register UINT64 X1 __asm__ ("x1") = A1;
+  register UINT64 X2 __asm__ ("x2") = A2;
+  register UINT64 X3 __asm__ ("x3") = 0;
+  __asm__ volatile ("smc #0" : "+r" (X0), "+r" (X1), "+r" (X2), "+r" (X3) :: "memory", "x4", "x5", "x6", "x7", "x8", "x9",
+                    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+  return X0;
+}
+
+STATIC
+EFI_STATUS
+X910ArmMisc (VOID)
+{
+  EFI_STATUS                   Status;
+  EFI_HANDLE                   *Handles;
+  UINTN                        Count;
+  UINTN                        Index;
+  UINTN                        Found;
+  EFI_PARTITION_INFO_PROTOCOL  *Info;
+  EFI_BLOCK_IO_PROTOCOL        *BlockIo;
+  EFI_BLOCK_IO_PROTOCOL        *Misc;
+  UINT8                        *Block;
+  UINT8                        *Check;
+  UINTN                        Byte;
+  BOOLEAN                      Empty;
+  BOOLEAN                      Armed;
+
+  Handles = NULL;
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid, NULL, &Count, &Handles);
+  if (EFI_ERROR (Status)) { return Status; }
+  Found = 0;
+  Misc = NULL;
+  for (Index = 0; Index < Count; Index++) {
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Info)) ||
+        (Info->Type != PARTITION_TYPE_GPT) || (StrCmp (Info->Info.Gpt.PartitionName, L"misc") != 0)) { continue; }
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo))) { continue; }
+    Found++;
+    Misc = BlockIo;
+  }
+  FreePool (Handles);
+  if (Found != 1) { Print (L"X910 LOADER RETURN: %lu misc partitions\n", (UINT64)Found); return EFI_NOT_FOUND; }
+  if ((Misc->Media->BlockSize != 4096) || (Misc->Media->LastBlock != 255) || Misc->Media->ReadOnly) {
+    Print (L"X910 LOADER RETURN: misc geometry %u/%lu\n", Misc->Media->BlockSize, Misc->Media->LastBlock);
+    return EFI_UNSUPPORTED;
+  }
+  Block = AllocateZeroPool (2 * 4096);
+  if (Block == NULL) { return EFI_OUT_OF_RESOURCES; }
+  Check = Block + 4096;
+  Status = Misc->ReadBlocks (Misc, Misc->Media->MediaId, 0, 4096, Block);
+  if (EFI_ERROR (Status)) { FreePool (Block); return Status; }
+  Empty = TRUE;
+  for (Byte = 0; Byte < 2048; Byte++) {
+    if (Block[Byte] != 0) { Empty = FALSE; }
+  }
+  Armed = (CompareMem (Block, "boot-recovery", 14) == 0) && (CompareMem (Block + 64, "recovery\n", 10) == 0);
+  if (!Empty && !Armed) { FreePool (Block); Print (L"X910 LOADER RETURN: misc not empty\n"); return EFI_ACCESS_DENIED; }
+  if (!Armed) {
+    CopyMem (Block, "boot-recovery", 13);
+    CopyMem (Block + 64, "recovery\n", 9);
+    Status = Misc->WriteBlocks (Misc, Misc->Media->MediaId, 0, 4096, Block);
+    if (!EFI_ERROR (Status)) { Status = Misc->FlushBlocks (Misc); }
+    if (EFI_ERROR (Status)) { FreePool (Block); return Status; }
+  }
+  Status = Misc->ReadBlocks (Misc, Misc->Media->MediaId, 0, 4096, Check);
+  if (!EFI_ERROR (Status) && (CompareMem (Check, Block, 4096) != 0)) { Status = EFI_DEVICE_ERROR; }
+  FreePool (Block);
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+X910ArmReturn (CONST CHAR8 *CommandLine)
+{
+  EFI_STATUS  Status;
+  UINTN       MiscWanted;
+  UINTN       Seconds;
+  UINT64      Result;
+
+  MiscWanted = 0;
+  Seconds = 0;
+  (VOID)X910Arg (CommandLine, "x910-loader-misc", &MiscWanted);
+  if (X910Arg (CommandLine, "x910-loader-wdt", &Seconds) && ((Seconds < 60) || (Seconds > 600) || (MiscWanted != 1))) {
+    Print (L"X910 LOADER RETURN: watchdog needs misc and 60..600 s\n");
+    return EFI_INVALID_PARAMETER;
+  }
+  if (MiscWanted != 1) { return EFI_SUCCESS; }
+  Status = X910ArmMisc ();
+  Print (L"X910 LOADER RETURN: misc %r\n", Status);
+  // A refused boot leaves UniXNU's menu waiting for a key forever (negative timeout with an input device present), which
+  // nobody may be there to press. Without a watchdog request the kernel keeps its own return path: boot it anyway.
+  if (EFI_ERROR (Status) && (Seconds == 0)) {
+    Print (L"X910 LOADER RETURN: misc not armed; booting without the loader's return\n");
+    return EFI_SUCCESS;
+  }
+  if (EFI_ERROR (Status) || (Seconds == 0)) { return Status; }
+  Result = X910Smc (0x86000006, 0, 0);
+  if (Result != 0) { Print (L"X910 LOADER RETURN: watchdog status 0x%lx\n", Result); return EFI_UNSUPPORTED; }
+  (VOID)X910Smc (0x86000005, 2, 0);
+  Result = X910Smc (0x86000008, Seconds * 1000, Seconds * 1000);
+  if (Result != 0) { Print (L"X910 LOADER RETURN: watchdog time 0x%lx\n", Result); return EFI_UNSUPPORTED; }
+  Result = X910Smc (0x86000005, 3, 0);
+  Print (L"X910 LOADER RETURN: watchdog %lu s 0x%lx\n", (UINT64)Seconds, Result);
+  return (Result == 0) ? EFI_SUCCESS : EFI_UNSUPPORTED;
+}
+
+'''
+replace('STATIC\nEFI_STATUS\nEFIAPI\nBoot (\n', helpers + 'STATIC\nEFI_STATUS\nEFIAPI\nBoot (\n')
+# Arm last, once every input has been read and validated and just before the memory map / ExitBootServices.
+replace('  Root->Close (Root); Root = NULL;\n  Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);\n',
+        '  Root->Close (Root); Root = NULL;\n  Status = X910ArmReturn (CommandLine);\n  if (EFI_ERROR (Status)) { goto Fail; }\n'
+        '  Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);\n')
+# apps2: the owner addon may carry an app bundle (Geometry Dash, 162 MB): the addon read limit rises from 64 MiB to 512 MiB.
+replace('  Status = ReadFile (Root, TreePath, SIZE_64MB, &Addon, &AddonSize);\n', '  Status = ReadFile (Root, TreePath, SIZE_512MB, &Addon, &AddonSize);\n')
+(out/'DarwinBoot.c').write_text(c)
+digest = hashlib.sha256(c.encode()).hexdigest()
+print('wrote', out/'DarwinBoot.c', digest)
+
+repo = os.environ.get('X910_UEFI_REPO')
+if repo:
+    repo = Path(repo)
+    package = repo/'DarwinBootArm64e'
+    shutil.copytree(repo/'DarwinBootUfsDma', package, dirs_exist_ok=True)
+    (package/'Driver/DarwinBoot.c').write_text(c)
+    inf = (package/'Driver/DarwinBoot.inf').read_text()
+    if inf.count('B09F242C-CC9C-43A5-A3D8-D260A289A142') != 1 or inf.count('[Protocols]') != 1:
+        raise SystemExit('UFS-DMA package INF changed')
+    inf = inf.replace('BASE_NAME = DarwinBootUfsDma', 'BASE_NAME = DarwinBootArm64e').replace(
+        'B09F242C-CC9C-43A5-A3D8-D260A289A142', 'B09F242C-CC9C-43A5-A3D8-D260A289A143')
+    inf = inf.replace('[Protocols]', '[Protocols]\n  gEfiBlockIoProtocolGuid\n  gEfiPartitionInfoProtocolGuid')
+    (package/'Driver/DarwinBoot.inf').write_text(inf)
+    dsc = package/'DarwinBootUfsDma.dsc'
+    (package/'DarwinBootArm64e.dsc').write_text(dsc.read_text().replace('DarwinBootUfsDma', 'DarwinBootArm64e'))
+    dsc.unlink()
+    builder = os.environ.get('X910_UEFI_BUILD', str(Path.home()/'x910-build/uefi/build-darwinboot.sh'))
+    with (out/'build.log').open('w') as log:
+        subprocess.run([builder, str(package)], stdout=log, stderr=subprocess.STDOUT, check=True)
+    efi = next(repo.glob('Build/DarwinBootArm64e/DEBUG_CLANGPDB/AARCH64/DarwinBootArm64e.efi'))
+    driver = out/'DarwinBootArm64e.efi'
+    shutil.copyfile(efi, driver)
+    manifest = dict(driver_sha256=hashlib.sha256(driver.read_bytes()).hexdigest(), source_sha256=digest,
+                    base='artifacts/darwinboot-ufs-dma (ef349c1e...)', parser='DarwinBoot 3c75734',
+                    return_args=['x910-loader-misc=1', 'x910-loader-wdt=<60..600>'], addon_limit='512 MiB (apps2)')
+    (out/'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(json.dumps(manifest, indent=2))

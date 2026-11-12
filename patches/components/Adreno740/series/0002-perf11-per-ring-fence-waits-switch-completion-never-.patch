@@ -1,0 +1,177 @@
+From cc7e68fd2819c5e560e2c5ae1b8ec05ba6efeeff Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 13:09:20 +0100
+Subject: [PATCH 2/2] perf11: per-ring fence waits, switch completion never
+ dropped, switches driven from the fence interrupt; IB log behind
+ sheng-gpu-ib-log
+
+fencePending (lock-free wait) checks the fence against the ring that issued it (fenceRingUnlocked + fencePassed): the both-ring
+prefix made a finished high-ring job look pending while an older app job ran. native_adreno_preempt_irq waits for the lock (it runs
+in a thread call); its TryLock dropped switch completions. preemptIrq drives a switch when none is in flight, so the fence interrupt
+moves the CP to the other ring when the loaded one goes idle. The per-submission IB-head record (28 physical map/unmap pairs), ring
+copy and coherence sample run only with sheng-gpu-ib-log=1 (default: sheng-diag).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeAdrenoPublish.cpp | 17 +++++++++++++++--
+ NativeAdrenoRing.cpp    |  3 ++-
+ NativeAdrenoService.cpp |  2 ++
+ NativeAdrenoSubmit.cpp  | 26 ++++++++++++++++++++++----
+ NativeAdrenoSubmit.h    |  2 ++
+ 5 files changed, 43 insertions(+), 7 deletions(-)
+
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index 218d3a6..7d45791 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -577,7 +577,18 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);
+ static bool fencePending(uint64_t fence)
+ {
+     uint32_t submitted=0,retired=0;
+-    if(!fence || fence>UINT32_MAX || !native_adreno_fences(&submitted,&retired) || g.ring->poisoned())return false;
++    if(!fence || fence>UINT32_MAX || g.ring->poisoned())return false;
++    /* perf11: with two rings the fence is checked against the ring that issued it. native_adreno_fences answers the newest fence below
++     * which every job of BOTH rings is done, so a finished job of the high ring read as pending while any older job of the apps' ring ran,
++     * and this lock-free loop never took the locked path until the caller's slice (up to 100 ms) was over. */
++    if(g.submit) {
++        const int index=g.submit->fenceRingUnlocked(uint32_t(fence));
++        if(index>=0) {
++            const int passed=g.submit->fencePassed(uint32_t(fence),unsigned(index),nullptr);
++            if(passed>=0)return passed==0;
++        }
++    }
++    if(!native_adreno_fences(&submitted,&retired))return false;
+     return fence<=submitted && retired<fence;
+ }
+ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
+@@ -1140,7 +1151,9 @@ extern "C" bool native_adreno_preempt_irq()
+     /* The interrupt's handler may run where a thread holds the lock: the switch's completion is taken here when the lock is free,
+      * and otherwise by the next submission's or retirement's pass (NativeAdrenoSubmit::driveSwitch completes a switch in flight
+      * before it starts another), so nothing waits on the lock from this path. */
+-    if(!IOLockTryLock(g.lock))return false;
++    /* perf11: the pass runs in a thread call (never at interrupt level), so it waits for the lock: a TryLock that failed dropped the
++     * completion, and a ring whose switch had finished kept its new work unseen (no write pointer given) until some later driver call. */
++    IOLockLock(g.lock);
+     const bool done=g.submit->preemptIrq();
+     IOLockUnlock(g.lock);
+     return done;
+diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
+index 0eb439e..00d5515 100644
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -99,6 +99,7 @@ static uint32_t ilog2(size_t value)
+ /* The last submissions as the CP will read them: [slot] fence, start index, end index, word count, then up to 112 ring words from the start. The board log
+  * prints them, so a fence the GPU never wrote can be compared with the packets that should have written it. */
+ extern "C" {volatile uint32_t native_adreno_ring_log[4][4+112];volatile uint32_t native_adreno_ring_log_count;}
++extern "C" volatile uint32_t native_adreno_ib_log_on;   /* NativeAdrenoSubmit.cpp (sheng-gpu-ib-log, default sheng-diag) */
+ /* GPU page table switches: [0] by the CP (CP_SMMU_TABLE_UPDATE in a framed prologue), [1] by the CPU while the GPU was idle, [2] process
+  * tables made, [3] process tables freed, [4] live process tables, [5] their peak, [6] the last failure (IOReturn), [7] its step. */
+ extern "C" {volatile uint32_t native_adreno_table_switches[8];}
+@@ -592,7 +593,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+     if(status)return status;
+     /* Whole-ring publication is deliberate: a submission may wrap, and one
+      * clean of the owned pool is cheaper than a split range proof. */
+-    {
++    if(native_adreno_ib_log_on) {   /* perf11: 112 uncached reads of the ring a submission; a diagnostic (sheng-diag=1) */
+         const uint32_t slot=native_adreno_ring_log_count&3;
+         const uint32_t total=(end-next_)&mask;
+         volatile uint32_t *record=native_adreno_ring_log[slot];
+diff --git a/NativeAdrenoService.cpp b/NativeAdrenoService.cpp
+index 18bb8c2..2246bce 100644
+--- a/NativeAdrenoService.cpp
++++ b/NativeAdrenoService.cpp
+@@ -49,6 +49,7 @@ extern "C" const uint64_t native_adreno_sqe_firmware_image_size __attribute__((w
+ /* Physical address of the fence page (the CP writes its timestamps there): the board log reads it from DRAM and through the CPU cache. */
+ extern "C" {volatile uint64_t native_adreno_fence_phys=0;}
+ extern "C" volatile uint32_t native_adreno_diag;   /* NativeAdrenoSubmit.cpp */
++extern "C" volatile uint32_t native_adreno_ib_log_on;   /* NativeAdrenoSubmit.cpp */
+ 
+ class NativeAdrenoGpuClient;
+ static IOUserClient *createGpuClient(task_t,void *,UInt32,OSDictionary *,NativeAdrenoUserClient *);
+@@ -452,6 +453,7 @@ bool NativeAdrenoGpuService::start(IOService *provider)
+                                              * buffers; sheng-gpu-timeline=0 or 1 overrides that. */
+                                             {unsigned timeline=0,diag=0;PE_parse_boot_argn("sheng-diag",&diag,sizeof(diag));
+                                              native_adreno_diag=diag==1;
++                                             {unsigned ib=diag==1;PE_parse_boot_argn("sheng-gpu-ib-log",&ib,sizeof(ib));native_adreno_ib_log_on=ib!=0;}
+                                              if(!PE_parse_boot_argn("sheng-gpu-timeline",&timeline,sizeof(timeline)))timeline=diag==1;
+                                              ring_.setTimeline(timeline!=0);}
+                                             if(!ring_status && sqe_bytes) {
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index 2c5fcf8..b9f9d32 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -69,6 +69,8 @@ extern "C" {volatile uint32_t native_adreno_recover_trace[4];}
+  * native_adreno_tl_count is the total. */
+ /* sheng-diag=1, set by the service before any client attaches: the driver's diagnostics (the jobs' timeline, the CP stamps) run only then. */
+ extern "C" {volatile uint32_t native_adreno_diag;}
++/* perf11: the per-submission IB-head, ring and coherence records (sheng-gpu-ib-log=0/1, default sheng-diag): set with native_adreno_diag. */
++extern "C" {volatile uint32_t native_adreno_ib_log_on;}
+ extern "C" {volatile uint64_t (*native_adreno_tl)[8]=nullptr;volatile uint32_t native_adreno_tl_cap=0;volatile uint32_t native_adreno_tl_count;}
+ /* The stall handler's actions (the newest 32): [0] time (us), [1] fence, [2] event (1 write pointer given again and translations dropped, 3 bus drain,
+  * 4 snapshot, 0 the stall ended) | timed-out waits << 8, [3] time the fence had been pending (us), [4] read and write pointer before | after << 32 for
+@@ -269,9 +271,12 @@ bool NativeAdrenoSubmit::completeSwitch()
+ }
+ bool NativeAdrenoSubmit::preemptIrq()
+ {
+-    if(!completeSwitch())return false;
++    /* perf11: also run from the fence interrupt (GpuPowerProbe gpuIrq): when the loaded ring has gone idle and the other ring holds work,
++     * the switch starts now instead of at the next driver call of some process (the apps' ring could sit idle behind an idle high ring). */
++    const bool done=completeSwitch();
+     // Work arriving during the switch is reconsidered as soon as it completes.
+-    driveSwitch(nullptr);return true;
++    if(!preempt_.inFlight())driveSwitch(nullptr);
++    return done;
+ }
+ void NativeAdrenoSubmit::noteOwnerFence(uint32_t pid,uint32_t fence,uint8_t ring)
+ {
+@@ -297,6 +302,16 @@ bool NativeAdrenoSubmit::ownerFence(uint32_t pid,uint32_t *fence,unsigned *ring)
+     }
+     return false;
+ }
++int NativeAdrenoSubmit::fenceRingUnlocked(uint32_t fence) const
++{
++    if(!attached_ || poisoned_ || !fence)return -1;
++    if(!preemption())return 0;
++    if(!fence_tag_ || !fence_ring_)return -1;
++    const uint32_t slot=fence&(FenceMap-1);
++    if(__atomic_load_n(&fence_tag_[slot],__ATOMIC_ACQUIRE)!=fence)return -1;
++    const uint8_t index=fence_ring_[slot];
++    return index<ring_count_?int(index):-1;
++}
+ int NativeAdrenoSubmit::fencePassed(uint32_t fence,unsigned index,uint32_t *done)
+ {
+     if(done)*done=0;
+@@ -495,7 +510,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+     /* The coherence sample reads the first IB's word through a fresh uncached mapping before and after the publication: every 64th
+      * submission only (two such mappings per submission were CPU time on every frame). */
+     static uint32_t coherence_turn;
+-    const bool sample=!(coherence_turn++&63);
++    const bool sample=native_adreno_ib_log_on && !(coherence_turn++&63);   /* perf11: two physical maps a sample; a diagnostic */
+     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
+     IOReturn status=vm_->publishMapped();
+     if(!status && sample) {
+@@ -523,7 +538,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+     for(const auto &earlier:jobs_)
+         if(earlier.active && earlier.queue==queue) {index=earlier.ring;break;}
+     NativeAdrenoRing *const target=ring(index);
+-    {
++    /* perf11: the IB-head record is a diagnostic (sheng-diag=1). A Turnip BO has no kernel mapping, so its 28 words were read one
++     * physical map and unmap (with its TLB invalidation) each, inside the publish lock, on every submission of every process: about
++     * 486 us a submit call in diag4. */
++    if(native_adreno_ib_log_on) {
+         const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28];
+         (void)vm_->peekWords(buffers[0].iova,head,28);
+         native_adreno_ib_log[slot][0]=target->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;
+diff --git a/NativeAdrenoSubmit.h b/NativeAdrenoSubmit.h
+index ee9460a..30bda9a 100644
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -175,6 +175,8 @@ public:
+     /* Without the publish lock: 1 when ring `index` has written `fence` or a later one, 0 not yet, -1 unknown (not attached, poisoned,
+      * or a fence that ring never handed out, as after a restart renumbered the replayed jobs). *done: the ring's word. */
+     int fencePassed(uint32_t fence,unsigned index,uint32_t *done);
++    /* perf11: the ring that issued `fence` without the publish lock (its fence table only), or -1 when the table has no record. */
++    int fenceRingUnlocked(uint32_t fence) const;
+     /* A restart renumbers replayed jobs: forget the owners' fences (scanout falls back to the global prefix until the next submit). */
+     void forgetOwnerFences() {for(auto &o:owner_fences_)__atomic_store_n(&o.fence,0u,__ATOMIC_RELEASE);}
+     /* The switch counters, the ring the CP runs, whether a switch is in flight and the control register as the hardware holds it. */

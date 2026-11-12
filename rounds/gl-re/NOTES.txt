@@ -1,0 +1,122 @@
+OpenGL ES on the X910 iPadOS 27.0.1 (24A446) port: how EAGLContext picks its renderer, why it fails, the fix. RE notes, 2026-11-07.
+Read-only static analysis of the 24A446 dyld cache (tools: ../ci-re/cbdis.py, ../ci-re/xref.py), the frontend/plugin/kernel sources and the
+helper binary. Dumps here: dis_eagl_init.txt (OpenGLES), dis_gle_init.txt (GLEngine), dis_gfx_init.txt (libGFXShared),
+dis_amglr_device.txt / dis_amglr_context.txt / dis_amglr_glir.txt (AppleMetalGLRenderer), dis_mtl_glir.txt (Metal),
+amglr_selectors.txt (all 235 selectors AppleMetalGLRenderer sends). V = verified by reading the code, I = inferred.
+
+== 0. The gltest SIGSEGV is the test's own ARC over-release, not OpenGL ES (V)
+x910-helper glChild(): id ctx = ((id(*)(id,SEL,NSUInteger))objc_msgSend)([EAGL alloc], "initWithAPI:", api);
+Helper binary: 0x100004800 objc_alloc -> x26; 0x100004820 objc_msgSend(x26, initWithAPI:, 3); 0x100004828 objc_retainAutoreleasedReturnValue;
+0x100004830 objc_release_x26  <- ARC releases the alloc'ed object because the cast call is not an init-family send.
+EAGLContext's init failure path already released self: -[EAGLContext commonInitWithAPI:properties:] 0x24b169110 objc_release_x19, return nil.
+=> on failure the helper releases a freed object -> SIGSEGV before the first fflush (stdout is a pipe, so "OpenGLES loaded" was lost).
+Proof that EAGL itself returns nil cleanly: citest gl (pid 488) runs the same [[EAGLContext alloc] initWithAPI:3] (CoreImage
+___wrapGLIsUsable_block_invoke 0x1a59fae88) and printed "ctx nil", exit 2. The "System Policy: x910-helper(488) deny(1) iokit-open-user-client
+AGXDeviceUserClient" line is pid 488 (CoreImage isMetalAvailable -> MTLCreateSystemDefaultDevice -> our Metal plugin's open), not the GL child
+(pid 487 has only "Corpse allowed"). Nothing in the GL stack opens any user client (section 2).
+Harness fix: declare @interface NSObject (X910EAGL) - (instancetype)initWithAPI:(NSUInteger)api; @end and write [[EAGL alloc] initWithAPI:api]
+(ARC then applies init-family consume/return-retained), or keep the cast and hold the alloc with __bridge_retained / __bridge_transfer.
+
+== 1. EAGLContext -> renderer call chain (V, 24A446 cache addresses)
+-[EAGLContext initWithAPI:] 0x24b168d30 -> initWithAPI:properties: 0x24b168d38 (nil props -> {SharedWithCompute:NO}) -> commonInitWithAPI:properties: 0x24b168ecc
+  [[EAGLSharegroup alloc] initWithAPI:sharedWithCompute:] (call 0x24b168f74, impl 0x24b169208) -> _eagl_init(0) 0x24b169328 (call 0x24b169298):
+    dlopen(<com.apple.opengles bundle>/GLEngine.bundle/GLEngine) 0x24b169464; dlsym gliInitializeLibrary/gliTerminateLibrary
+    flags = 0x40000000 (| 0x20000000 if GL_BORON=1)
+    accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAcceleratorES")) 0x24b1694f0, else "IOAcceleratorESLegacy" 0x24b169514
+            -> matches OUR AGXAccelerator (IOAcceleratorES subclass, UniXNU-x910-ipados27/package/GpuPowerProbe.cpp publishMetal())
+    gliInitializeLibrary(&accel, &flag, 1, NULL, flags) 0x24b16953c -> GLEngine 0x24b0a2b60 -> gfxInitializeLibrary (libGFXShared 0x24b180a30)
+    dlsym the 18 gli* entry points (_eagl_gli_names 0x24b16f6b8 -> _gli_plugin 0x270db6488..0x270db6510)
+    gliGetVersion 0x24b169598 (GLEngine 0x24b0a2bc4: returns gfxGetPlugins()!=NULL) -> 0: gliTerminateLibrary, dlclose, return 0 -> sharegroup nil -> ctx nil
+    gliChoosePixelFormat(&gli_pixelformat, attrs@0x24b16f690) 0x24b1695b8
+  loadGLIPlugin:sharedWithCompute: 0x24b169698 -> gfxCreateSharedState -> gldCreateShareGroup
+  gliCreateContextWithShared (_gli_plugin+0x28) 0x24b169024 -> GLEngine -> gldCreateContext
+gfxInitializeLibrary, the renderer choice (per accelerator service):
+  IORegistryEntryCreateCFProperty(svc,"IOGLESBundleName") 0x24b180bf4 and "IOGLESMetalBundleName" 0x24b180c14 (CFString)
+  neither -> no plugin (0x24b180c88 -> exit)   <- OUR STATE: the accelerator has only MetalPluginName/MetalPluginClassName/NativeSandboxGrantProcess
+  only one -> that one; both -> CFPreferencesGetAppBooleanValue("UseMetal","com.apple.opengl") 0x24b180c3c if set, else registry bool
+           "IOGLESDefaultUseMetal" 0x24b180cb0 (true -> Metal name, false/absent -> IOGLESBundleName)
+  path = "/System/Library/Extensions/%s.bundle" + "/%s" (0x24b180d68/0x24b180d84) -> dlopen(path, RTLD_LAZY|RTLD_LOCAL) 0x24b181058
+  gldInitializeLibrary(services,&flag,mask,gfxIODataGetSurfaceProperties,gfxIODataGetNewSurface,flags) 0x24b1810ac
+  gldGetVersion must give 4,1,0x10 and id&0xffff00ff==0 (0x24b181150..170); dlsym all 129 gld* names (_gfx_gld_names 0x2692a3830) 0x24b1811bc
+  per device gldCreateDevice (plugin+0x428) 0x24b181230; error -> device dropped.
+  GL_RESOURCES scan only with flags bit31 (eagl_init(arg!=0)), never reached from EAGL. No env var selects a renderer.
+The only GL renderer in 24A446 is AppleMetalGLRenderer (cache image 0x243da6000; exports all 129 gld* + gldInitializeLibrary, checked).
+AppleMetalGLRenderer:
+  gldGetVersion 0x243da707c: 4/1/0x10/0x7f00 when gldInitializeLibrary stored a nonzero mask.
+  gldCreateDevice 0x243da70b8 -> GLDDeviceRec::init 0x243da71c8:
+    MTLCreateSystemDefaultDevice() 0x243da71f0 (the PUBLIC default device = our NativeBridgeMetalDevice; no private device, no IOKit)
+    [dev originalObject] only if respondsToSelector; [dev name] -> strdup (GL_RENDERER; nil name = strlen(NULL) crash); [dev familyName]
+    (_MTLDevice: @"") -> "Metal%@GLDriver"
+    [[NSBundle alloc] initWithPath:@"/System/Library/Extensions/AppleMetalGLRenderer.bundle"] pathForResource:@"default" ofType:@"metallib"
+    dispatch_once [dev newLibraryWithFile:error:] 0x243da762c; nil -> MTLReleaseAssertionFailure "m_builtin_shader_library != nil" (abort)
+    newFunctionWithName: clearVertex + 17 (texturedVertex2D, texturedFragment2DFloat[/MultisamplePoint/MultisampleLinear], ...Int[/Multisample],
+    ...UInt[/Multisample], ...Depth[/Multisample], ...Stencil[/Multisample], texturedVertex3D, texturedFragment3D{Float,Int,UInt,Depth});
+    any nil -> MTLReleaseAssertionFailure "m_blitFramebuffer_shader_keys[i] != 0" (abort)
+  gldCreateContext 0x243da8204 -> GLDContextRec::initWithShareGroup 0x243da83f4: MTLCommandQueueDescriptor setIsOpenGLQueue:/setMaxCommandBufferCount:,
+    [dev newCommandQueueWithDescriptor:] 0x243da8660; nil -> context creation fails (0x243da8670)
+  gldGetDeviceString 0x243db88c8: GL_VENDOR "Apple Inc.", GL_RENDERER = [dev name], GL_VERSION base "Metal - 105".
+  glGetString (OpenGLES 0x24b16ad70) with no TLS context returns NULL (Geometry Dash's std::string(NULL)).
+  Shaders: GLRFunctionCache::newFunctionWithGLIR 0x243db2794 -> [dev newFunctionWithGLESIR:inputsDescription:functionType:] 0x243db27d8
+    -> inherited -[_MTLDevice newFunctionWithGLESIR:...] 0x1a554ff3c -> _newFunctionWithGLIR 0x1a554ff48: _MTLFunctionInternal named "#main",
+    library data MTLLibraryDataWithGLIR over dispatch_data(blob, *(u32*)blob + 4) (u32 length + LLVM bitcode, AIR dialect per
+    libGLProgrammability's air.* strings), inputsDescription = dispatch_data (vertex inputs), library type 3.
+  Pipelines: GLDDeviceRec::getRenderPipelineStateFromKey 0x243db5014 -> newRenderPipelineStateWithDescriptor:options:reflection:error: 0x243db50dc;
+    failure only logs "GLDDevice failed to build pipeline state: %@"; -[GLRRenderPipelineStateES initWithPipelineState:reflection:] 0x243db57ac
+    sends [reflection usageFlags].
+
+== 2. Where the GL stack touches AGX / IOAccelerator (V: import scan of OpenGLES, GLEngine, libGFXShared, libGLImage, AppleMetalGLRenderer)
+- IOServiceMatching/IOServiceGetMatchingService("IOAcceleratorES"/"IOAcceleratorESLegacy"): to find the accelerator whose properties name the renderer.
+- IORegistryEntryCreateCFProperty: IOGLESBundleName, IOGLESMetalBundleName, IOGLESDefaultUseMetal. That is the whole selection.
+- IOAccelMemoryInfoRegisterAPICollectionBlock (IOAccelerator.framework): stores a block + notify "com.apple.gpumemd.check_in_request". Harmless.
+- EAGLMemoryNotificationRecycling: IORegistryEntrySetCFProperty("EnableDataBufferCleanup") on the accelerator (best effort, ignored by us).
+No IOServiceOpen, no AGXDeviceUserClient, no IOGPU/IOAccelDevice, no private MTLDevice creation. AppleMetalGLRenderer imports no IOKit at all.
+
+== 3. Why GL fails here
+(a) V: our AGXAccelerator has no IOGLES* property -> gfxInitializeLibrary loads no plugin -> gliGetVersion 0 -> EAGLContext nil -> no current
+    context -> glGetString NULL (Geometry Dash), CoreImage CIGLIsUsable NO (GL context nil). No crash on this path.
+(b) V: the gltest SIGSEGV is section 0.
+(c) After publishing the property, the next blockers (V unless marked):
+    - newCommandQueueWithDescriptor: : frontend lacks it (grep 0); _MTLDevice's 0x1a560be2c returns nil -> every GL context fails.
+    - maxFramebufferStorageBits: frontend lacks it, not among the plugin's answered selectors (string absent in the built binary);
+      _MTLDevice 0x1a5514e90 returns limits[0], which our emptied initLimits leaves 0 (I) -> GLDFramebufferRec::updateState 0x243daefc8
+      marks every framebuffer incomplete.
+    - default.metallib + the 18 built-in functions must load through the bridge, or the renderer aborts in every process that creates a context.
+    - app shaders: newFunctionWithGLESIR: falls to _MTLDevice and returns a foreign _MTLFunctionInternal; NativeBridgeMetalFrontend.mm:3463
+      refuses it ("foreign function") -> no draws (clears and blits through the built-in NBFunctions still work).
+    - [NBRenderPipelineReflection usageFlags]: MTLRenderPipelineReflection (base) has no usageFlags (only ...ReflectionInternal) and
+      NBRenderPipelineReflection does not forward -> unrecognized selector once a GL pipeline with reflection is built (I).
+(d) V, REGRESSION TRAP: iconservicesagent runs with CI_ENABLE_METAL_GPU=0. -[CIContext initWithOptions:] 0x1a580df90..0x1a580dfb4: Metal not
+    available + GL usable -> 0x1a580e258 logs and returns nil. Today GL is unusable, so it falls through to the SW context. Once GL works,
+    [[CIContext alloc] init] in iconservicesagent returns nil (grey icons again) unless that env is removed first.
+
+== 4. Fix options, ranked by effort/risk
+F0 (trivial, no risk) fix the gltest harness (section 0) so the round reports "ES3 ctx nil" instead of signal 11.
+F1 (small, kernel) GpuPowerProbe.cpp publishMetal(), next to MetalPluginClassName:
+      accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");    (one key is enough; behind a boot-arg, e.g. x910-gles=1)
+   A user-default switch instead: publish IOGLESBundleName="X910NoGL" (no such bundle -> today's nil) + IOGLESMetalBundleName="AppleMetalGLRenderer"
+   + IOGLESDefaultUseMetal=false; then CFPreferences domain com.apple.opengl key UseMetal=YES (current user) selects the Metal renderer.
+   Userland cannot set the property (AGXAccelerator has no setProperties override).
+   Together with F1, and required before it ships:
+   - remove CI_ENABLE_METAL_GPU=0 from iconservicesagent's job_environment (make-x910-wifi-addon27.py), or (3d) breaks icons;
+   - frontend NBDeviceMethods: - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d
+       {return d.maxCommandBufferCount?[self newCommandQueueWithMaxCommandBufferCount:d.maxCommandBufferCount]:[self newCommandQueue];}
+     - (NSUInteger)maxFramebufferStorageBits {return 512;}   (Apple4+ value; Adreno has 8 RTs x 128 bit)
+   - NBRenderPipelineReflection/NBComputePipelineReflection: - (NSUInteger)usageFlags {return 0;} (or real bits)
+   - check before publishing: in a helper child, newLibraryWithFile:"/System/Library/Extensions/AppleMetalGLRenderer.bundle/default.metallib"
+     on the frontend device and newFunctionWithName: for the 18 names (an abort there would hit every GL-creating process).
+   Expected: EAGLContext non-nil, glGetString works, Geometry Dash gets past GL_VENDOR, presents clears; app geometry not drawn yet.
+F2 (correctness, small each): NBDepthStencil readsDepth/writesDepth/readsStencil/writesStencil from its descriptor (today 0 through forwarding;
+   GLDContextRec::updateRenderDepthStencil 0x243db324c uses them); NBBuffer/NBTexture isComplete (today NO -> testIdle never idle, I);
+   read the GL-mode SPI the renderer sets: render pass openGLModeEnabled/pointCoordYFlipEnabled/ditherEnabled/attachment yInvert; pipeline
+   alphaTest*, pointSmooth, logicOperation(Enabled), clipDistanceEnableMask, sampleCoverage(Invert), depthStencilWriteDisabled,
+   vertex/fragmentDepthCompareClampMask, rasterizationEnabled; encoder setProvokingVertexMode:, setViewportTransformEnabled:,
+   setPrimitiveRestartEnabled: (now no-ops through forwarding).
+F3 (large, bridge/translator) newFunctionWithGLESIR:inputsDescription:functionType: returning an NBFunction: take the bitcode at blob+4
+   (length *(u32*)blob), the inputsDescription vertex layout, entry "#main", and lower GL extras (air.default_uniform/uniform/binding,
+   vertex_input from the description, gamma/noise, transform feedback) in the AIR translator. First step: swizzle newFunctionWithGLESIR on the
+   device class in a GL child and dump the blobs to llvm-dis them.
+
+== 5. Unverified points to watch on hardware
+- sandbox: apps must be allowed iokit-get-properties IOGLESMetalBundleName on class AGXAccelerator (watch for deny lines);
+- /System/Library/Extensions is a union view; AppleMetalGLRenderer.bundle exists only in the OS layer, so its listing should be the lower dir's (I);
+- CAEAGLLayer presentation (IOSurface -> newTextureWithDescriptor:iosurface:plane:, implemented) not traced in QuartzCore.

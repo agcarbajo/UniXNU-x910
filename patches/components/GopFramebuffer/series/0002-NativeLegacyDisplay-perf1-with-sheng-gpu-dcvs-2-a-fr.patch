@@ -1,0 +1,68 @@
+From 2c9b8c74eff4c5c863b2fcb077756ffd6cd914d7 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Fri, 6 Nov 2026 19:19:05 +0100
+Subject: [PATCH 2/3] NativeLegacyDisplay perf1: with sheng-gpu-dcvs=2 a frame
+ waits for the GPU work submitted when its swap was validated, not when the
+ display first polled it
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeLegacyDisplay.cpp | 24 +++++++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index e377fa5..630957d 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -106,7 +106,7 @@ static unsigned nativeCachedArg(NativeCachedArg &a) {
+ }
+ static NativeCachedArg gArgTransfer={"offline-legacy-transfer",0,0,0},gArgEarlyRetire={"sheng-early-retire",1,0,0},
+     gArgRetire={"offline-legacy-retire",0,0,0},gArgCpuPresent={"offline-legacy-cpu-present",0,0,0},gArgHalf={"sheng-fb-half",1,0,0},
+-    gArgValidate={"offline-legacy-validate",0,0,0};
++    gArgValidate={"offline-legacy-validate",0,0,0},gArgPerfProfile={"sheng-gpu-dcvs",0,0,0};
+ 
+ // The panel's refresh rate in Hz for the tick and the refresh properties below (0: none, the render server's own 1/60 s). By default
+ // boot-arg sheng-vsync; a platform may answer otherwise (its display device's mode).
+@@ -349,6 +349,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     // A provider's failed query is not completion. Poll without blocking the display work loop;
+     // a slow GPU leaves the previous frame on screen until completion or family cancellation.
+     bool traceGpuComplete=false;
++    // X910 perf1 (`sheng-gpu-dcvs=2`): the GPU work a frame waits for is what had been submitted when its swap was validated (the
++    // compositor submits the swap once the frame's command buffer is scheduled), not what had been submitted when the display first
++    // polled it: with a frame still latching, that first poll came later and also waited for the next frame's work (apps4: 95 % of
++    // flips held, 14 ms mean). Up to 8 validated swaps keep their target; a swap without one falls back to the first-poll capture.
++    struct FenceAt {const OriginalLegacySwapRequest *request;uint32_t target;};
++    FenceAt fenceAt[8]={};unsigned fenceAtNext=0;
++    void noteValidatedFence(const OriginalLegacySwapRequest *request) {
++        if(nativeCachedArg(gArgPerfProfile)!=2 || !&native_adreno_fences)return;
++        uint32_t submitted=0,retired=0;
++        if(!native_adreno_fences(&submitted,&retired))return;
++        for(FenceAt &f: fenceAt) if(f.request==request){f.target=submitted;return;}
++        fenceAt[fenceAtNext++&7]={request,submitted};
++    }
++    bool validatedFence(const OriginalLegacySwapRequest *request,uint32_t *target) {
++        for(FenceAt &f: fenceAt) if(f.request==request){*target=f.target;f.request=nullptr;return true;}
++        return false;
++    }
+     bool gpuWrote(const OriginalLegacySwapRequest *request) {
+         traceGpuComplete=false;
+         if(fenceFor!=request) {
+@@ -362,7 +379,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
+             (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
+         if(known && !fenceCaptured) {
+-            fenceTarget=submitted;fenceCaptured=true;
++            uint32_t early=0;
++            fenceTarget=validatedFence(request,&early) && int32_t(submitted-early)>=0 ? early : submitted;fenceCaptured=true;
+         }
+         if(known && int32_t(retired-fenceTarget)>=0) {
+             traceGpuComplete=true;
+@@ -843,7 +861,7 @@ public:
+                 reason=5;accepted=true;
+             }
+         }
+-        if(accepted){addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
++        if(accepted){noteValidatedFence(request);addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+         else removeValidated(request);
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+     }

@@ -1,0 +1,28 @@
+version = 1
+[boot]
+timeout = 5
+fallback_timeout = 0
+connect_all = false
+default = "ipados27-test"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - iPadOS 27"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "/EFI/UniXNU/X910/DarwinBootArm64e-q3.efi"
+[[entry]]
+id = "ipados27-test"
+title = "1 - iPadOS 27: PRUEBA ram3: 12 GB sobre RBIN, compresor 4 GB (vuelve a TWRP)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ipados27.macho"
+initrd = "/EFI/UniXNU/X910/x910-data27.dbr"
+args = "debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 x910-loader-misc=1 x910-loader-wdt=60 x910-wdt-ping=1200 native-source-storage=1 native-ufs-root=1 sheng-data-persist=2 sheng-log=1 x910-ufs-wake-first=1 sheng-disable-watchdogd=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 sheng-no-lc=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 offline-key-events=1 sheng-aks=1 sheng-vsync=120 sheng-gpu-power=9 x910-touch-probe=5 offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1 sheng-gpu-metal=1 sheng-fb-gpu=1 sheng-gpu-addon=1 sheng-gpu-dcvs=3 sheng-fb-bgra=1 sheng-cpufreq=4 x910-cpufreq-boost=1 sheng-wifi=5 x910-dpu-autorefresh=1 sheng-dpu-scanout=2 x910-apps=4 x910-backlight=1 x910-helper=1 sheng-diag=1 sheng-gpu-ib-log=0 vm_compression_limit=1048576"
+
+[[entry]]
+id = "exit"
+title = "2 - Volver al firmware (Return to firmware)"
+type = "action"
+action = "exit"

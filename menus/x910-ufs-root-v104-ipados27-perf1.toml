@@ -1,0 +1,44 @@
+version = 1
+[boot]
+timeout = 5
+fallback_timeout = 0
+connect_all = false
+default = "ipados27-test"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - iPadOS 17 userland"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "/EFI/UniXNU/X910/DarwinBootArm64e.efi"
+[[entry]]
+id = "ipados-normal"
+title = "1 - iPadOS: V42 (uso normal, wifi)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "sheng-wifi=5 x910-ufs-ahead=1 -v debug=0x14e kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 native-ufs-diagnostics=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=150 x910-userland-probe-file=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60 x910-mg-cache-reset=1 x910-aks=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 sheng-cpufreq=3 x910-skip-setup=1 x910-touch-probe=5 offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1 text-fixup0=dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9 x910-touch-delay=5 sheng-gpu-power=9 x910-gpu-delay=0 sheng-gpu-metal=1 sheng-gpu-addon=1 sheng-fb-gpu=1 x910-exit-log=1 x910-rt-wimg=1 sheng-gpu-perf=8 -no_slto_panic ml-timeout-lock-panic-scale=40 x910-msgbuf-file=1"
+[[entry]]
+id = "ipados-metal"
+title = "2 - iPadOS: V42 (prueba, vuelve a TWRP)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ufs-root.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "x910-return-twrp=300 x910-test=6 x910-exit-log=1 sheng-wifi=5 x910-ufs-ahead=1 debug=0x14e kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=150 x910-userland-probe-file=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60 x910-mg-cache-reset=1 x910-aks=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 sheng-cpufreq=3 x910-skip-setup=1 x910-touch-probe=5 offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1 text-fixup0=dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9 x910-touch-delay=5 sheng-gpu-power=9 x910-gpu-delay=0 sheng-gpu-metal=1 sheng-gpu-addon=1 sheng-fb-gpu=1 x910-rt-wimg=1 sheng-gpu-perf=8 -no_slto_panic ml-timeout-lock-panic-scale=40 x910-msgbuf-file=1"
+[[entry]]
+id = "ipados-stable"
+title = "3 - iPadOS: V4 (estable)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-stable.macho"
+initrd = "/EFI/UniXNU/X910/x910-data.dbr"
+args = "-v debug=0x14e kt_fixed_zones=120 offline-apfs-load=1 sheng-pmgr=2 native-ufs-root=1 native-ufs-diagnostics=1 x910-ufs-wake-first=1 sheng-data-persist=2 -apfs_shared_datavolume sheng-disable-watchdogd=1 x910-userland-probe=150 x910-userland-probe-file=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 sheng-vsync=60 x910-mg-cache-reset=1 x910-aks=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 sheng-cpufreq=3 x910-skip-setup=1 x910-touch-probe=5 offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1 text-fixup0=dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9 x910-touch-delay=5 sheng-gpu-power=9 x910-gpu-delay=0 sheng-gpu-metal=1 sheng-gpu-addon=1 sheng-fb-gpu=1 x910-exit-log=1 x910-rt-wimg=1 sheng-gpu-perf=8 -no_slto_panic ml-timeout-lock-panic-scale=40 x910-msgbuf-file=1"
+
+[[entry]]
+id = "ipados27-test"
+title = "4 - iPadOS 27: prueba rendimiento B (GPU min 550 MHz) (~8 min y vuelve a TWRP)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-ipados27.macho"
+initrd = "/EFI/UniXNU/X910/x910-data27.dbr"
+args = "debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 x910-loader-misc=1 x910-loader-wdt=60 x910-wdt-ping=480 native-source-storage=1 native-ufs-root=1 sheng-data-persist=2 sheng-log=1 x910-ufs-wake-first=1 sheng-disable-watchdogd=1 sheng-lite=1 sheng-smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 sheng-no-lc=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 offline-legacy-phase=4 offline-key-events=1 sheng-aks=1 sheng-vsync=120 sheng-gpu-power=9 x910-touch-probe=5 x910-touch-delay=30 offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1 sheng-buttons=1 sheng-gpu-metal=1 sheng-fb-gpu=1 sheng-gpu-addon=1 sheng-gpu-dcvs=1 sheng-fb-bgra=1 sheng-cpufreq=4 x910-cpufreq-boost=1 sheng-wifi=5 x910-dpu-autorefresh=1 x910-battery=1 sheng-dpu-scanout=2 log-power=1 log-display=1 x910-helper=1 sheng-gpu-dcvs-min=6"

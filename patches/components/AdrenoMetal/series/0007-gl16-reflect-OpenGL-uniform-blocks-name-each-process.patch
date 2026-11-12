@@ -1,0 +1,74 @@
+From 0b3d999e4e72dd9fe5ba2747b142227a5cde7093 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 00:23:36 +0100
+Subject: [PATCH 07/13] gl16: reflect OpenGL uniform blocks; name each process
+ in problems.log
+
+libGLVMPlugin's AIR states a GL uniform block only by air.buffer_size (no
+type name, size or alignment), so render pipeline reflection refused every
+Geometry Dash pipeline. Patch 0032 answers such a buffer as a constant
+float4 buffer of that size, alignment 16.
+
+The GL problems log lives in the app container and outlasts boots: each
+process now starts its part with a pid/name/time line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm                  |  9 +++++--
+ ...0032-opengl-uniform-block-reflection.patch | 27 +++++++++++++++++++
+ 2 files changed, 34 insertions(+), 2 deletions(-)
+ create mode 100644 bridge/patches/0032-opengl-uniform-block-reflection.patch
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 07745da..3cd2935 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -509,8 +509,13 @@ static void noteGLProblem(NSString *what) {
+  const char *path=gGLProblemsPath.load();
+  if(!path)return;
+  static std::atomic<unsigned> written{0};
+- if(written++>=300)return;
+- if(FILE *f=fopen(path,"a")){fprintf(f,"%s\n",what.UTF8String?:"?");fclose(f);}
++ const unsigned n=written++;
++ if(n>=300)return;
++ // The log lives in the app's container and outlasts boots: each process starts its part with a line naming itself and when.
++ if(FILE *f=fopen(path,"a")){
++  if(!n)fprintf(f,"=== pid %d %s at %.0f\n",getpid(),getprogname(),[NSDate date].timeIntervalSince1970);
++  fprintf(f,"%s\n",what.UTF8String?:"?");fclose(f);
++ }
+ }
+ static void noteProblem(NSString *what) {
+  gProblems++;
+diff --git a/bridge/patches/0032-opengl-uniform-block-reflection.patch b/bridge/patches/0032-opengl-uniform-block-reflection.patch
+new file mode 100644
+index 0000000..651f0df
+--- /dev/null
++++ b/bridge/patches/0032-opengl-uniform-block-reflection.patch
+@@ -0,0 +1,27 @@
++diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs
++--- a/crates/metal2vulkan/src/reflection/derive.rs
+++++ b/crates/metal2vulkan/src/reflection/derive.rs
++@@ -431,6 +431,23 @@
++         b: &BufferArg,
++         argument_buffer: bool,
++     ) -> Result<BufferBinding, Error> {
+++        // An OpenGL (ES) uniform block (libGLVMPlugin's AIR, as AppleMetalGLRenderer has it made)
+++        // states only `air.buffer_size`: no type name, size, alignment or layout. Its pointee is
+++        // an array of `float4`, so it is answered as `constant float4*` of that size.
+++        if ty.name.is_none() && ty.size.is_none() && ty.align.is_none() && b.layout.is_none() {
+++            if let Some(n) = b.buffer_size {
+++                let (size, align) = (u64::from(n), 16u64);
+++                let pointer = PointerType::new(
+++                    DataType::Float4,
+++                    binding_access(b.access),
+++                    align,
+++                    size,
+++                    argument_buffer,
+++                    TypeDetail::Plain,
+++                );
+++                return Ok(BufferBinding::new(align, size, DataType::Float4, None, Some(pointer)));
+++            }
+++        }
++         let (size, natural) = self.size_align(arg, ty)?;
++         // A `constant` buffer's reported alignment has a floor of 4; a `device` buffer's is the
++         // pointee's own. Measured on an Apple M3 Max under Metal 27.0.1, over the four shapes that

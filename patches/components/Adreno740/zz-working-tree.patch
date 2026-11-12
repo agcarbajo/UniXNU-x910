@@ -1,0 +1,107 @@
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index 7d45791..218d3a6 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -577,18 +577,7 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);
+ static bool fencePending(uint64_t fence)
+ {
+     uint32_t submitted=0,retired=0;
+-    if(!fence || fence>UINT32_MAX || g.ring->poisoned())return false;
+-    /* perf11: with two rings the fence is checked against the ring that issued it. native_adreno_fences answers the newest fence below
+-     * which every job of BOTH rings is done, so a finished job of the high ring read as pending while any older job of the apps' ring ran,
+-     * and this lock-free loop never took the locked path until the caller's slice (up to 100 ms) was over. */
+-    if(g.submit) {
+-        const int index=g.submit->fenceRingUnlocked(uint32_t(fence));
+-        if(index>=0) {
+-            const int passed=g.submit->fencePassed(uint32_t(fence),unsigned(index),nullptr);
+-            if(passed>=0)return passed==0;
+-        }
+-    }
+-    if(!native_adreno_fences(&submitted,&retired))return false;
++    if(!fence || fence>UINT32_MAX || !native_adreno_fences(&submitted,&retired) || g.ring->poisoned())return false;
+     return fence<=submitted && retired<fence;
+ }
+ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
+@@ -1151,9 +1140,7 @@ extern "C" bool native_adreno_preempt_irq()
+     /* The interrupt's handler may run where a thread holds the lock: the switch's completion is taken here when the lock is free,
+      * and otherwise by the next submission's or retirement's pass (NativeAdrenoSubmit::driveSwitch completes a switch in flight
+      * before it starts another), so nothing waits on the lock from this path. */
+-    /* perf11: the pass runs in a thread call (never at interrupt level), so it waits for the lock: a TryLock that failed dropped the
+-     * completion, and a ring whose switch had finished kept its new work unseen (no write pointer given) until some later driver call. */
+-    IOLockLock(g.lock);
++    if(!IOLockTryLock(g.lock))return false;
+     const bool done=g.submit->preemptIrq();
+     IOLockUnlock(g.lock);
+     return done;
+diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
+index 00d5515..392fdcf 100644
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -41,6 +41,7 @@ enum : uint32_t {
+     RingCacheFlush7 = 0x32,
+     RingCacheInvalidate7 = 0x33,
+     RingWaitForIdle = 0x26,
++    RingNop = 0x10,           /* CP_NOP: the lean prologue keeps the flush/invalidate/WFI word count */
+     RingPrologueWords = 11,
+     /* a6xx_set_pagetable()'s A7XX context entry: CP_RESET_CONTEXT_STATE (0x1f; CLEAR_ON_CHIP_TS, CLEAR_RESOURCE_TABLE,
+      * CLEAR_BV_BR_COUNTER, RESET_GLOBAL_LOCAL_TS = bits 0..3) between thread syncs, LRZ_FLUSH_INVALIDATE (0x26), the
+@@ -238,9 +239,14 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
+         if(n)n=packet(words,n,RingWaitRegMem,sram,6);
+     }
+     const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;
+-    if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
+-    if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
+-    if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
++    if(lean_ && !reset) {
++        const uint32_t nop[4]={0,0,0,0};
++        if(n)n=packet(words,n,RingNop,nop,4);
++    } else {
++        if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
++        if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
++        if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
++    }
+     if(n && stamps_)n=stamp(words,n,fence_iova_,number,false);
+     if(n && preempt_) {
+         const uint32_t pseudo[12]={RingPseudoSmmuInfo,0,0,RingPseudoNonSecureSave,(uint32_t)record_iova_,(uint32_t)(record_iova_>>32),
+diff --git a/NativeAdrenoRing.h b/NativeAdrenoRing.h
+index bf67901..9c81572 100644
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -63,6 +63,7 @@ class NativeAdrenoRing final {
+     /* Timeline stamps: a framed submission reads the CP's always-on counter (19.2 MHz) into the fence page before its user buffers and after
+      * them, as a6xx_submit() does for its stats (CP_REG_TO_MEM, REG 0x0980, 64 bit). Slot fence % 64 at +512, 16 bytes: start, end. */
+     bool stamps_=false;
++    bool lean_=false;
+     /* CP preemption between rings (NativeAdrenoPreempt): every framed submission ends by yielding the floor, and the prologue
+      * names the ring's preemption record with CP_SET_PSEUDO_REG so the CP can save this ring's state into it. A ring that is not
+      * the one the CP runs appends its words without moving CP_RB_WPTR: the switch writes it after the CP arrives (msm's
+@@ -150,6 +151,10 @@ public:
+     void requestContextReset() {reset_pending_=true;}
+     /* Turns the timeline stamps on or off for the framed submissions after this call; off by default. */
+     void setTimeline(bool on) {stamps_=on;}
++    /* perf48 (sheng-gpu-lean=1): a framed prologue without a context entry leaves out the UCHE flush and invalidate and the wait for
++     * idle (five words of CP_NOP in their place, so every word count stays the same), as a7xx_submit() does when the context does
++     * not change: Turnip invalidates the caches at the start of every command buffer and the previous fence already cleaned them. */
++    void setLean(bool on) {lean_=on;}
+     /* The always-on counter ticks the CP read before and after the user buffers of a fence's submission (a status word: 1 attached, 2 stamps on, 4 page big enough, 8 page acquired, 16 slot read). Invalidates the fence page first. */
+     uint32_t timeline(uint32_t fence,uint64_t *start,uint64_t *end);
+     /* The client whose submission comes next. A change of client is a context switch: as a6xx_set_pagetable() does whenever the
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index b9f9d32..8c22b7f 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -271,12 +271,9 @@ bool NativeAdrenoSubmit::completeSwitch()
+ }
+ bool NativeAdrenoSubmit::preemptIrq()
+ {
+-    /* perf11: also run from the fence interrupt (GpuPowerProbe gpuIrq): when the loaded ring has gone idle and the other ring holds work,
+-     * the switch starts now instead of at the next driver call of some process (the apps' ring could sit idle behind an idle high ring). */
+-    const bool done=completeSwitch();
++    if(!completeSwitch())return false;
+     // Work arriving during the switch is reconsidered as soon as it completes.
+-    if(!preempt_.inFlight())driveSwitch(nullptr);
+-    return done;
++    driveSwitch(nullptr);return true;
+ }
+ void NativeAdrenoSubmit::noteOwnerFence(uint32_t pid,uint32_t fence,uint8_t ring)
+ {

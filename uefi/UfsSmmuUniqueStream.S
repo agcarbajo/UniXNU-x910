@@ -1,0 +1,166 @@
+// X910 v14 observed SMR0 and SMR8 both exactly match SID 0x60.
+// Retain entry 8; invalidate only the reviewed duplicate 0, with idle queues.
+// No S2CR, context bank, page table, global control or fault register writes.
+.text
+.global ufs_dma_gate
+ufs_dma_gate:
+    sub sp, sp, #0x200
+    stp x0, x1, [sp]
+    stp x2, x3, [sp, #0x10]
+    stp x4, x5, [sp, #0x20]
+    stp x6, x7, [sp, #0x30]
+    stp x8, x9, [sp, #0x40]
+    stp x10, x11, [sp, #0x50]
+    stp x12, x13, [sp, #0x60]
+    stp x14, x15, [sp, #0x70]
+    stp x16, x17, [sp, #0x80]
+    stp x18, x30, [sp, #0x90]
+    mrs x8, nzcv
+    str x8, [sp, #0xa0]
+    bl reconcile
+    str w0, [sp, #0xa8]
+    ldr x8, [sp, #0xa0]
+    msr nzcv, x8
+    ldp x0, x1, [sp]
+    ldp x2, x3, [sp, #0x10]
+    ldp x4, x5, [sp, #0x20]
+    ldp x6, x7, [sp, #0x30]
+    ldp x8, x9, [sp, #0x40]
+    ldp x10, x11, [sp, #0x50]
+    ldp x12, x13, [sp, #0x60]
+    ldp x14, x15, [sp, #0x70]
+    ldp x16, x17, [sp, #0x80]
+    ldp x18, x30, [sp, #0x90]
+    // Use a scratch register only on the error path; success preserves all.
+    ldr w16, [sp, #0xa8]
+    cbnz w16, declined
+    ldr x16, [sp, #0x80]
+    add sp, sp, #0x200
+    dmb sy
+    b vendor_send_continue
+declined:
+    add sp, sp, #0x200
+    b vendor_send_error
+
+reconcile:
+    stp x29, x30, [sp, #-0x20]!
+    stp x19, x20, [sp, #0x10]
+    mov x20, #0x15000000
+    ldr w8, [x20, #0x20]
+    ldr w9, =0x4c017e69
+    cmp w8, w9
+    b.ne reject
+    ldr w8, [x20, #0x24]
+    ldr w9, =0x60000046
+    cmp w8, w9
+    b.ne reject
+    ldr w8, [x20]
+    ldr w9, =0x250406
+    cmp w8, w9
+    b.ne reject
+    // HBA context x19 belongs to the original submit routine.
+    ldr x9, [x19, #8]
+    mov x10, #0x4058
+    ldr w8, [x9, x10]
+    cbnz w8, reject
+    mov x10, #0x4078
+    ldr w8, [x9, x10]
+    cbnz w8, reject
+    ldr w8, [x20, #0x820]
+    mov w9, #0x60
+    movk w9, #0x8000, lsl #16
+    cmp w8, w9
+    b.ne reject
+    ldr w8, [x20, #0xc20]
+    cmp w8, #8
+    b.ne reject
+    ldr w8, [x20, #0xc00]
+    cbnz w8, reject
+    ldr w8, [x20, #0x800]
+    bic w8, w8, #0x80000000
+    cmp w8, #0x60
+    b.ne reject
+    // Full advertised table scan: no masked or third overlapping entry.
+    mov w11, wzr
+scan:
+    add w9, w11, #0x200
+    ldr w8, [x20, w9, uxtw #2]
+    tbz w8, #31, next
+    ubfx w9, w8, #16, #15
+    eor w10, w8, #0x60
+    bic w10, w10, w9
+    tst w10, #0x7fff
+    b.ne next
+    cbz w11, next
+    cmp w11, #8
+    b.ne reject
+next:
+    add w11, w11, #1
+    cmp w11, #0x69
+    b.lo scan
+    .ifdef QUIET_LOGS
+    // Guard every submit; print success only when this invocation retires SMR0.
+    // x19 is saved by reconcile and the HBA context is no longer needed here.
+    ldr w19, [x20, #0x800]
+    tbz w19, #31, quiet_preflight
+    .endif
+    ldr w3, [x20, #0x48]
+    ldr w4, [x20, #0x50]
+    ldr w5, [x20, #0x54]
+    ldr w6, [x20, #0x58]
+    adr x2, preflight_format
+    bl report
+quiet_preflight:
+    // Exact preflight has completed. Clear VALID on SMR0 only.
+    ldr w8, [x20, #0x800]
+    tbz w8, #31, verified
+    bic w8, w8, #0x80000000
+    dsb sy
+    str w8, [x20, #0x800]
+    dsb sy
+verified:
+    ldr w8, [x20, #0x800]
+    cmp w8, #0x60
+    b.ne reject
+    ldr w8, [x20, #0x820]
+    mov w9, #0x60
+    movk w9, #0x8000, lsl #16
+    cmp w8, w9
+    b.ne reject
+    ldr w8, [x20, #0xc20]
+    cmp w8, #8
+    b.ne reject
+    .ifdef QUIET_LOGS
+    tbz w19, #31, quiet_success
+    .endif
+    adr x2, success_format
+    bl report
+quiet_success:
+    mov w0, wzr
+    b done
+reject:
+    adr x2, reject_format
+    bl report
+    mov w0, #-5
+done:
+    ldp x19, x20, [sp, #0x10]
+    ldp x29, x30, [sp], #0x20
+    ret
+report:
+    str x30, [sp, #-16]!
+    // Buffer lies in the outer gate's reserved area, clear of saved registers.
+    add x0, sp, #0x100
+    mov x1, #0x80
+    bl vendor_snprintf
+    add x0, sp, #0x100
+    mov w1, wzr
+    bl vendor_log
+    ldr x30, [sp], #16
+    ret
+success_format:
+    .asciz "X910 SMMU unique SID60: SMR0 invalid; SMR8 retained; DMA allowed"
+preflight_format:
+    .asciz "X910 SMMU unique preflight: GFSR=%x SYN=%x:%x:%x; checking SMR0"
+reject_format:
+    .asciz "X910 SMMU unique guard rejected layout/queue/readback; DMA blocked"
+    .ltorg

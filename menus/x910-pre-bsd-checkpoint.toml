@@ -1,0 +1,103 @@
+version = 1
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "pre-bsd"
+[kits]
+autoload = false
+[ui]
+title = "Galaxy Tab S9 Ultra - XNU X910 pre BSD checkpoint"
+console = "auto"
+layout = "landscape"
+logo = false
+[[driver]]
+path = "/EFI/UniXNU/X910/DarwinBootOwned.efi"
+[[entry]]
+id = "pre-bsd"
+title = "Before BSD init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-pre-bsd.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "startup-complete"
+title = "Startup phases complete (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-startup-complete.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "interrupts"
+title = "Interrupts enabled (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-interrupts.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "iokit"
+title = "IOKit init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-iokit.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "scheduler"
+title = "Scheduler startup (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-scheduler.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "first-thread"
+title = "First kernel thread created (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-first-thread.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "thread-bootstrap"
+title = "Task and thread init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-thread-bootstrap.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "clock-bootstrap"
+title = "Clock and core init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-clock-bootstrap.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "vm-bootstrap"
+title = "VM bootstrap complete (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-vm-bootstrap.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "kalloc-fixed"
+title = "Kalloc fixed zones (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-kalloc-fixed.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "owned"
+title = "XNU 17 - Typed heap boot"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-source-owned.macho"
+args = "-v debug=0x14e cpus=1 kt_fixed_zones=120"
+[[entry]]
+id = "console"
+title = "Console fixed - X910 (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-console-fixed.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "kprintf-control"
+title = "Control - Early log init (6s reset)"
+type = "xnu"
+path = "/EFI/UniXNU/X910/kernel-kprintf-reset.macho"
+args = "-v debug=0x14e cpus=1"
+[[entry]]
+id = "exit"
+title = "Return to firmware"
+type = "action"
+action = "exit"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

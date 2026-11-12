@@ -1,0 +1,33 @@
+#!/bin/zsh
+# window31: wid1 = r47 (bl13 brightness floor) + v130 + addon use12t (remote, waitready/reboot) + ADT bl8. Owner: widgets blank again in use12
+# (they rendered in ci6/use11t). The Mac presses Home and photographs the Home Screen at intervals, checks the low brightness end, reboots;
+# then a Data copy for chronod/lsd logs. Restores use12.
+set -u
+P=~/x910-build/27/x910-payload; R=$P/rounds; C="${X910_ROOT:-/Volumes/DATA/Proyectos/x910/iPad OS}/config"; B=${X910_BACKUP:-/Volumes/DATA/x910-data27-backup}
+L=$R/remote-wid1.log; O=${X910_ROOT:-/tmp}/artifacts/wid1-shots; mkdir -p $O
+shot() { (cd "/Users/agcar/Documents/PS4 Camera" && .venv/bin/python obs_shot.py "$O/$1.png" >/dev/null 2>&1) }
+rem() { python3 $R/x910_remote.py --host "$HOST" "$@" >> $L 2>&1 }
+twrp() { for i in {1..60}; do adb -s ${X910_ADB_SERIAL:?set X910_ADB_SERIAL} shell getprop ro.twrp.version 2>/dev/null | grep -q . && return 0; sleep 15; done; return 1; }
+twrp || { echo NO-TWRP; exit 1; }
+cd $R && (SCAN=0 SCRUB=0 PHOTOS_TOTAL=60 PHOTOS_EVERY=30 zsh round.sh $P/r47-kernel.macho "$C/x910-ufs-root-v130-ipados27-use10t.toml" wid1 $P/use12t $P/bl8k/kernel.macho.adt > $R/round-wid1.log 2>&1; echo "WID1-ROUND-DONE $(date +%H:%M)") &
+: > $L; HOST=""
+for i in {1..60}; do sleep 10; out=$(python3 $R/x910_remote.py ip 2>&1) && { HOST=$(echo "$out" | head -1 | awk '{print $2}'); echo "CONNECTED $HOST $(date +%H:%M:%S)" >> $L; break; }; done
+[ -n "$HOST" ] || { echo NO-REMOTE >> $L; wait; exit 1; }
+rem "waitready 400"; sleep 25
+rem "homebutton"; sleep 5; shot home-005
+sleep 25; shot home-030
+sleep 30; shot home-060
+sleep 60; shot home-120
+rem "alive chronod" "alive WidgetRenderer" "alive lsd"
+for s in 0.05 0.1 0.2 0.5; do rem "bksset $s"; sleep 3; rem "blinfo"; shot low-$s; done
+rem "bksset 0.6"
+sleep 100; shot home-240
+rem --out $R/remote-wid1-helper.out "cat /private/var/mobile/Library/Logs/x910-helper.out"
+echo "SHOTS-DONE $(date +%H:%M:%S)" >> $L
+rem "reboot"
+wait
+echo "WID1-DONE $(date +%H:%M)"; grep -a -E 'restoring|RESTORE-DONE|ROUND-DONE|FAILED' $R/round-wid1.log
+twrp || { echo NO-TWRP; exit 1; }
+rm -f $B/store-wid1.img; python3 $R/backup27_store.py $B/store-wid1.img 2>&1 | tail -1
+python3 $R/build27_data_image.py $P/adsp2/x910-data27.dbr $B/store-wid1.img $B/data27-wid1.img 2>&1 | tail -1
+echo "BACKUP-DONE $(date +%H:%M)"

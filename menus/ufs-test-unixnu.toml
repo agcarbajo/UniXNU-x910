@@ -1,0 +1,25 @@
+version = 1
+
+[boot]
+timeout = -1
+fallback_timeout = 0
+connect_all = false
+default = "exit"
+
+[ui]
+title = "Galaxy Tab S9 Ultra - UFS boot test"
+console = "auto"
+layout = "landscape"
+logo = false
+
+[[entry]]
+id = "exit"
+title = "UFS payload reached - return to firmware"
+type = "action"
+action = "exit"
+
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

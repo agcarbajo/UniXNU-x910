@@ -1,0 +1,5 @@
+#!/bin/zsh
+# Builds the use23a candidate addon once rot9a is done (two builders mounting the same OS image at once are avoided).
+P=~/x910-build/27/x910-payload; R=$P/rounds
+until [ -f $P/rot9a/wifi-addon.json ] || grep -q "Traceback" $R/addon-rot9a.log 2>/dev/null; do sleep 10; done
+cd $P && export PATH="$HOME/x910-build/bin27nm:$HOME/x910-build/bin27:$HOME/x910-build/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" && rm -rf use23a && X910_JOB_ENV='{"com.apple.backboardd":{"CA_MAIN_DISPLAY_ORIENTATION":"1","NB_SURFACE_PROXY":"1","TU_SLIM_GMEM":"1","M2V_SHADOW_COPY_BACK":"1","M2V_PADDED_IN_PLACE":"1","M2V_READ_OVERSHOOT":"1","M2V_HEAP_DEVICE_SIZES":"1"},"com.apple.iconservices.iconservicesagent":{"FORCE_SOFTWARE_RENDERER":"0","CI_ENABLE_METAL_GPU":"1"}}' python3 make-x910-wifi-addon27.py /Volumes/DATA/Codex/X910-iPadOS27/ipsw/24A446/043-68950-668.dmg apps30-user gl56base/kernel.macho.gpuaddon gl56base/kernel.macho.trustcache use23a apps gd120-apps etc/x910 use23-etc etc/restore iconrestore1 fw adsp1/fwdir audio audio3-stage progressui logo1/stage hexfs sensors-hexfs > $R/addon-use23a.log 2>&1; echo "use23a exit $?"

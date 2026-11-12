@@ -1,0 +1,18 @@
+From 28d60f80e2b45fc9eab7f820c8ff3c137d37dc4d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 19:28:03 +0100
+Subject: [PATCH 07/17] AdrenoMetal gl7: GLES IR shaders kept and offered to
+ the translator (GLIR, not bitcode); depth render targets without a swizzle
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/AdrenoMetal | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index 754b3f9..084fe0b 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit 754b3f97aeff76fa1e6eb84782dcb65e283b5190
++Subproject commit 084fe0b74db7b73763c3586b08087c119eb7d762

@@ -10,3 +10,10 @@ kernelcache*
 /drivers/Ath12kWifi/deps
 /drivers/Ath12kWifi/out/
 /package/X910HexFsPack.h
+__pycache__/
+*.pyc
+*.ipsw
+*.img
+*.logarchive/
+*.pem
+*.key

@@ -1,0 +1,57 @@
+From e3fecfdd96e4cf08bbbd89d63d808d7b86db55f8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 04:13:04 +0100
+Subject: [PATCH 12/13] gl21: a GL process's log starts when it makes a GL
+ queue
+
+A process whose GL shaders all come from a cache never compiles one, so its
+problems, status lines and frame dumps went nowhere (use14t: Geometry Dash
+black with its music playing, no log).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 9caee65..f6db272 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4189,6 +4189,14 @@ @protocol NBOriginalStitching
+ - (NSString *)newDagStringWithGraphs:(NSArray<MTLFunctionStitchingGraph *> *)graphs;
+ @end
+ static std::string gCachePath;   // the runtime's cache directory (native_bridge_metal_open): GL shaders are kept beside it
++// <cache>/glesir, made on first use; it also starts the process's GL log (gGLProblemsPath). nil without a cache directory.
++static NSString *glesirDirectory() {
++ if(gCachePath.empty())return nil;
++ NSString *dir=[@(gCachePath.c_str()) stringByAppendingPathComponent:@"glesir"];
++ [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++ if(!gGLProblemsPath.load())gGLProblemsPath.store(strdup([dir stringByAppendingPathComponent:@"problems.log"].fileSystemRepresentation));
++ return dir;
++}
+ @interface NBDeviceMethods : NSObject
+ @end
+ @implementation NBDeviceMethods
+@@ -4325,6 +4333,10 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+ // AppleMetalGLRenderer makes every GL context's queue with a descriptor (isOpenGLQueue, maxCommandBufferCount); _MTLDevice's answers nil
+ // and no context is made. The OpenGL flag selects nothing in this runtime.
+ - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d {
++ // gl21: AppleMetalGLRenderer makes its queues with isOpenGLQueue set. The process's GL log starts here, not at its first GL shader (a
++ // process whose shaders all come from a cache never compiles one, and its problems, status lines and dumps went nowhere).
++ static const SEL glQueue=sel_registerName("isOpenGLQueue");
++ if(d && [d respondsToSelector:glQueue] && ((BOOL (*)(id,SEL))objc_msgSend)(d,glQueue) && glesirDirectory())noteGLProblem(@"GL queue made");
+  const NSUInteger count=d?d.maxCommandBufferCount:0;
+  return count?[(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:count]:[(id<MTLDevice>)self newCommandQueue];
+ }
+@@ -4410,10 +4422,8 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBac
+  uint64_t hash=1469598103934665603ull;for(uint32_t i=0;i<length;++i){hash^=bitcode[i];hash*=1099511628211ull;}
+  NSString *base=nil;
+  if(!gCachePath.empty()) {
+-  NSString *dir=[@(gCachePath.c_str()) stringByAppendingPathComponent:@"glesir"];
+-  [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++  NSString *dir=glesirDirectory();
+   base=[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%016llx-t%lu",(unsigned long long)hash,(unsigned long)type]];
+-  if(!gGLProblemsPath.load())gGLProblemsPath.store(strdup([dir stringByAppendingPathComponent:@"problems.log"].fileSystemRepresentation));
+   [[NSData dataWithBytes:ir length:(NSUInteger)length+4] writeToFile:[base stringByAppendingString:@".glir"] atomically:NO];
+   if([inputs isKindOfClass:[NSData class]])[(NSData *)inputs writeToFile:[base stringByAppendingString:@".inputs"] atomically:NO];
+  }

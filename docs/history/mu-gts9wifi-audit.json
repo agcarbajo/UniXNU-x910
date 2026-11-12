@@ -1,0 +1,94 @@
+{
+  "Mu_commit": "42fe563791e51bf5500c2e470ed294ca0c94b97c",
+  "Binaries_commit": "a1501e0c2e642d6ac0d8f52c85af2a67b75a7799",
+  "source_status": "upstream marks internal storage, USB device and mass storage working; Windows/Linux boot not working",
+  "binary_comparison": [
+    {
+      "path": "ChipInfoDxe\\ChipInfoDxe.efi",
+      "sha256": "e15d3dc8bf31b325398adb009bc5812187cd18085095eaaa3b927af82b590e6d",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "ClockDxe\\ClockDxe.efi",
+      "sha256": "a976754a2408c43e2590adde35499d1ec562550b03ea678ae22579e20875943d",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "ClockDxe\\ClockDxe.patched.efi",
+      "sha256": "46a5fe726e6c31177a99a17c40ccbcfbf15db038a633e262a331251c6a41dd01",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "CmdDbDxe\\CmdDbDxe.efi",
+      "sha256": "3c9d135912d30937fe6b141c0495abd7380b3a21904a12130d57ddacccaff0ae",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "DALSYSDxe\\DALSYSDxe.efi",
+      "sha256": "6c0ec2b2e9073bfc692e60f86894384291297555e9c6b88b485c0591b407db1e",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "EnvDxe\\EnvDxe.efi",
+      "sha256": "19ecf1bb510c7adbd8a8a530999fada89416bca0436a90de54b204b99983d7a2",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "HWIODxe\\HWIODxe.efi",
+      "sha256": "4c26396a25c2ba57b7018567c1870bdc11328d06dbbdee3aa505346e322a8537",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "ICBDxe\\ICBDxe.efi",
+      "sha256": "7cd035822ac25dbec7807d98a1f6635e6778bd8d3f9d22798257b3e22e29f573",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "NpaDxe\\NpaDxe.efi",
+      "sha256": "23476263def8ed7441e3f8eb7ea5068c7779535f742de7f92c1e5287add2c64b",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "PlatformInfoDxe\\PlatformInfoDxe.efi",
+      "sha256": "fe68a6984951a9ecf4d0553ab14b5af82f375c7a91db373d66ed9cb576d8b37e",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "PwrUtilsDxe\\PwrUtilsDxe.efi",
+      "sha256": "8d0dc547dfe2ad40efc942dc6550aa314a00aaaf9fc49c8062dfe23e25e14fa1",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "RpmhDxe\\RpmhDxe.efi",
+      "sha256": "385fe7094837a5a72c018fda26ff4e10e528d005fd326920e2684c063b6db4d5",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "SmemDxe\\SmemDxe.efi",
+      "sha256": "a00a9f1ed7c1608d096be9efd75994f0711c772eceb6e8b3288d5695bcca7396",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "UFSDxe\\UFSDxe.efi",
+      "sha256": "83572793fecf69c7084763e21c2003dfe0b4868e8a7d8565b28276e6382c4985",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "UFSDxe\\UFSDxe.patched.efi",
+      "sha256": "f8c331b8a544f9422628186b480da5eb4fbfb3ffc0682213601692289469cc9a",
+      "same_as_existing_dm2q": true
+    },
+    {
+      "path": "VcsDxe\\VcsDxe.efi",
+      "sha256": "d40233c09e6b268c3a4768b4b5e40c3e15917515d291479bf8e00191cb8a9aa2",
+      "same_as_existing_dm2q": true
+    }
+  ],
+  "v6_configuration_delta": {},
+  "v6_changes": [
+    "native ClockDxe replaces ClockStubDxe",
+    "EnableDisplayThread 0 -> 1 matching upstream",
+    "read-only native Clock probe after Clock, before ICB"
+  ],
+  "hardware_validation": "v6 NOT yet boot-tested on X910"
+}

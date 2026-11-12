@@ -1,0 +1,61 @@
+From ca4eacdbc1a723c04f3fc075ec5edc97e1501310 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Fri, 6 Nov 2026 22:58:41 +0100
+Subject: [PATCH] ShengAudioPlugIn: SHENG_AUDIO_BUILTIN publishes UID Speaker
+ with transport BuiltIn (VirtualAudio Device_Speaker, shown as the iPad);
+ build script takes SHENG_AUDIO_HAL_DEFINES
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hal/ShengAudioPlugIn.c           | 15 ++++++++++++++-
+ scripts/build-sheng-audio-hal.py |  2 +-
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/hal/ShengAudioPlugIn.c b/hal/ShengAudioPlugIn.c
+index 663a6fb..a734073 100644
+--- a/hal/ShengAudioPlugIn.c
++++ b/hal/ShengAudioPlugIn.c
+@@ -22,8 +22,21 @@
+ 
+ enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5};
+ #define kPlugInBundleID "org.unixnu.sheng.audio"
++#ifndef SHENG_AUDIO_BUILTIN
++#define SHENG_AUDIO_BUILTIN 0
++#endif
++#if SHENG_AUDIO_BUILTIN
++// X910 route1: iPadOS 27's VirtualAudio (DeviceFactory) looks the HAL device UID up before the transport; UID "Speaker" makes a
++// Device_Speaker with port type 'pspk' (kVirtualAudioPortTypeSpeakerBuiltIn), shown as the iPad itself. Any other UID with transport
++// Thunderbolt becomes an external output named after the device ("iPad -> Speaker", AirPlay-like icon). Device_Speaker also needs the
++// volume range ('vdb#', our volume control) and, while VirtualAudio's product is Unknown (no /product product-id or acoustic-id in our
++// device tree), no tap stream: the empty 'taps' answers below.
++#define kDeviceUID "Speaker"
++#define kModelUID "Speaker"
++#else
+ #define kDeviceUID "ShengAudioDevice"
+ #define kModelUID "ShengAudioModel"
++#endif
+ static const Float64 kRate = SHENG_AUDIO_RATE;
+ // The time stamp period. It must exceed the safety offset plus an IO cycle, or the audio server never runs IO (i543: 8192, no writes).
+ static const UInt32 kZeroPeriod = SHENG_AUDIO_RING_FRAMES;
+@@ -286,7 +299,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
+         // Thunderbolt: the audio server's routing layer makes a device of this transport a driver device with one output and one input
+         // port of its own. Built-in devices are only used through Apple's port descriptions, and a USB device must carry a USB location
+         // ('lcID') that the HAL does not take from a plug-in (i529).
+-        case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeThunderbolt);
++        case kAudioDevicePropertyTransportType: REPLY(UInt32, SHENG_AUDIO_BUILTIN ? kAudioDeviceTransportTypeBuiltIn : kAudioDeviceTransportTypeThunderbolt);
+         case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, kDevice);
+         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
+         case kAudioDevicePropertyDeviceIsAlive: REPLY(UInt32, 1);
+diff --git a/scripts/build-sheng-audio-hal.py b/scripts/build-sheng-audio-hal.py
+index 7b269c1..a70e906 100644
+--- a/scripts/build-sheng-audio-hal.py
++++ b/scripts/build-sheng-audio-hal.py
+@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
+     for name in ('AudioServerPlugIn.h', 'AudioHardwareBase.h', 'AudioHardware.h'):
+         (headers / name).symlink_to(Path(mac) / 'System/Library/Frameworks/CoreAudio.framework/Headers' / name)
+     executable = bundle / 'ShengAudio'
+-    subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', ios, '-I', tmp, '-I', str(PACKAGE), '-O2', '-g0',
++    subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', ios, '-I', tmp, '-I', str(PACKAGE), '-O2', '-g0', *__import__('os').environ.get('SHENG_AUDIO_HAL_DEFINES', '').split(),
+                     '-Wall', '-Wextra', '-Werror', '-bundle', '-fvisibility=hidden', '-framework', 'CoreFoundation', '-framework', 'IOKit',
+                     str(ROOT / 'hal/ShengAudioPlugIn.c'), '-o', str(executable)], check=True)
+ shutil.copy(ROOT / 'hal/Info.plist', bundle / 'Info.plist')

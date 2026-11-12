@@ -1,0 +1,21 @@
+# X910 kernel compilation candidate, not a complete iPadOS image definition.
+# No userdata or payload deployment section: the Apple root is not defined.
+[board]
+name = "x910"
+soc = "SM8550"
+description = "Samsung Galaxy Tab S9 Ultra SM-X910 - single-core bootstrap"
+kit = "x910"
+
+[kernel]
+defconfig = "x910_bootstrap_defconfig"
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "build-libpthread-kernel.py",
+  "build-arm-driver.py ArmDTPlatform",
+  "build-arm-driver.py ArmCpu",
+]
+
+# Prelink closure, original kernelcache and payload integration remain to be
+# qualified after compiling XNU. Omitting them deliberately makes later steps
+# fail rather than generating a pretend bootable payload from a Xiaomi board.

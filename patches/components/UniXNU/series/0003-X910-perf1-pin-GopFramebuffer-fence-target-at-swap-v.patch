@@ -1,0 +1,18 @@
+From 4a9e3a0399945a9cd5edf4ad4916bba4068865fb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Fri, 6 Nov 2026 19:19:05 +0100
+Subject: [PATCH 03/17] X910 perf1: pin GopFramebuffer (fence target at swap
+ validation)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/GopFramebuffer | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/GopFramebuffer b/drivers/GopFramebuffer
+index 22eec7e..2c9b8c7 160000
+--- a/drivers/GopFramebuffer
++++ b/drivers/GopFramebuffer
+@@ -1 +1 @@
+-Subproject commit 22eec7eab31d323fff469b4e98d13e813c43b086
++Subproject commit 2c9b8c74eff4c5c863b2fcb077756ffd6cd914d7

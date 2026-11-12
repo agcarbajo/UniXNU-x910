@@ -1,0 +1,13 @@
+# x910-ram-window
+
+> X910 has 16 GB RAM but iPadOS gets a 6 GiB owned window; 8 GiB request fails in the loader (\"returned: Out\"); ram1 loader falls back to the largest run
+
+The X910 (Tab S9 Ultra) has 16 GB of RAM. The ADT overlay sets `owned_memory_size` (x910-adt27.toml, `[payload.adt]`); 6 GiB (0x180000000) is the proven value. Loader limit (WindowSize.h DarwinWindowSizeValid) is 8 GiB in ONE contiguous EFI conventional run.
+
+- 2026-11-08 ram8 round: ADT bl10 (`x910-payload-bl10`, 8 GiB + kern.maxvnodes 132096 + bl9 identity) → the loader printed "returned: Out" and sat in the UniXNU menu (misc/watchdog are armed only AFTER the window is allocated, so no automatic return: owner had to force TWRP). TWRP /proc/iomem shows a 13 GiB bank at 0x8c0000000 with a ~500 MB reserved hole at 0x9e0000000-0x9ff3fffff → largest run ≈ 7.5 GiB.
+- ram1 loader (`~/x910-build/27/loader-work/tools/build_darwinboot_arm64e.py` step "ram1", driver b6834ba3…, old a6848660 kept in `artifacts/darwinboot-arm64e-v1-a6848660`): if the request does not fit, it allocates the largest run (aligned, rounded down to 256 MiB, ≥ 6 GiB). Installed as a SEPARATE ESP file `EFI/UniXNU/X910/DarwinBootArm64e-ram1.efi`; only test menus that name it in `[driver](driver.md) path` use it (v155), so the use menu keeps the old loader until ram1 is validated.
+
+**Why:** memory pressure (jetsam kills widgets/apps, backboardd >1 GB) hurts app opening; the owner first said RAM was not a priority, then (2026-11-08 afternoon) asked for maximum performance and app-open speed.
+**How to apply:** never put a window size in a use ADT without a booted test; any loader-level failure needs the owner (Power+VolDown, then Power+VolUp to TWRP). Related: [x910-menu-default-rule](x910-menu-default-rule.md), [x910-autonomous-loop](x910-autonomous-loop.md).
+
+**2026-11-09 night: the >6 GiB failure was ours, fixed.** UniXNU patch `patches/xnu-12377/native-4k-bootstrap-capacity.patch` (the arm64e series; patches/xnu/ is the arm64 copy) sized the native 4K bootstrap page-table pool at 16 pages = 6 GiB; a bigger window loops in start.s `Lbootstrap_tables_exhausted` with the MMU off (photo: green loader bar + blue entry bar only, then the 60 s watchdog -> TWRP at ~99 s). Now 40 pages (16 GiB): kernel r63. ram7b: ADT bl12r (/chosen darwinboot-memory-size 7.5 GiB, `rounds/tools/adt_set_u64.py`) + loader ram1 (menu v163/v165 driver path) boots; ~7.25 GiB visible, 2.1 GB free at idle (was ~0.9). The upper RAM run [0x9ff400000, ~0xbe68a0000) caps a single window at 7.5 GiB; the lower run [0x8c0000000, 0x9e0000000) = 4.5 GiB more would need a two-run window with a 500 MB hole that start.s/physmap must not map (Qualcomm no-map rule) and pmap_next_page must skip.

@@ -1,0 +1,84 @@
+From cb9e50b28d9197b920c200a0149333bc5eb0830f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sat, 7 Nov 2026 23:29:04 +0100
+Subject: [PATCH 06/13] frontend gl15: GL triangle fans and line loops through
+ index buffers
+
+AppleMetalGLRenderer passes GL_TRIANGLE_FAN and GL_LINE_LOOP as Apple's private primitive types 6 and 5; the runtime refused the
+whole command buffer ('primitive 6 is not a Metal value', glp5: Geometry Dash black). Unindexed fans draw triangles through one shared
+fan index pattern with baseVertex = vertexStart; indexed fans and loops get their indices made on the CPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 50 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 8e6dd3f..07745da 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2504,7 +2504,45 @@ - (BOOL)skipDraw {
+  const uint32_t index=++self.drawIndex;
+  return skip.pass && self.commandBuffer.dumpPasses==skip.pass && index>=skip.first && index<=skip.last;
+ }
++// gl15: AppleMetalGLRenderer passes GL_TRIANGLE_FAN and GL_LINE_LOOP through as Apple's private primitive types 6 and 5 (glp5:
++// "drawPrimitives: primitive 6 is not a Metal value", Geometry Dash's command buffers refused and the screen black). A fan is drawn as
++// triangles (0, k+1, k+2) and a loop as a strip closed by its first vertex, through index buffers: one shared fan pattern for
++// unindexed fans (baseVertex = vertexStart), indices made on the CPU for indexed fans and for loops.
++static constexpr NSUInteger kPrimitiveLineLoop=5,kPrimitiveTriangleFan=6;
++static std::mutex gFanLock;
++static id<MTLBuffer> gFanIndices;   // uint32 (0, k+1, k+2) for k = 0..
++static NSUInteger gFanTriangles;
++static id<MTLBuffer> fanIndices(NSUInteger triangles) {
++ std::lock_guard<std::mutex> hold(gFanLock);
++ if(triangles>gFanTriangles || !gFanIndices) {
++  NSUInteger size=std::max<NSUInteger>(triangles,1024);
++  std::vector<uint32_t> idx(size*3);
++  for(NSUInteger k=0;k<size;k++){idx[3*k]=0;idx[3*k+1]=(uint32_t)(k+1);idx[3*k+2]=(uint32_t)(k+2);}
++  id<MTLBuffer> made=[(id<MTLDevice>)gDeviceObject newBufferWithBytes:idx.data() length:idx.size()*4 options:MTLResourceStorageModeShared];
++  if(!made)return nil;
++  gFanIndices=made;gFanTriangles=size;
++ }
++ return gFanIndices;
++}
++static id<MTLBuffer> indexBufferOf(const std::vector<uint32_t> &idx) {
++ return idx.empty()?nil:[(id<MTLDevice>)gDeviceObject newBufferWithBytes:idx.data() length:idx.size()*4 options:MTLResourceStorageModeShared];
++}
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
++ if((NSUInteger)t==kPrimitiveTriangleFan) {
++  if(n<3)return;
++  if(id<MTLBuffer> fan=fanIndices(n-2))
++   [self drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3*(n-2) indexType:MTLIndexTypeUInt32 indexBuffer:fan indexBufferOffset:0
++                 instanceCount:i baseVertex:(NSInteger)s baseInstance:b];
++  return;
++ }
++ if((NSUInteger)t==kPrimitiveLineLoop) {
++  if(n<2)return;
++  std::vector<uint32_t> idx(n+1);for(NSUInteger k=0;k<n;k++)idx[k]=(uint32_t)k;idx[n]=0;
++  if(id<MTLBuffer> loop=indexBufferOf(idx))
++   [self drawIndexedPrimitives:MTLPrimitiveTypeLineStrip indexCount:n+1 indexType:MTLIndexTypeUInt32 indexBuffer:loop indexBufferOffset:0
++                 instanceCount:i baseVertex:(NSInteger)s baseInstance:b];
++  return;
++ }
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];
+  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
+@@ -2520,6 +2558,18 @@ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
+  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
++ if((NSUInteger)t==kPrimitiveTriangleFan || (NSUInteger)t==kPrimitiveLineLoop) {   // gl15: GL fans and loops, indices read on the CPU
++  const uint8_t *bytes=(const uint8_t *)b.contents;const NSUInteger size=k==MTLIndexTypeUInt16?2:4;
++  if(!bytes || o+n*size>b.length){[self.commandBuffer refuse:@"GL fan or loop over unreadable indices"];return;}
++  auto at=[&](NSUInteger j){uint32_t x=0;memcpy(&x,bytes+o+j*size,size);return x;};
++  std::vector<uint32_t> idx;
++  if((NSUInteger)t==kPrimitiveTriangleFan){if(n<3)return;for(NSUInteger j=1;j+1<n;j++){idx.push_back(at(0));idx.push_back(at(j));idx.push_back(at(j+1));}}
++  else {if(n<2)return;for(NSUInteger j=0;j<n;j++)idx.push_back(at(j));idx.push_back(at(0));}
++  if(id<MTLBuffer> made=indexBufferOf(idx))
++   [self drawIndexedPrimitives:(NSUInteger)t==kPrimitiveTriangleFan?MTLPrimitiveTypeTriangle:MTLPrimitiveTypeLineStrip indexCount:idx.size()
++                     indexType:MTLIndexTypeUInt32 indexBuffer:made indexBufferOffset:0 instanceCount:i baseVertex:v baseInstance:bi];
++  return;
++ }
+  [self.commandBuffer.resourceOwners addObject:b];
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];

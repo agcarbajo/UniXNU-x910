@@ -1,0 +1,155 @@
+From be8eb0554b1b8fb00d60af56736f668a119c722a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Sun, 8 Nov 2026 02:35:51 +0100
+Subject: [PATCH 09/13] gl18: a GL process dumps command buffers 600 and 2400
+ to glesir/dump.log
+
+Passes (with IOSurface targets named), the first 64 draws and the targets'
+readbacks, as NATIVE_METAL_DUMP_CB would to standard error: whether a black
+GL app's frame holds anything.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NativeBridgeMetalFrontend.mm | 62 ++++++++++++++++++++++++++----------
+ 1 file changed, 46 insertions(+), 16 deletions(-)
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 57da128..1f49b86 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1920,12 +1920,35 @@ - (void)noteDraw;
+  }();
+  return range;
+ }
+-// Whether a command buffer being encoded now may be one to dump: its number is not known until it commits, and others may commit first.
+-static bool dumpMaybe(NBCommandBuffer *commandBuffer) {
++// gl18: a GL process (one that made a GL shader: gGLProblemsPath is set) dumps its command buffers 600 and 2400 (about 10 and 40 s at 60
++// frames a second) as NATIVE_METAL_DUMP_CB would, to <cache>/glesir/dump.log: whether a black GL app's frame holds anything, and what
++// its passes and first draws were.
++static const uint64_t kGLDumps[]={600,2400};
++// Whether app command buffer `index` is dumped (exact), or may be (a buffer being encoded: its number is not known until it commits, and
++// others may commit first).
++static bool dumpIndex(uint64_t index,bool exact) {
+  const auto range=dumpRange();
+- if(!range.first || commandBuffer.dumpReadback)return false;
+- const uint64_t next=gAppCommits.load()+1;
+- return next+16>=range.first && next<(uint64_t)range.first+range.second;
++ if(range.first && (exact?index>=range.first:index+16>=range.first) && index<(uint64_t)range.first+range.second)return true;
++ if(gGLProblemsPath.load())for(uint64_t at:kGLDumps)if(exact?index==at:index+16>=at && index<=at)return true;
++ return false;
++}
++// Where a dump goes: standard error, or a GL process's dump.log beside its problems.log.
++static FILE *dumpFile() {
++ static FILE *const file=[]{
++  const char *problems=gGLProblemsPath.load();
++  if(!problems)return stderr;
++  std::string path=problems;path=path.substr(0,path.rfind('/')+1)+"dump.log";
++  FILE *f=fopen(path.c_str(),"a");
++  if(!f)return stderr;
++  setvbuf(f,nullptr,_IOLBF,0);
++  fprintf(f,"=== pid %d %s at %.0f\n",getpid(),getprogname(),[NSDate date].timeIntervalSince1970);
++  return f;
++ }();
++ return file;
++}
++static bool dumpMaybe(NBCommandBuffer *commandBuffer) {
++ if(commandBuffer.dumpReadback)return false;
++ return dumpIndex(gAppCommits.load()+1,false);
+ }
+ // A line of the command buffer's NATIVE_METAL_DUMP_CB log (its passes, first draws and their state), printed before its readback.
+ // NATIVE_METAL_DUMP_ONLY=1: only the NATIVE_METAL_DUMP_IMAGE targets are read back and written, with no log, so a long range of
+@@ -1951,7 +1974,7 @@ static void dumpLine(NBCommandBuffer *commandBuffer,NSString *line) {
+ // (default the first 6).
+ static bool dumpShown(uint32_t draw) {
+  static const std::pair<unsigned,unsigned> shown=[]{
+-  unsigned first=1,last=6;const char *v=getenv("NATIVE_METAL_DUMP_DRAWS");
++  unsigned first=1,last=gGLProblemsPath.load()?64:6;const char *v=getenv("NATIVE_METAL_DUMP_DRAWS");   // gl18: a GL frame's first 64
+   if(v && sscanf(v,"%u:%u",&first,&last)!=2){first=1;last=6;}
+   return std::make_pair(first,last);
+  }();
+@@ -2839,11 +2862,11 @@ static void dumpPrint(uint64_t appIndex,NSDictionary *read) {
+           [t[@"where"] UTF8String],encoder?" (":"",encoder?encoder.UTF8String:"",encoder?")":"",texture.label.length?texture.label.UTF8String:"-",
+           (unsigned long long)d.width,(unsigned long long)d.height,(unsigned long long)d.format,
+           (unsigned long)[t[@"level"] unsignedIntegerValue],(unsigned long)[t[@"slice"] unsignedIntegerValue]);
+- if(read[@"skip"]){fprintf(stderr,"%s: %s\n",head,[read[@"skip"] UTF8String]);return;}
++ if(read[@"skip"]){fprintf(dumpFile(),"%s: %s\n",head,[read[@"skip"] UTF8String]);return;}
+  const unsigned w=[read[@"w"] unsignedIntValue],rows=[read[@"rows"] unsignedIntValue],bpp=[read[@"bpp"] unsignedIntValue];
+  const uint32_t format=[read[@"format"] unsignedIntValue];
+  const uint8_t *bytes=(const uint8_t *)[(id<MTLBuffer>)read[@"buffer"] contents];
+- if(!bytes){fprintf(stderr,"%s: no readback contents\n",head);return;}
++ if(!bytes){fprintf(dumpFile(),"%s: no readback contents\n",head);return;}
+  double sum[4]={},lo[4]={INFINITY,INFINITY,INFINITY,INFINITY},hi[4]={-INFINITY,-INFINITY,-INFINITY,-INFINITY};
+  uint64_t finite[4]={},nans=0,infs=0,black=0,texels=0;unsigned channels=1;
+  double cell[8][32]={};uint32_t cellCount[8][32]={},cellNan[8][32]={},cellLit[8][32]={};
+@@ -2869,21 +2892,21 @@ static void dumpPrint(uint64_t appIndex,NSDictionary *read) {
+  }
+  snprintf(part,sizeof part,"; nan %llu inf %llu black %.1f%% of %llu",(unsigned long long)nans,(unsigned long long)infs,
+           texels?100.0*black/texels:0.0,(unsigned long long)texels);line+=part;
+- fprintf(stderr,"%s\n",line.c_str());
++ fprintf(dumpFile(),"%s\n",line.c_str());
+  for(unsigned gy=0;gy<8;gy++) {
+   char grid[33]={};
+   for(unsigned gx=0;gx<32;gx++) {
+    const uint32_t n=cellCount[gy][gx];const double mean=n?cell[gy][gx]/n:0;
+    grid[gx]=!n?' ':cellNan[gy][gx]?'!':!cellLit[gy][gx]?'.':mean>1?'+':mean<0?'-':(char)('0'+std::min(9,(int)(mean*10)));
+   }
+-  fprintf(stderr,"native-metal dump cb %llu:   |%s|\n",(unsigned long long)appIndex,grid);
++  fprintf(dumpFile(),"native-metal dump cb %llu:   |%s|\n",(unsigned long long)appIndex,grid);
+  }
+  // NATIVE_METAL_DUMP_IMAGE: the whole texture, its rows top down as the format stores them, in base64 lines of 6 KiB.
+  if([read[@"image"] boolValue]) {
+   NSString *text=[[NSData dataWithBytesNoCopy:(void *)bytes length:(NSUInteger)rows*w*bpp freeWhenDone:NO] base64EncodedStringWithOptions:0];
+   const NSUInteger part=8192,parts=(text.length+part-1)/part;
+   for(NSUInteger i=0;i<parts;i++)
+-   fprintf(stderr,"native-metal dump image cb %llu: %s|%ux%u f%u bpp %u|%lu/%lu|%s\n",(unsigned long long)appIndex,[t[@"where"] UTF8String],w,rows,format,bpp,
++   fprintf(dumpFile(),"native-metal dump image cb %llu: %s|%ux%u f%u bpp %u|%lu/%lu|%s\n",(unsigned long long)appIndex,[t[@"where"] UTF8String],w,rows,format,bpp,
+            (unsigned long)i+1,(unsigned long)parts,[text substringWithRange:NSMakeRange(i*part,std::min(part,text.length-i*part))].UTF8String);
+  }
+ }
+@@ -2903,9 +2926,9 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
+  if(dumpOnly())targets=[targets filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *t,NSDictionary *bindings){(void)bindings;
+   return dumpImageWanted(t[@"where"]);
+  }]];
+- else fprintf(stderr,"native-metal dump cb %llu: %lu targets, %u passes, %u kernels\n",(unsigned long long)appIndex,
++ else fprintf(dumpFile(),"native-metal dump cb %llu: %lu targets, %u passes, %u kernels\n",(unsigned long long)appIndex,
+               (unsigned long)targets.count,source.dumpPasses,source.dumpKernels);
+- for(NSString *line in source.dumpLog)fprintf(stderr,"native-metal dump cb %llu: %s\n",(unsigned long long)appIndex,line.UTF8String);
++ for(NSString *line in source.dumpLog)fprintf(dumpFile(),"native-metal dump cb %llu: %s\n",(unsigned long long)appIndex,line.UTF8String);
+  if(!targets.count)return;
+  NBCommandBuffer *readback=(NBCommandBuffer *)[(id<MTLCommandQueue>)source.queue commandBuffer];
+  if(!readback)return;
+@@ -2933,7 +2956,7 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
+  }
+  [blit endEncoding];
+  [(id<MTLCommandBuffer>)readback addCompletedHandler:^(id<MTLCommandBuffer> done) {
+-  if(done.error){fprintf(stderr,"native-metal dump cb %llu: readback failed: %s\n",(unsigned long long)appIndex,
++  if(done.error){fprintf(dumpFile(),"native-metal dump cb %llu: readback failed: %s\n",(unsigned long long)appIndex,
+                          done.error.localizedDescription.UTF8String);return;}
+   for(NSDictionary *read in reads)dumpPrint(appIndex,read);
+  }];
+@@ -3065,6 +3088,14 @@ - (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSStri
+    [line appendFormat:@"; %@ f%lu %lux%lu%@ load %lu store %lu%@%@",name,(unsigned long)a.texture.pixelFormat,(unsigned long)a.texture.width,
+     (unsigned long)a.texture.height,a.texture.storageMode==MTLStorageModeMemoryless?@" memoryless":@"",(unsigned long)a.loadAction,
+     (unsigned long)a.storeAction,a.loadAction==MTLLoadActionClear?clear:@"",a.resolveTexture?@" resolve":@""];
++   // gl18: an IOSurface target (a GL app's drawable is one), with its id, format, size, rows and allocation
++   IOSurfaceRef surface=[(id)a.texture isKindOfClass:[NBTexture class]]?((NBTexture *)a.texture).surface:nullptr;
++   if(surface) {
++    const uint32_t f=IOSurfaceGetPixelFormat(surface);
++    [line appendFormat:@" surface %u '%c%c%c%c' %zux%zu row %zu alloc %zu planes %zu usage %lu",IOSurfaceGetID(surface),(char)(f>>24),(char)(f>>16),
++     (char)(f>>8),(char)f,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),IOSurfaceGetBytesPerRow(surface),IOSurfaceGetAllocSize(surface),
++     IOSurfaceGetPlaneCount(surface),(unsigned long)a.texture.usage];
++   }
+   };
+   for(unsigned i=0;i<8;i++) {
+    MTLClearColor c=d.colorAttachments[i].clearColor;
+@@ -3308,9 +3339,8 @@ - (void)submit {
+   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
+      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+    frontStage(traceNumber,self.commitIndex,7);
+-   const auto range=dumpRange();
+    self.submitted=YES;
+-   if(appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second)dumpReadback(self,appIndex);
++   if(appIndex && dumpIndex(appIndex,true))dumpReadback(self,appIndex);
+    [self fireEarly];return;
+   }
+   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers

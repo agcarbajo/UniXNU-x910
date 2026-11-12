@@ -1,0 +1,28 @@
+From 9e294279f6731febf34212646b48aabd3e871b2c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Arturo=20G=C3=B3nzalez=20Carbajo?= <agcarbajo1@gmail.com>
+Date: Fri, 6 Nov 2026 22:58:41 +0100
+Subject: [PATCH 04/17] addon-add-dir: Mach-O executables keep 0755 even
+ without the source execute bit (X910 gd2)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ scripts/addon-add-dir.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/addon-add-dir.py b/scripts/addon-add-dir.py
+index 97626c5..1c67c2b 100644
+--- a/scripts/addon-add-dir.py
++++ b/scripts/addon-add-dir.py
+@@ -48,7 +48,11 @@ def main():
+         base = Path(directory)
+         for p in sorted(x for x in base.rglob('*') if x.is_file()):
+             name = prefix.rstrip('/') + '/' + p.relative_to(base).as_posix()
+-            mode = 0o755 if os.access(p, os.X_OK) else 0o644
++            # X910 gd2: a Mach-O executable keeps 0755 even when its source lost the execute bit (Geometry Dash from an IPA: mode
++            # 0644 on the tablet, xpcproxy got EACCES and the app never launched).
++            head = p.read_bytes()[:16]
++            macho_exec = (head[:4] == b'\xcf\xfa\xed\xfe' and int.from_bytes(head[12:16], 'little') == 2) or head[:4] == b'\xca\xfe\xba\xbe'
++            mode = 0o755 if os.access(p, os.X_OK) or macho_exec else 0o644
+             files = [f for f in files if f[0] != name] + [(name, mode, p.read_bytes())]
+     write(sys.argv[2], files)
+     assert [f[0] for f in read(sys.argv[2])] == [f[0] for f in files]

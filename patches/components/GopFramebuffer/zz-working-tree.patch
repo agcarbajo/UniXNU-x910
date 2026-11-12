@@ -1,0 +1,82 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 924ce0b..978ae57 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -28,6 +28,10 @@ extern "C" void native_legacy_client_enter(task_t,uint32_t);
+ extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);
+ extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);
+ extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
++// A board that knows its panel's pixels per inch sets this (the X910's display code, at registration); getDotPitch answers it when the
++// provider has no "dot-pitch". The property itself is not published: IOHIDFamily reads a provider's dot-pitch for its digitizer
++// geometry, and with it on the GOP provider the X910 hung (r61, t4) or stopped taking HID events (t4b).
++extern "C" {volatile uint32_t native_legacy_dot_pitch_fallback=0;}
+ extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
+ extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);
+ extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+@@ -53,6 +57,7 @@ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
+ // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
+ // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
+ extern "C" {volatile uint32_t native_legacy_direct[14];}
++extern "C" {volatile uint32_t native_legacy_vsync_lock[4];}
+ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
+ extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
+ // sheng-gpu-dcvs=3 (Adreno740 NativeAdrenoPublish.cpp): the swapping process's own newest GPU fence and its ring, read without the GPU lock.
+@@ -450,6 +455,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+         shownSlot=pendingSlot;pendingSlot=-1;
+         stat(10);note(5,shownSlot,latchRequest);
++        lockVsyncToLatch();
+         // The swap timeline (LegacyDisplayProbe native_legacy_swap_stage): a direct flip ends at its latch. Without this stage 2 no
+         // flipped swap was ever done, so a blank frame's stage 2 marked the oldest flipped swap instead of the blank one, the blank swap
+         // kept offered=0 and took the next flip: every later W row's offer= was the flip of the swap 1 (launch2) or 2 (launch1) after it.
+@@ -463,6 +469,37 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
+         native_legacy_direct[8]=native_legacy_direct[8]+1;
+     }
++    // perf53 (x910-vsync-lock=1): the vsync tick is a free-running timer (the GOP scanout has no vblank interrupt) whose phase against
++    // the panel is arbitrary: in perf46a the render server committed ~6.9 ms after a latch, so a frame over ~1.5 ms of GPU missed the next
++    // refresh. A latch (the DPU taking a flushed address at its frame start) marks the panel's refresh: each one slews the next tick toward
++    // latch + x910-vsync-lock-us (default 300) by at most 1.5 ms, so animation frames start right after the panel refreshes.
++    // [0] latches seen, [1] corrections, [2] last phase error (us, signed), [3] ticks already aligned (|error| < 250 us).
++    uint32_t vsyncLock=~0u;uint64_t vsyncLockOffset=0,vsyncLockSlew=0,vsyncLockGrace=0;
++    void lockVsyncToLatch() {
++        if(vsyncLock==~0u) {
++            unsigned on=0,us=300;PE_parse_boot_argn("x910-vsync-lock",&on,sizeof(on));PE_parse_boot_argn("x910-vsync-lock-us",&us,sizeof(us));
++            vsyncLock=on==1;if(us>4000)us=4000;
++            nanoseconds_to_absolutetime(uint64_t(us)*1000ull,&vsyncLockOffset);
++            nanoseconds_to_absolutetime(1500000ull,&vsyncLockSlew);nanoseconds_to_absolutetime(250000ull,&vsyncLockGrace);
++        }
++        if(!vsyncLock || !vsyncTimer || !vsyncArmed || !vsyncInterval)return;
++        native_legacy_vsync_lock[0]=native_legacy_vsync_lock[0]+1;
++        const uint64_t now=mach_absolute_time(),target=now+vsyncLockOffset;
++        // The tick nearest to the one scheduled, on the panel's phase.
++        if(vsyncNext<=now)return;
++        const uint64_t ahead=vsyncNext>target?(vsyncNext-target)%vsyncInterval:vsyncInterval-((target-vsyncNext)%vsyncInterval);
++        int64_t error=ahead>vsyncInterval/2?int64_t(ahead)-int64_t(vsyncInterval):int64_t(ahead);   // >0: the tick is late against the panel
++        uint64_t errorNs=0;absolutetime_to_nanoseconds(uint64_t(error<0?-error:error),&errorNs);
++        native_legacy_vsync_lock[2]=uint32_t(int32_t(error<0?-int64_t(errorNs/1000):int64_t(errorNs/1000)));
++        if(uint64_t(error<0?-error:error)<vsyncLockGrace){native_legacy_vsync_lock[3]=native_legacy_vsync_lock[3]+1;return;}
++        int64_t step=error;
++        if(step>int64_t(vsyncLockSlew))step=int64_t(vsyncLockSlew);
++        if(step<-int64_t(vsyncLockSlew))step=-int64_t(vsyncLockSlew);
++        uint64_t next=uint64_t(int64_t(vsyncNext)-step);
++        if(next<=now+vsyncLockGrace)next+=vsyncInterval;
++        vsyncNext=next;vsyncTimer->wakeAtTime(vsyncNext);
++        native_legacy_vsync_lock[1]=native_legacy_vsync_lock[1]+1;
++    }
+     bool vsyncWanted() const {
+         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
+     }
+@@ -906,7 +943,11 @@ public:
+         if(!pitch)return kIOReturnBadArgument;
+         *pitch=0;IOService *provider=getProvider();if(!provider)return kIOReturnNotReady;
+         OSObject *property=provider->getProperty("dot-pitch");
+-        if(!property)return kIOReturnNotFound;
++        if(!property) {
++            const uint32_t fallback=native_legacy_dot_pitch_fallback;
++            if(!fallback)return kIOReturnNotFound;
++            *pitch=fallback;return kIOReturnSuccess;
++        }
+         OSData *data=OSDynamicCast(OSData,property);
+         if(!data || data->getLength()!=sizeof(*pitch))return kIOReturnBadArgument;
+         memcpy(pitch,data->getBytesNoCopy(),sizeof(*pitch));return kIOReturnSuccess;

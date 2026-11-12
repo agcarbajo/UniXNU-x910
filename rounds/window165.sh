@@ -1,0 +1,44 @@
+#!/bin/zsh
+# window165: rot7 = rot6 with addon rot7a: hexagonrpcd also fetches large (>256 B) input buffers with adsp_listener get_in_bufs2 (msg 5);
+# in rot6 the DSP rebuilt its registry through our writes (temp.json -> registry/sns_direct_channel) until a large fwrite stopped hexagonrpcd.
+# window164: rot6 = rot5 with addon rot7a: hexagonrpcd with write access to the sensors registry only (persist/sensors/registry/* ->
+# /private/var/ngpu/hexfs/sensors/*: fopen w/a/+, fwrite 5, ftell 8, fsync 23, fremove 24, ftrunc 32, frename 33) because in rot5 the DSP
+# kept rebuilding its registry (1020 refused temp.json opens) and service 0x190 never came; helper gest21 (snapctx context displayable).
+# Waits up to 4 min for 0x190, then ssc / autorot / snapctx. Kernel r72, menu v177, ADT bl12r. Was window163: rot5 (see below).
+# window163: rot5 = rotation step R3: kernel r72 (r71 + QRTR client port 0x4910 for the sensors' QMI service 0x190 + kern.x910_ssc, stats
+# x910-ssc-stats) and addon rot7a (hexagonrpcd patched: keeps serving after an unknown interface, registry/../sns_reg_version mapped; helper gest20: ssc / autorot = libssc's protocol in the helper; hexagonrpcd; HexagonFS). Starts
+# hexagonrpcd as rot4, waits for service 0x190 (x910-qrtr-stats [14]), then `ssc 20 25 accel` (SUID lookup, stream enable, samples) and
+# `autorot 40` (gravity -> BKS device orientation). Also runs snapctx 12 (helper gest20: a red solid + green IOSurface box in the helper's own remote CAContext during a snaptest: which contents does a render-server snapshot keep?). Menu v177, ADT bl12r. Was window162: rot4.
+set -u
+P=~/x910-build/27/x910-payload; R=$P/rounds; C="${X910_ROOT:-/Volumes/DATA/Proyectos/x910/iPad OS}/config"
+shot() { (cd "/Users/agcar/Documents/PS4 Camera" && .venv/bin/python obs_shot.py "$O/$1.png" >/dev/null 2>&1) }
+rem() { python3 $R/x910_remote.py --host "$HOST" "$@" >> $L 2>&1 }
+twrp() { for i in {1..80}; do adb -s ${X910_ADB_SERIAL:?set X910_ADB_SERIAL} shell getprop ro.twrp.version 2>/dev/null | grep -q . && return 0; sleep 15; done; return 1; }
+LBL=rot7; L=$R/remote-$LBL.log; O=${X910_ROOT:-/tmp}/artifacts/$LBL-shots; mkdir -p $O; : > $L
+connect() { HOST=""; for i in {1..60}; do sleep 10; grep -q "ROUND-DONE\|RESTORE-DONE" $R/round-$LBL.log 2>/dev/null && break; out=$(python3 $R/x910_remote.py ip 2>&1) && { HOST=$(echo "$out" | head -1 | awk '{print $2}'); echo "CONNECTED $HOST $(date +%H:%M:%S)" >> $L; return 0; }; done; echo NO-REMOTE >> $L; return 1; }
+n=0; until [ -f $P/rot7a/wifi-addon.json ] || [ $n -ge 90 ]; do sleep 10; n=$((n+1)); done; [ -f $P/rot7a/wifi-addon.json ] || { echo NO-ADDON-rot7a; exit 1; }
+twrp || { echo NO-TWRP; exit 1; }
+MENU="$C/x910-ufs-root-v177-ipados27-rot1.toml"
+echo "START $(date +%H:%M:%S)" >> $L
+(cd $R && PROBE_EXTRA=--no-bars SCAN=0 SCRUB=0 PHOTOS_TOTAL=60 PHOTOS_EVERY=30 zsh round.sh $P/r72-kernel.macho "$MENU" $LBL $P/rot7a $HOME/x910-build/27/x910-payload-bl12r/kernel.macho.adt > $R/round-$LBL.log 2>&1; echo "$LBL-ROUND-DONE $(date +%H:%M)") &
+if connect; then
+  rem "waitready 400"; sleep 5; rem "homebutton"; shot home
+  for k in {1..20}; do rem "ioprop /chosen x910-fastrpc-stats"; tail -1 $L | sed -n 's/.*ints \([0-9 -]*\) |.*/\1/p' | awk '{exit !($1==6)}' && break; sleep 10; done
+  rem "runbg /private/var/mobile/Library/Logs/x910-rpcd.log /usr/libexec/hexagonrpcd -f /dev/null -d adsp -s -R /private/var/ngpu/hexfs"
+  for k in {1..20}; do sleep 12; rem "ioprop /chosen x910-qrtr-stats"; tail -1 $L | sed -n 's/.*ints \([0-9 -]*\) |.*/\1/p' | awk '{exit !($15>0)}' && break; done
+  rem "filetail /private/var/mobile/Library/Logs/x910-rpcd.log 1500"; rem "ioprop /chosen x910-qrtr-text"; rem "ioprop /chosen x910-fastrpc-stats"
+  rem "ssc 20 25 accel"; rem "ioprop /chosen x910-ssc-stats"
+  shot before-autorot; rem "autorot 40"; shot after-autorot
+  rem "ioprop /chosen x910-ssc-stats"; rem "filetail /private/var/mobile/Library/Logs/x910-rpcd.log 1500"
+  (sleep 5; shot snapctx) & SP=$!; rem "snapctx 12"; wait $SP
+  rem "snaptest displays"
+  rem --out $R/remote-$LBL-snapzoom.png "cat /private/var/mobile/Library/Logs/x910-snap-zoom.png"; rem --out $R/remote-$LBL-snapcentre.png "cat /private/var/mobile/Library/Logs/x910-snap-centre.png"
+  rem --out $R/remote-$LBL-rpcd.log "cat /private/var/mobile/Library/Logs/x910-rpcd.log"
+  rem --out $R/remote-$LBL-helper.out "cat /private/var/mobile/Library/Logs/x910-helper.out"
+  echo "SHOTS-DONE $(date +%H:%M:%S)" >> $L
+  rem "reboot"
+fi
+wait
+echo "$LBL-DONE $(date +%H:%M)"; grep -a -E 'restoring|RESTORE-DONE|ROUND-DONE|FAILED|TOO-LONG' $R/round-$LBL.log
+twrp || { echo NO-TWRP; exit 1; }
+echo WINDOW165-DONE
