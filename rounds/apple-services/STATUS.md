@@ -1,5 +1,9 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Latest signed-out XPC attribution (2026-11-12)
+
+See [XPC lookup attribution note](../../docs/notes/x910-xpc-lookup-attribution-20261112.md). PRs #108, #110 and #112, run #43310621458: 734 XPC failed lookup/code 3 logs largely mention CommCenter/CoreTelephony, PowerLog and Proactive auxiliary services, **not an explicitly identified FairPlay endpoint**. The original timestamp comparison mixed 1970 startup and 2026 time; fixed using validated numeric OSLog event times. No evidence yet that generic XPC errors directly block Music/App Store. Next: non-DRM direct read-only Mach bootstrap lookup of fairplayd.A2's four registered service names. Use28 and other OS partitions unchanged; account still signed out.
+
 ## Latest 2026-11-12 update — approved use28/r106
 
 See [native fairplayd.A2 launchd contract](../../docs/notes/x910-fairplay-launchd-contract-20261112.md). Signed-out, approved live run [#43294615917](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43294615917) verified original `com.apple.fairplayd.A2.plist`: **KeepAlive=true**, no explicit RunAtLoad, **EnableTransactions=false**, **EnablePressuredExit=false**, four MachServices; disabled label absent; FairPlayIOKit has one registered service. TWRP recovery verified. Offline run [#43296276779](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43296276779) paired 38/39 service-name spawn/inactive events (median **27.644 ms**, not PID-matched) from old native logs. Restart loop is consistent with KeepAlive, but underlying reason for clean short-lived process remains unproven. App Store and Music catalog **not fixed**. No account credentials entered. Historical r82–r85 entries below are not claims about current use28 binaries.
