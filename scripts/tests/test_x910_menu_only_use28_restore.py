@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from x910_menu_only_use28_restore import safe_recovery_gate, compose_restoration_shell, error_category
+from x910_menu_only_use28_restore import safe_recovery_gate, compose_restoration_shell, error_category, parse_sda36_mounts
 from x910_services_live import EXPECTED
 from x910_postmach_esp_sha_verify import MAP
 
@@ -14,6 +14,18 @@ class MenuOnlyRestoreSafetyTests(unittest.TestCase):
         return {"state":"recovery","connected_count":1,
                 "esp_probe":"ok","twrp_version":"3.7.0",
                 "battery_percent":"65","esp_hashes":hashes}
+    def test_only_exact_stale_ro_mount_is_eligible_to_unmount(self):
+        raw=("9 1 8:36 / /tmp/x910-github-preflight ro,relatime - vfat /dev/block/sda36 rw\n"
+             "10 1 8:37 / /secret/path rw - ext4 /dev/block/sda37 rw\n")
+        mounts=parse_sda36_mounts(raw,"8:36")
+        self.assertEqual(mounts,[{
+            "target":"/tmp/x910-github-preflight",
+            "readonly":True,"fstype":"vfat"}])
+        raw2="12 1 8:36 / /mnt/private rw - vfat /dev/block/sda36 rw\n"
+        self.assertNotEqual(parse_sda36_mounts(raw2,"8:36"),mounts)
+        with self.assertRaises(RuntimeError):
+            parse_sda36_mounts(raw,"bad")
+
     def test_writer_checks_all_four_originals_and_exact_target(self):
         old="b"*64
         program=compose_restoration_shell(old)
