@@ -23,7 +23,7 @@ def single_event(output):
     """Extract only generated helper timestamps, never raw log bodies."""
     if not output:
         return None
-    match = re.search(r"X910HELPER\s+(\d{8,}(?:\.\d+)?)\s", output)
+    match = re.search(r"X910HELPER\s+(\d+(?:\.\d+)?)\s", output)
     if not match:
         return None
     seconds = float(match.group(1))
