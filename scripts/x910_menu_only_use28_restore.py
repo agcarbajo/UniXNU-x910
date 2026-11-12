@@ -116,6 +116,55 @@ cp "$D/EFI/UniXNU/unixnu.toml" /tmp/x910-postmach-menu-backup.toml
     return True
 
 
+STALE_MOUNT="/tmp/x910-github-preflight"
+
+
+def parse_sda36_mounts(text, major_minor):
+    """Return exact mount points/modes only for this ESP block device."""
+    if not re.fullmatch(r"\d{1,4}:\d{1,4}",major_minor or ""):
+        raise RuntimeError("invalid_esp_block_identity")
+    mounts=[]
+    for line in (text or "").splitlines():
+        parts=line.split()
+        if len(parts)>9 and "-" in parts and parts[2]==major_minor:
+            pos=parts.index("-")
+            mounts.append({"target":parts[4],
+                           "readonly":"ro" in parts[5].split(","),
+                           "fstype":parts[pos+1]})
+    return mounts
+
+
+def clear_only_stale_preflight_ro_mount(adb,serial):
+    """Unmount ONLY the verified abandoned /tmp/x910-github-preflight RO mount.
+
+    The known temp mount is left by an earlier TWRP preflight; no other
+    mountpoint can be unmounted. Never touches persistent ESP bytes.
+    """
+    def read(*cmd):
+        p=subprocess.run([adb,"-s",serial,"shell",*cmd],
+                         capture_output=True,check=False,timeout=22)
+        if p.returncode:
+            raise RuntimeError("mount_inventory_unavailable")
+        return p.stdout.decode(errors="replace").strip()
+    major=read("cat","/sys/class/block/sda36/dev")
+    mounts=parse_sda36_mounts(read("cat","/proc/self/mountinfo"),major)
+    if len(mounts)==0:
+        return {"safe_to_mount_rw":True,"state":"already_unmounted"}
+    if (len(mounts)!=1 or mounts[0]!={"target":STALE_MOUNT,
+         "readonly":True,"fstype":"vfat"}):
+        return {"safe_to_mount_rw":False,
+                "state":"unexpected_esp_mounts_no_unmount"}
+    p=subprocess.run([adb,"-s",serial,"shell","umount",STALE_MOUNT],
+                     capture_output=True,timeout=35,check=False)
+    if p.returncode:
+        return {"safe_to_mount_rw":False,
+                "state":"known_temp_ro_unmount_failed"}
+    remaining=parse_sda36_mounts(read("cat","/proc/self/mountinfo"),major)
+    return {"safe_to_mount_rw":not remaining,
+            "state":"verified_known_temp_ro_unmounted" if not remaining
+                    else "still_mounted_after_attempt"}
+
+
 MENU_RAM_STAGE="/tmp/x910-use28-approved-menu-staged.toml"
 WRITE_MARKERS=("X910_MOUNT_RW_OK","X910_ESP_HASHES_OK",
                "X910_STAGED_ON_ESP","X910_RENAMED_MENU","X910_VERIFIED_MENU")
@@ -253,12 +302,19 @@ def main():
         fresh=recovery_details(adb)
         if not safe_recovery_gate(fresh,local_matches(),test_digest)["menu_only_swap_safe"]:
             report["status"]="ABORT_ESP_CHANGED_AFTER_BACKUP";raise EarlyStop()
+        report["stale_ro_mount_release"]=clear_only_stale_preflight_ro_mount(
+            adb,serial)
+        if not report["stale_ro_mount_release"]["safe_to_mount_rw"]:
+            report["status"]="STOP_ESP_MOUNT_NOT_EXCLUSIVE";raise EarlyStop()
         report["menu_write_attempted"]=True
         writer=restore_menu(adb,serial,menu,actual)
         report["writer_result"]=writer
         after=recovery_details(adb)
         report["post_verification"]=assess(after,local_matches())
         report["all_five_use28_verified"]=report["post_verification"]["exact_use28_restored"]
+        # The preflight itself can leave this specific read-only RAM mount.
+        report["stale_ro_mount_cleanup_after"]=clear_only_stale_preflight_ro_mount(
+            adb,serial)
         report["status"]=(
             "VERIFIED_USE28_RECOVERED" if report["all_five_use28_verified"] else
             "STOP_RESTORE_NOT_VERIFIED")
