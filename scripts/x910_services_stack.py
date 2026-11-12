@@ -91,12 +91,14 @@ def take_photo(name, report):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--mode", choices=("stack", "music_lifecycle"), default="stack")
     args = ap.parse_args()
     base.OUT = args.out
     args.out.mkdir(parents=True, exist_ok=True)
 
     report = {
         "schema": 1, "experiment": "original-apple-services-use28-observation",
+        "mode": args.mode,
         "created_utc": now_iso(), "photos": {},
         "boot_attempted": False, "tablet_partition_writes": False,
         "apple_credentials_used": False,
@@ -165,33 +167,58 @@ def main():
         stage("helper_authenticated")
         meta, _ = query("waitready 90", host, timeout=113)
         report["checks"]["ui_ready"] = meta
-        process_names = [
-            "fairplayd.A2", "adid", "amsaccountsd", "appstored",
-            "itunesstored", "akd", "securityd",
-            "appleaccountd", "fairplaydeviceid"
-        ]
-        report["checks"]["early"] = {
-            "processes": processes(host, process_names),
-            "services": service_checks(host),
-        }
-        # Allow the clock to synchronize and compare the very same services.
-        time.sleep(70)
-        report["checks"]["after_clock_settle"] = {
-            "processes": processes(host, process_names),
-            "services": service_checks(host),
-        }
-        base.remote_call("homebutton", host=host)
-        for bundle, label in (
-            ("com.apple.AppStore", "appstore"),
-            ("com.apple.Music", "music"),
-        ):
-            meta, _ = query("open-fbs " + bundle, host, timeout=32)
-            report["checks"]["app_" + label] = {"open_command": meta}
-            time.sleep(28)
-            take_photo(label + "-after-clock-settle", report)
-            report["checks"]["app_" + label]["processes"] = processes(
-                host, ["fairplayd.A2", "amsaccountsd", "appstored", "itunesstored"])
+        if args.mode == "music_lifecycle":
+            # Do not open the app until the observed boot-time Unix-epoch
+            # clock has had an opportunity to resynchronize.
+            time.sleep(70)
+            report["checks"]["music_before_open"] = processes(
+                host, ["Music", "musicd", "fairplayd.A2", "amsaccountsd"])
             base.remote_call("homebutton", host=host)
+            for method in ("open-fbs", "open-app"):
+                label = method.replace("-", "_")
+                meta, _ = query(method + " com.apple.Music", host, timeout=38)
+                section = {"open": meta}
+                report["checks"]["music_" + label] = section
+                time.sleep(8)
+                take_photo("music-" + label + "-8s", report)
+                section["after_8s"] = processes(
+                    host, ["Music", "musicd", "fairplayd.A2",
+                           "amsaccountsd", "medialibraryd"])
+                time.sleep(22)
+                take_photo("music-" + label + "-30s", report)
+                section["after_30s"] = processes(
+                    host, ["Music", "musicd", "fairplayd.A2",
+                           "amsaccountsd", "medialibraryd"])
+                base.remote_call("homebutton", host=host)
+                time.sleep(4)
+        else:
+            process_names = [
+                "fairplayd.A2", "adid", "amsaccountsd", "appstored",
+                "itunesstored", "akd", "securityd",
+                "appleaccountd", "fairplaydeviceid"
+            ]
+            report["checks"]["early"] = {
+                "processes": processes(host, process_names),
+                "services": service_checks(host),
+            }
+            # Allow the clock to synchronize and compare the very same services.
+            time.sleep(70)
+            report["checks"]["after_clock_settle"] = {
+                "processes": processes(host, process_names),
+                "services": service_checks(host),
+            }
+            base.remote_call("homebutton", host=host)
+            for bundle, label in (
+                ("com.apple.AppStore", "appstore"),
+                ("com.apple.Music", "music"),
+            ):
+                meta, _ = query("open-fbs " + bundle, host, timeout=32)
+                report["checks"]["app_" + label] = {"open_command": meta}
+                time.sleep(28)
+                take_photo(label + "-after-clock-settle", report)
+                report["checks"]["app_" + label]["processes"] = processes(
+                    host, ["fairplayd.A2", "amsaccountsd", "appstored", "itunesstored"])
+                base.remote_call("homebutton", host=host)
         stage("observations_collected")
     except Exception as exc:
         stage("ERROR_" + type(exc).__name__)
