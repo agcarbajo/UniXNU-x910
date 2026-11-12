@@ -37,6 +37,30 @@ SAFE_SUBSYSTEM={
 }
 
 
+STATIC_APPLE_NAME = re.compile(r"^com\.apple(?:\.[a-z]{2,32}){1,5}$")
+PRIVATE_WORD = re.compile(r"(?i)account|token|identifier|password|secret|serial|personal|username|deviceid")
+
+
+def safe_known_name_tokens(message):
+    """Allow ordinary static Apple service names, never dynamic name payloads."""
+    candidates = {m.group(0).lower() for m in SERVICE_TOKEN.finditer(message)}
+    return sorted(n for n in candidates if len(n)<=90 and
+                  STATIC_APPLE_NAME.fullmatch(n) and not PRIVATE_WORD.search(n))
+
+
+def canonical_stamp(row):
+    """Use the validated decoder's numeric event 'time' before wall-clock text.
+
+    Device boot-time timestamp text can say 1970 while the decoded numeric
+    event time is already properly aligned to the capture year.
+    """
+    value = row.get("time")
+    if isinstance(value,(int,float)) and not isinstance(value,bool) and 1609459200 <= value <= 4102444800:
+        return float(value)
+    parsed = _stamp(row)
+    return parsed if parsed is not None and 1609459200 <= parsed <= 4102444800 else None
+
+
 def service_category(message):
     matches={m.group(0).lower() for m in SERVICE_TOKEN.finditer(message)}
     if not matches:
@@ -63,6 +87,8 @@ def temporal_contrast(spawns, events):
         return {"status":"INSUFFICIENT_SPAWNS"}
     windows=merged_windows(spawns)
     start,end=min(spawns)-0.5,max(spawns)+0.5
+    if end-start>1800:
+        return {"status":"TIME_DOMAIN_SPAN_TOO_WIDE", "rate_estimates_valid":False}
     in_seconds=sum(max(0,min(b,end)-max(a,start)) for a,b in windows)
     out_seconds=max(0,(end-start)-in_seconds)
     inside=0
@@ -94,6 +120,7 @@ def analyze(path):
     if path.is_symlink() or not path.is_file() or not 0<path.stat().st_size<=MAX_JSONL_BYTES:
         return {"status":"UNAVAILABLE"}
     counts=Counter()
+    service_names=Counter()
     spawns=[]
     lookups=[]
     for line in path.open("r",errors="replace"):
@@ -111,7 +138,10 @@ def analyze(path):
         # A decoder placeholder is NOT a genuine Apple service error.
         if is_decoder_gap(row):
             continue
-        stamp=_stamp(row)
+        stamp=canonical_stamp(row)
+        raw_timestamp=_stamp(row)
+        if stamp is not None and raw_timestamp is not None and abs(stamp-raw_timestamp)>60:
+            counts["timestamp_numeric_text_disagree_over_60s"]+=1
         if "fairplayd.A2" in msg and classify(msg)=="spawn" and stamp is not None:
             if len(spawns)<1000:
                 spawns.append(stamp)
@@ -120,6 +150,8 @@ def analyze(path):
             continue
         counts["lookup_failed_code3"]+=1
         counts["service."+service_category(msg)]+=1
+        for name in safe_known_name_tokens(msg):
+            service_names[name]+=1
         counts["process."+process_label(row)]+=1
         subs=row.get("subsystem")
         counts["subsystem."+(subs if isinstance(subs,str) and subs in SAFE_SUBSYSTEM
@@ -136,6 +168,7 @@ def analyze(path):
     return {
         "status":"COMPLETE",
         "counts":dict(counts),
+        "safe_static_apple_names":dict(service_names.most_common(12)),
         "spawns_count":len(spawns),
         "lookup_time_points":len(lookups),
         "temporal":temporal_contrast(spawns,lookups),
