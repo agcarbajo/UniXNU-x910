@@ -16,8 +16,8 @@ import subprocess
 
 import x910_oslog_offline as offline
 
-MAX_FILE_BYTES = 2 * 1024 * 1024
-MAX_FILES = 40
+MAX_FILE_BYTES = 128 * 1024 * 1024
+MAX_FILES = 100
 
 
 def fingerprint(inventory):
@@ -30,29 +30,48 @@ def fingerprint(inventory):
 
 
 def verify_metadata(directory):
-    inventory_path = directory / "uuidtext-inventory.json"
-    if not inventory_path.is_file() or inventory_path.is_symlink():
-        return [], None
-    try:
-        inv = json.loads(inventory_path.read_text())
-    except (OSError, ValueError):
-        return [], None
+    """Verify both original and specific missing-strings inventories by SHA.
+
+    DSC cache UUIDs have 32-hex filenames; UUIDText per-binary files have
+    the first two hex chars as directory and remaining 30 as filename.
+    No symlinks; no uncontrolled path selections from user content.
+    """
+    import re
     files = []
-    for row in inv.get("copies", [])[:MAX_FILES]:
-        parent, name, expected = row.get("folder"), row.get("file"), row.get("sha256")
-        if not (isinstance(parent, str) and isinstance(name, str) and
-                isinstance(expected, str) and len(expected) == 64 and
-                (parent == "dsc" or
-                 (len(parent) == 2 and all(c in "0123456789ABCDEF" for c in parent))) and
-                all(c in "0123456789ABCDEF" for c in name) and
-                len(name) in (30, 32)):
+    seen = set()
+    for inventory_name in ("uuidtext-inventory.json", "string-deps-inventory.json"):
+        inventory_path = directory / inventory_name
+        if not inventory_path.is_file() or inventory_path.is_symlink():
             continue
-        candidate = directory / "uuidtext" / parent / name
-        if (not candidate.is_file() or candidate.is_symlink() or
-            candidate.stat().st_size > MAX_FILE_BYTES or
-            offline.digest(candidate) != expected):
+        try:
+            inv = json.loads(inventory_path.read_text())
+        except (OSError, ValueError):
             continue
-        files.append((parent, name, candidate))
+        for row in inv.get("copies", [])[:MAX_FILES]:
+            parent, name, expected = row.get("folder"), row.get("file"), row.get("sha256")
+            if not (isinstance(parent, str) and isinstance(name, str) and
+                    isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected)):
+                continue
+            if parent == "dsc":
+                valid = bool(re.fullmatch(r"[0-9A-F]{32}", name))
+                maximum = MAX_FILE_BYTES
+            else:
+                valid = bool(re.fullmatch(r"[0-9A-F]{2}", parent) and
+                             re.fullmatch(r"[0-9A-F]{30}", name))
+                maximum = 12 * 1024 * 1024
+            if not valid or (parent,name) in seen:
+                continue
+            folder = directory / "uuidtext" / parent
+            candidate = folder / name
+            if (folder.is_symlink() or not candidate.is_file() or
+                candidate.is_symlink() or candidate.stat().st_size > maximum):
+                continue
+            if isinstance(row.get("bytes"), int) and candidate.stat().st_size != row["bytes"]:
+                continue
+            if offline.digest(candidate) != expected:
+                continue
+            seen.add((parent,name))
+            files.append((parent,name,candidate))
     return files, fingerprint({"copies": [
         {"folder": parent, "file": name, "sha256": offline.digest(p)}
         for parent, name, p in files
@@ -92,7 +111,8 @@ def process(out):
     directory, manifest = item
     report["source_path"] = str(directory)
     files, sig = verify_metadata(directory)
-    report["verified_uuidtext_files"] = len(files)
+    report["verified_uuidtext_files"] = sum(1 for prefix, _, _ in files if prefix != "dsc")
+    report["verified_dsc_files"] = sum(1 for prefix, _, _ in files if prefix == "dsc")
     if not files:
         report["status"] = "WAITING_UUIDTEXT"
         return report
@@ -167,6 +187,7 @@ def persist_transition(data, location=None):
     state = {
         "status": normalized,
         "verified_uuidtext_files": data.get("verified_uuidtext_files", 0),
+        "verified_dsc_files": data.get("verified_dsc_files", 0),
         "interesting_process_counts": data.get("interesting_process_counts", {}),
     }
     if path.is_file():
