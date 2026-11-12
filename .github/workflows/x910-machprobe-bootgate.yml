@@ -1,0 +1,76 @@
+name: X910 - offline diagnostic test boot gate
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  prequalify:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: machprobe-boot-dryrun'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 8
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and inspect unchanged Mac artifacts (no tablet)
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_machprobe_boot_gates.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_machprobe_boot_gates.py' -v
+          mkdir -p "$RUNNER_TEMP/x910-bootgate"
+          /usr/bin/python3 scripts/x910_machprobe_boot_gates.py --out "$RUNNER_TEMP/x910-bootgate"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-bootgate-metadata
+          path: ${{ runner.temp }}/x910-bootgate/
+          retention-days: 3
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: machprobe-boot-dryrun'
+    needs: [prequalify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-bootgate-metadata
+          path: result
+      - uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.prequalify.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## X910 Mach probe boot gates (offline only)',
+              'Job: '+process.env.JOB,
+              'Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId];
+            try{
+              const r=JSON.parse(fs.readFileSync('result/report.json','utf8'));
+              lines.push('Status: '+r.status);
+              for(const k of ['approved_marker','approved_local_hashes','original_addon_verified',
+                'original_trustcache_verified','candidate_addon_verified',
+                'candidate_trustcache_verified','watchdog_720_test_menu',
+                'round_sh_present','restorer_present','safe_adt_candidate_present'])
+                lines.push(k+': '+r[k]);
+              lines.push('Safe ADT synthetic identity still requires separate verification.');
+              lines.push('No device contact, no ESP write, not a boot authorization by itself.');
+            }catch(e){lines.push('No report; inspect runner logs');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
