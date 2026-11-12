@@ -79,7 +79,8 @@ jobs:
     if: >-
       always() &&
       github.event.sender.id == 76574534 &&
-      github.event.issue.user.id == 76574534
+      github.event.issue.user.id == 76574534 &&
+      contains(fromJSON('["x910-safe: mac","x910-safe: camera","x910-safe: tablet","x910-safe: adb"]'), github.event.issue.title)
     needs: [diagnostic]
     runs-on: ubuntu-latest
     timeout-minutes: 3
