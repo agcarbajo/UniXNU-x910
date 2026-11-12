@@ -53,6 +53,21 @@ class AppleOSLogTriageTests(unittest.TestCase):
             self.assertEqual(result["decoded_service_entries"], 0)
             self.assertEqual(result["target_error_entries"], 0)
 
+    def test_backtrace_with_unresolved_uuidtext_is_decoder_gap(self):
+        from x910_apple_oslog_triage import is_decoder_gap
+        event = {
+            "timestamp": "2026-11-12T16:48:41Z",
+            "subsystem": "com.apple.storekit",
+            "log_type": "Fault",
+            "message": (
+                "Backtrace: \"[hex]\" +0x5783116 Failed to get string "
+                "message from UUIDText file: [hex]"),
+        }
+        self.assertTrue(is_decoder_gap(event))
+        kinds, error = classify(event)
+        self.assertIn("storefront", kinds)
+        self.assertFalse(error)
+
     def test_read_only_streaming_counts(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t)/"data.jsonl"
