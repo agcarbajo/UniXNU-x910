@@ -22,7 +22,7 @@ PARSER_BASE = (HOME / "x910-build/27/x910-payload/rounds"
 EXPECTED_PARSER_SHA256 = "43973acc89929d72b6821fcc40085f182fa160decc79ad56dfa4e92b576e88eb"
 INTERESTING = {"Music", "AppStore", "amsaccountsd", "appstored",
                "itunesstored", "akd", "fairplayd.A2"}
-MAX_JSONL_SIZE = 800 * 1024 * 1024
+MAX_JSONL_SIZE = 2 * 1024 * 1024 * 1024
 
 
 def digest(path):
@@ -195,6 +195,9 @@ def main():
         if report["jsonl_bytes"] > MAX_JSONL_SIZE:
             report["status"] = "TOO_MUCH_OUTPUT_PRIVATE"
             return
+        # Stream the decoded output line-by-line. The 2026-11-12 X910
+        # archive produces ~948 MB of JSONL from ~27 MB of tracev3; no
+        # in-memory accumulation and no raw rows sent to GitHub.
         report["event_summary"] = summary_of_jsonl(outpath)
         report["status"] = "PARSED" if p.returncode == 0 else "PARSED_WITH_EXIT_ERROR"
     except subprocess.TimeoutExpired:
