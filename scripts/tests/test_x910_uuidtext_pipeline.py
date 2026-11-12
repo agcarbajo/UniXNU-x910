@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from x910_oslog_uuidtext_export import targets
-from x910_oslog_uuidtext_offline import process, verify_metadata
+from x910_oslog_uuidtext_offline import process, verify_metadata, persist_transition
 
 
 class UUIDTextTests(unittest.TestCase):
@@ -43,6 +43,18 @@ class UUIDTextTests(unittest.TestCase):
             source.write_bytes(b"CORRUPTED")
             files2, _ = verify_metadata(root)
             self.assertEqual(len(files2), 0)
+
+    def test_quarterhour_status_comment_only_on_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertTrue(persist_transition({"status": "WAITING_UUIDTEXT"}, root))
+            self.assertFalse(persist_transition({"status": "WAITING_UUIDTEXT"}, root))
+            self.assertTrue(persist_transition({
+                "status": "DECODE_COMPLETE", "verified_uuidtext_files": 3
+            }, root))
+            self.assertFalse(persist_transition({
+                "status": "ALREADY_DECODED", "verified_uuidtext_files": 3
+            }, root))
 
     def test_waits_offline_without_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
