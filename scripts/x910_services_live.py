@@ -164,7 +164,7 @@ def main():
     import argparse
     p = argparse.ArgumentParser()
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--mode", choices=("storefront", "settings_fairplay"), default="storefront")
+    p.add_argument("--mode", choices=("storefront", "settings_fairplay", "settings_login_ui"), default="storefront")
     args = p.parse_args()
     global OUT
     OUT = args.out
@@ -252,6 +252,8 @@ def main():
                 ("com.apple.AppStore", "appstore"),
                 ("com.apple.Music", "music"),
             )
+        elif args.mode == "settings_login_ui":
+            sequence = (("com.apple.Preferences", "settings_account"),)
         else:
             sequence = (
                 ("com.apple.AppStore", "appstore"),
@@ -263,6 +265,18 @@ def main():
             time.sleep(18 if slug == "settings_account" else
                        (26 if slug == "appstore" else 32))
             photo(slug + "-landing", report)
+            if args.mode == "settings_login_ui" and slug == "settings_account":
+                # Wait for initial Jan 1 / 1970 clock to recover over Wi-Fi.
+                # Touch only the visible Apple Account banner; never enter data.
+                time.sleep(55)
+                photo("settings-clock-settled", report)
+                remote_call("touchrot 0", host=host, timeout=20)
+                tapped, _, _ = remote_call("tap 0.18 0.17", host=host, timeout=32)
+                report["apple_account_banner_tap_command_ok"] = tapped
+                time.sleep(20)
+                photo("apple-account-login-20s", report)
+                time.sleep(23)
+                photo("apple-account-login-43s", report)
             name = ("Preferences" if slug == "settings_account" else
                     ("Music" if slug == "music" else "AppStore"))
             ok, _, _ = remote_call("alive " + name, host=host)
