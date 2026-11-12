@@ -28,7 +28,7 @@ def menu_is_test_safeguarded(path):
     data=path.read_text(errors="replace")
     return ("x910-wdt-ping=720" in data and
             "ipados27-test" in data and
-            not re.search(r"\\bx910-wdt-ping=(?:0|14400)\\b|\\bx910-wdt-disable=1\\b",data))
+            not re.search(r"\bx910-wdt-ping=(?:0|14400)\b|\bx910-wdt-disable=1\b",data))
 
 def preflight():
     menu_roots=(IPAD_ROOT/"config", HOME/"x910-work/ipados/config")
@@ -75,7 +75,7 @@ def preflight():
             int(n) for n in re.findall(r"x910-wdt-ping\\s*=\\s*(\\d{1,5})",menu_text)
         })[:8]
         data["test_menu_watchdog_disabled_phrase"]=bool(re.search(
-            r"\\bx910-wdt-ping=(?:0|14400)\\b|\\bx910-wdt-disable=1\\b",menu_text))
+            r"\bx910-wdt-ping=(?:0|14400)\b|\bx910-wdt-disable=1\b",menu_text))
     else:
         data["test_menu_ipados27_test_id_present"]=False
         data["test_menu_watchdog_values"]=[]
