@@ -169,6 +169,17 @@ bool pmicOpen(Pmic &p) {
            mapWindow(p.chn, kSpmiChn, (uint64_t)BR_CHNL_APID_STRIDE * p.apids);
 }
 
+int pmicApid(Pmic &p, uint32_t ppid, int *owner);
+// r77: one register of a PMIC peripheral (sid, page) through the SPMI observer, read only (X910FastRpc.cpp: the sensors' rails).
+extern "C" int x910_pmic_read8(uint32_t sid, uint32_t page, uint8_t reg, uint8_t *value) {
+    Pmic &p = gPmic;
+    if (!p.obs.va && !pmicOpen(p)) return -1;
+    int owner = -1;
+    const int apid = pmicApid(p, sid << 8 | page, &owner);
+    if (apid < 0) return -2;
+    return br_read8(p.obs.va, &p.arb, apid, reg, value) ? -3 : 0;
+}
+
 int pmicApid(Pmic &p, uint32_t ppid, int *owner) {
     int found = -1;
     for (uint32_t i = 0; i < p.apids; ++i) {

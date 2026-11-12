@@ -34,6 +34,11 @@ def prepare():
      acd_present='qcom,opp-acd-level' in keys,acd=one(path,'qcom,opp-acd-level') if 'qcom,opp-acd-level' in keys else 0)
    if kind=='gpu' and not entry['kbps']:raise SystemExit('Missing active bandwidth')
    entries.append(entry)
+  # X910 (night 2026-11-11): Samsung's stock bin 0 of this tablet tops at 719 MHz (SM8550-AC, "for Galaxy"); the pinned sheng DT stops at
+  # 680. Values as the Ubuntu port's overlay for this board (sources/ubuntu-x910-ref/kernel/dts/gts9u-performance.dtso): level 224
+  # (RPMH_REGULATOR_LEVEL_SVS_L2), 16500000 kBps, the 680 MHz row's ACD word.
+  if kind=='gpu' and not any(e['hz']==719000000 for e in entries):
+   entries.append(dict(hz=719000000,level=224,kbps=16500000,acd_present=True,acd=0x882e5ffd))
   entries.sort(key=lambda e:e['hz'])
   if not entries or len(entries)+1>max_count or len({e['hz'] for e in entries})!=len(entries):raise SystemExit('Invalid OPP count/order')
   if any(entries[i]['level']<entries[i-1]['level'] for i in range(1,len(entries))):raise SystemExit('Nonmonotonic OPP levels')

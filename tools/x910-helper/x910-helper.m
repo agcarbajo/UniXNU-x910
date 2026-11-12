@@ -43,6 +43,8 @@ extern int reboot(int);   /* fast1: <sys/reboot.h> is not in the iOS SDK */
 #include <sys/stat.h>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
@@ -72,8 +74,8 @@ static void report(NSString *format, ...) {
     NSString *line = [NSString stringWithFormat:@"X910HELPER %.1f %@\n", [[NSDate date] timeIntervalSince1970], text];
     @synchronized (gReport) {   // log1: the log stream reports from its own queue
         if (gRemoteFd >= 0) { NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding]; (void)write(gRemoteFd, d.bytes, d.length); }
-        [gReport writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-        [gReport synchronizeFile];
+        // night11: a child that reports to its stdout pipe (lskeep) died here: synchronizeFile throws on a pipe.
+        @try { [gReport writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [gReport synchronizeFile]; } @catch (NSException *e) { }
     }
 }
 
@@ -153,8 +155,13 @@ static uint32_t gEdgeMask;
 static unsigned gLiftLag;
 static void finger(float x, float y, bool down, bool moving);
 static void stationary(float x, float y);
+// night11: a synthetic touch reaches the kernel's governors as the digitizer's reports do (kern.x910_boost, kernel r93+; absent
+// on older kernels, where the write fails and nothing changes).
+extern int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+static void touchBoost(void) { uint32_t one = 1; sysctlbyname("kern.x910_boost", NULL, NULL, &one, sizeof one); }
 static void finger(float x, float y, bool down, bool moving) {
     if (!ensureClient()) return;
+    touchBoost();
     {const float u = x, v = y;
      if (gTouchRot == 1) {x = v; y = 1 - u;} else if (gTouchRot == 2) {x = 1 - v; y = u;} else if (gTouchRot == 3) {x = 1 - u; y = 1 - v;}}
     const uint64_t now = mach_absolute_time();
@@ -288,6 +295,10 @@ static void touchLog(unsigned seconds, NSString *path) {
 }
 
 #include <sys/sysctl.h>
+#include <stddef.h>
+#include <sys/time.h>
+#include <time.h>
+extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 static void sysctlInt(NSString *name, NSString *value);   // below main's helpers: vm.freeze_enabled off at start, `sysctl`
 
 // log1: live unified-log lines through libsystem_trace's private activity stream (the SPI lldb's DarwinLog uses: ActivityStreamSPI.h),
@@ -296,32 +307,156 @@ static void sysctlInt(NSString *name, NSString *value);   // below main's helper
 // +48. Types 0x400/0x480 are log messages; os_log_copy_formatted_message renders one.
 typedef void *XStream;
 typedef bool (^XStreamBlock)(void *entry, int error);
-static void oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most, bool background) {
+// ActivityStreamSPI.h's os_log_message_s common prefix. The outer iOS 27 entry layout is still
+// validated at runtime; these fields only describe the message union after the selected offset.
+typedef struct {
+    uint64_t trace_id;
+    uint64_t timestamp;
+    uint64_t thread;
+    const uint8_t *image_uuid;
+    const char *image_path;
+    struct timeval tv_gmt;
+    int32_t tz_minuteswest;
+    int32_t tz_dsttime;
+    uint32_t offset;
+    const char *format;
+    const uint8_t *buffer;
+    size_t buffer_size;
+    const uint8_t *private_data;
+    size_t private_data_size;
+    const char *subsystem;
+    const char *category;
+    uint32_t oversize_id;
+    uint8_t ttl;
+    bool persisted;
+} X910OSLogMessagePrefix;
+_Static_assert(offsetof(X910OSLogMessagePrefix, tv_gmt) == 40, "OSLog common timestamp offset changed");
+_Static_assert(offsetof(X910OSLogMessagePrefix, format) == 72, "OSLog message prefix offset changed");
+_Static_assert(offsetof(X910OSLogMessagePrefix, subsystem) == 112, "OSLog subsystem offset changed");
+_Static_assert(offsetof(X910OSLogMessagePrefix, category) == 120, "OSLog category offset changed");
+_Static_assert(offsetof(X910OSLogMessagePrefix, oversize_id) == 128, "OSLog message tail offset changed");
+_Static_assert(sizeof(X910OSLogMessagePrefix) == 136, "OSLog message prefix size changed");
+
+static bool copyTaskBytes(const void *source, void *destination, size_t size) {
+    if (!source || !destination || !size) return false;
+    const uintptr_t address = (uintptr_t)source;
+    if (address < 0x100000000ull || address > 0x7fffffffffull - size) return false;
+    vm_size_t copied = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)address, (vm_size_t)size,
+                             (vm_address_t)destination, &copied) == KERN_SUCCESS && copied == size;
+}
+
+static bool readableUserRange(const void *address, size_t size) {
+    if (!size) return true;
+    const uintptr_t start = (uintptr_t)address;
+    if (!address || start < 0x100000000ull || start > 0x7fffffffffull - size) return false;
+    size_t offset = 0;
+    while (offset < size) {
+        uint8_t probe = 0;
+        if (!copyTaskBytes((const void *)(start + offset), &probe, sizeof probe)) return false;
+        const size_t pageRoom = 4096 - ((start + offset) & 4095);
+        const size_t step = (size - offset) < pageRoom ? (size - offset) : pageRoom;
+        offset += step;
+    }
+    return true;
+}
+
+static NSString *stringFromTaskPointer(const char *source) {
+    if (!source) return nil;
+    const uintptr_t address = (uintptr_t)source;
+    if (address < 0x100000000ull || address > 0x7fffffffffull - 128) return nil;
+    char value[128] = {};
+    size_t copied = 0;
+    while (copied < sizeof value - 1) {
+        const uintptr_t current = address + copied;
+        const size_t pageRoom = 4096 - (current & 4095);
+        const size_t request = (sizeof value - 1 - copied) < pageRoom ? (sizeof value - 1 - copied) : pageRoom;
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)current, (vm_size_t)request,
+                              (vm_address_t)(value + copied), &got) != KERN_SUCCESS || !got) return nil;
+        const char *end = memchr(value + copied, 0, got);
+        if (end) {
+            const size_t length = (size_t)(end - value);
+            return length ? [[NSString alloc] initWithBytes:value length:length encoding:NSUTF8StringEncoding] : @"";
+        }
+        copied += got;
+    }
+    return copied ? [[NSString alloc] initWithBytes:value length:copied encoding:NSUTF8StringEncoding] : nil;
+}
+
+static bool validOSLogMessagePrefix(const X910OSLogMessagePrefix *message) {
+    if (!message->format || message->buffer_size > 64 * 1024 || message->private_data_size > 1024 * 1024) return false;
+    if (!stringFromTaskPointer(message->format)) return false;
+    if (message->buffer_size && !readableUserRange(message->buffer, message->buffer_size)) return false;
+    if (message->subsystem && !readableUserRange(message->subsystem, 1)) return false;
+    if (message->category && !readableUserRange(message->category, 1)) return false;
+    return true;
+}
+
+static NSString *processNameForPID(pid_t pid, NSMutableDictionary<NSNumber *, NSString *> *cache) {
+    NSNumber *key = @(pid);
+    @synchronized (cache) {
+        NSString *cached = cache[key];
+        if (cached) return cached.length ? cached : nil;
+        char name[64] = {};
+        const int length = proc_name(pid, name, sizeof name);
+        NSString *resolved = length > 0 ? [NSString stringWithUTF8String:name] : @"";
+        cache[key] = resolved ?: @"";
+        return resolved.length ? resolved : nil;
+    }
+}
+
+static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most, bool background) {
     dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);   // the SPI lives there on 27
     XStream (*forPid)(pid_t, uint32_t, XStreamBlock) = (XStream (*)(pid_t, uint32_t, XStreamBlock))dlsym(RTLD_DEFAULT, "os_activity_stream_for_pid");
     void (*resume)(XStream) = (void (*)(XStream))dlsym(RTLD_DEFAULT, "os_activity_stream_resume");
     void (*cancel)(XStream) = (void (*)(XStream))dlsym(RTLD_DEFAULT, "os_activity_stream_cancel");
     char *(*format)(void *) = (char *(*)(void *))dlsym(RTLD_DEFAULT, "os_log_copy_formatted_message");
-    if (!forPid || !resume || !cancel || !format) { report(@"oslog: symbols missing %p %p %p %p", forPid, resume, cancel, format); return; }
+    if (!forPid || !resume || !cancel || !format) { report(@"oslog: symbols missing %p %p %p %p", forPid, resume, cancel, format); return false; }
     NSArray<NSString *> *want = [names componentsSeparatedByString:@","];
-    __block int lines = 0, seen = 0;
+    NSMutableDictionary<NSNumber *, NSString *> *nameCache = [NSMutableDictionary dictionary];
+    NSMutableSet<NSNumber *> *sampledUnknownPIDs = [NSMutableSet set];
+    __block uint64_t lines = 0, seen = 0, pathValid = 0, procNameFallback = 0, pidUnresolved = 0;
+    __block uint64_t filtered = 0, invalidEntry = 0, invalidOffset = 0, invalidHeader = 0;
+    __block uint64_t invalidTimestamp = 0, decodeError = 0, unknownSampled = 0, unknownSuppressed = 0, nameMismatch = 0;
     XStream stream = forPid(-1, flags, ^bool(void *entry, int error) {
         if (error || !entry) return true;
-        const uint32_t type = *(const uint32_t *)entry;
+        uint32_t type = 0; int32_t pid = 0;
+        if (!copyTaskBytes(entry, &type, sizeof type) ||
+            !copyTaskBytes((const char *)entry + sizeof type, &pid, sizeof pid) || pid < 0) {
+            __sync_fetch_and_add(&invalidEntry, 1); return true;
+        }
         if (type != 0x400 && type != 0x480) return true;
-        seen++;
+        __sync_fetch_and_add(&seen, 1);
+        NSString *processName = processNameForPID(pid, nameCache);
+        bool wanted = false;
+        if (processName.length) {
+            for (NSString *n in want) if (n.length && [processName containsString:n]) { wanted = true; break; }
+            if (!wanted) { __sync_fetch_and_add(&filtered, 1); return true; }
+        } else {
+            NSNumber *unknownKey = @(pid); bool keepSample = false;
+            @synchronized (sampledUnknownPIDs) {
+                if (![sampledUnknownPIDs containsObject:unknownKey] && sampledUnknownPIDs.count < 32) {
+                    [sampledUnknownPIDs addObject:unknownKey]; keepSample = true;
+                }
+            }
+            __sync_fetch_and_add(&pidUnresolved, 1);
+            if (keepSample) __sync_fetch_and_add(&unknownSampled, 1);
+            else { __sync_fetch_and_add(&unknownSuppressed, 1); return true; }
+        }
         // log2: iPadOS 27's entry holds the image UUID inline (16 bytes), so the path pointer is at +32 and the message at +56
         // (log1 read +24 and saw the UUID's second half); the older layout (+24 / +48) is still accepted.
         // gest2 (t1: 0 lines of 390802, +24 held 0xa25a4c00000001): the first pointer among +24..+48 whose bytes read as an absolute
         // path is the image path, and the message union starts 24 bytes after it (activity and parent ids) in every layout seen.
         // perf12: some entries hold no path at all (a crash in strlen on 0x5d9b00000000 killed the helper mid-round): the bytes are
         // copied with vm_read_overwrite (which fails on an unmapped address instead of faulting) and must look like an absolute path.
-        static const size_t kPathOffsets[] = {32, 24, 40, 48};
+        static const size_t kPathOffsets[] = {28, 32, 24, 40, 48};   // ipadn11: 28 on 24A446 (packed header: pointers start at +20)
         size_t pathAt = 0, messageAt = 0;
         const char *path = NULL;
         char pathCopy[256] = {};
         for (size_t k = 0; k < sizeof kPathOffsets / sizeof kPathOffsets[0] && !pathAt; ++k) {
-            const char *candidate = *(const char *const *)((const char *)entry + kPathOffsets[k]);
+            const char *candidate = NULL;
+            if (!copyTaskBytes((const char *)entry + kPathOffsets[k], &candidate, sizeof candidate)) continue;
             if ((uintptr_t)candidate < 0x100000000ull || (uintptr_t)candidate > 0x7fffffffffffull) continue;
             vm_size_t got = 0;
             const size_t room = 4096 - ((uintptr_t)candidate & 4095);
@@ -330,33 +465,151 @@ static void oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
                                   (vm_address_t)pathCopy, &got) != KERN_SUCCESS || pathCopy[0] != '/') continue;
             path = candidate; pathAt = kPathOffsets[k]; messageAt = pathAt + 24;
         }
-        if (seen <= 2) report(@"oslog entry type %x pid %d path@%zu %p", type, *(const int32_t *)((const char *)entry + 4), pathAt, path);
-        if (!path) return true;
-        NSString *image = [@(pathCopy) lastPathComponent];
-        bool match = false;
-        for (NSString *n in want) if (n.length && [image containsString:n]) { match = true; break; }
-        if (!match || lines >= most) return true;
-        char *message = format((char *)entry + messageAt);
-        if (message) {
-            NSString *text = @(message);
-            if (text.length > 300) text = [text substringToIndex:300];
-            report(@"log %@[%d]: %@", image, *(const int32_t *)((const char *)entry + 4), text);
-            free(message); lines++;
+        if (seen <= 2) report(@"oslog entry type %x pid %d path@%zu %p", type, pid, pathAt, path);
+        NSString *pathName = path ? [@(pathCopy) lastPathComponent] : nil;
+        NSString *image = processName.length ? processName : pathName;
+        if (path) __sync_fetch_and_add(&pathValid, 1);
+        else if (processName.length) { __sync_fetch_and_add(&procNameFallback, 1); messageAt = 56; }
+        else messageAt = 56;
+        if (!processName.length && pathName.length) {
+            for (NSString *n in want) if (n.length && [pathName containsString:n]) { wanted = true; break; }
+            if (!wanted) { __sync_fetch_and_add(&filtered, 1); return true; }
         }
+        if (!processName.length && !pathName.length) {
+            image = [NSString stringWithFormat:@"unknown[%d]", pid];
+        }
+        if (pathName.length && processName.length && ![pathName isEqualToString:processName] &&
+            ![pathName containsString:processName] && ![processName containsString:pathName]) {
+            __sync_fetch_and_add(&nameMismatch, 1); return true;
+        }
+        if (!(messageAt == 48 || messageAt == 52 || messageAt == 56 || messageAt == 64 || messageAt == 72)) {
+            __sync_fetch_and_add(&invalidOffset, 1); return true;
+        }
+        X910OSLogMessagePrefix messagePrefix = {};
+        if (!copyTaskBytes((const char *)entry + messageAt, &messagePrefix, sizeof messagePrefix)) {
+            __sync_fetch_and_add(&invalidHeader, 1); return true;
+        }
+        // ipadn7: entries without an image path (every one on this build) were read at +56 and failed the timestamp test; take the
+        // first of the known offsets whose prefix holds a plausible time of day.
+        if (!path) {   // ipadn11: no readable path: the 24A446 layout has the message at +52
+            X910OSLogMessagePrefix p = {};
+            if (copyTaskBytes((const char *)entry + 52, &p, sizeof p) && p.timestamp && p.tv_gmt.tv_sec > 946684800LL && p.tv_gmt.tv_sec < 4102444800LL) { messagePrefix = p; messageAt = 52; }
+        }
+        // ipadn12: on 24A446 16 bytes follow `offset` (format at +88, buffer +96, size +104, private +112/+120, subsystem +128, category +136).
+        uint8_t raw[256] = {}; bool packed = false;
+        if (messageAt == 52 && copyTaskBytes((const char *)entry + 52, raw, sizeof raw)) {
+            packed = true;
+            memcpy(&messagePrefix.format, raw + 88, 8); memcpy(&messagePrefix.buffer, raw + 96, 8); memcpy(&messagePrefix.buffer_size, raw + 104, 8);
+            messagePrefix.private_data = NULL; messagePrefix.private_data_size = 0;
+            memcpy(&messagePrefix.subsystem, raw + 128, 8); memcpy(&messagePrefix.category, raw + 136, 8);
+            memset(raw + 112, 0, 16);
+        }
+        const int64_t eventSeconds = (int64_t)messagePrefix.tv_gmt.tv_sec;
+        const int64_t eventMicroseconds = (int64_t)messagePrefix.tv_gmt.tv_usec;
+        if (!messagePrefix.timestamp || eventSeconds < 946684800LL || eventSeconds > 4102444800LL ||
+            eventMicroseconds < 0 || eventMicroseconds >= 1000000LL) {
+            __sync_fetch_and_add(&invalidTimestamp, 1); return true;
+        }
+        if (!validOSLogMessagePrefix(&messagePrefix)) {
+            __sync_fetch_and_add(&invalidHeader, 1); return true;
+        }
+        NSString *subsystem = stringFromTaskPointer(messagePrefix.subsystem) ?: @"-";
+        NSString *category = stringFromTaskPointer(messagePrefix.category) ?: @"-";
+        if (__sync_fetch_and_add(&lines, 0) >= (uint64_t)most) return true;
+        X910OSLogMessagePrefix publicMessage = messagePrefix;
+        publicMessage.private_data = NULL;
+        publicMessage.private_data_size = 0;
+        char *message = packed ? format(raw) : format(&publicMessage);
+        if (message) {
+            const size_t messageLength = strnlen(message, 4096);
+            NSString *text = messageLength && messageLength < 4096 ?
+                [[NSString alloc] initWithBytes:message length:messageLength encoding:NSUTF8StringEncoding] : nil;
+            free(message);
+            if (!text.length) { __sync_fetch_and_add(&decodeError, 1); return true; }
+            if (text.length > 300) text = [text substringToIndex:300];
+            report(@"log event=%lld.%06lld process=%@[%d] type=0x%x source=%@ subsystem=%@ category=%@: %@",
+                   (long long)eventSeconds, (long long)eventMicroseconds, image, pid, type,
+                   path ? (processName.length ? @"imagepath+proc_name" : @"imagepath") :
+                          (processName.length ? @"proc_name" : @"unresolved"), subsystem, category, text);
+            __sync_fetch_and_add(&lines, 1);
+        } else __sync_fetch_and_add(&decodeError, 1);
         return true;
     });
-    if (!stream) { report(@"oslog: no stream (flags %x)", flags); return; }
+    if (!stream) { report(@"oslog: no stream (flags %x)", flags); return false; }
     resume(stream);
     if (background) {   // oslogbg: the script goes on; the stream ends by itself after <s> seconds
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
             cancel(stream);
-            report(@"oslogbg %u s %@ flags %x: %d lines of %d messages", seconds, names, flags, lines, seen);
+            report(@"oslogbg %u s %@ flags %x: events %llu lines %llu imagepath %llu proc_name %llu unresolved_pid %llu unknown_sampled %llu unknown_suppressed %llu name_mismatch %llu filtered %llu bad_entry %llu bad_offset %llu bad_header %llu bad_timestamp %llu decode_error %llu",
+                   seconds, names, flags, (unsigned long long)seen, (unsigned long long)lines,
+                   (unsigned long long)pathValid, (unsigned long long)procNameFallback,
+                   (unsigned long long)pidUnresolved, (unsigned long long)unknownSampled,
+                   (unsigned long long)unknownSuppressed, (unsigned long long)nameMismatch, (unsigned long long)filtered,
+                   (unsigned long long)invalidEntry, (unsigned long long)invalidOffset,
+                   (unsigned long long)invalidHeader, (unsigned long long)invalidTimestamp,
+                   (unsigned long long)decodeError);
         });
-        return;
+        return true;
     }
     sleep(seconds);
     cancel(stream);
-    report(@"oslog %u s %@ flags %x: %d lines of %d messages", seconds, names, flags, lines, seen);
+    usleep(100000);
+    report(@"oslog %u s %@ flags %x: events %llu lines %llu imagepath %llu proc_name %llu unresolved_pid %llu unknown_sampled %llu unknown_suppressed %llu name_mismatch %llu filtered %llu bad_entry %llu bad_offset %llu bad_header %llu bad_timestamp %llu decode_error %llu",
+           seconds, names, flags, (unsigned long long)seen, (unsigned long long)lines,
+           (unsigned long long)pathValid, (unsigned long long)procNameFallback,
+           (unsigned long long)pidUnresolved, (unsigned long long)unknownSampled,
+           (unsigned long long)unknownSuppressed, (unsigned long long)nameMismatch, (unsigned long long)filtered,
+           (unsigned long long)invalidEntry, (unsigned long long)invalidOffset,
+           (unsigned long long)invalidHeader, (unsigned long long)invalidTimestamp,
+           (unsigned long long)decodeError);
+    return true;
+}
+
+static bool parseUnsignedBounded(const char *text, unsigned minimum, unsigned maximum, unsigned *value) {
+    if (!text || !text[0] || !value) return false;
+    char *end = NULL; errno = 0;
+    const unsigned long parsed = strtoul(text, &end, 10);
+    if (errno || end == text || !end || *end || parsed < minimum || parsed > maximum) return false;
+    *value = (unsigned)parsed;
+    return true;
+}
+
+static bool validOSLogProcessList(NSString *names) {
+    if (!names.length || names.length > 512) return false;
+    NSArray<NSString *> *parts = [names componentsSeparatedByString:@","];
+    if (!parts.count || parts.count > 32) return false;
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+                               @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"];
+    for (NSString *part in parts) {
+        if (!part.length || part.length > 32 || [part rangeOfCharacterFromSet:allowed.invertedSet].location != NSNotFound) return false;
+    }
+    return true;
+}
+
+// Standalone diagnostic entry point. It deliberately bypasses the normal helper startup path,
+// including sysctl changes, applyTweaks(), importFiles(), and the TCP 7910 listener.
+static int oslogOnceMain(int argc, char **argv) {
+    unsigned duration = 0, maxLines = 2500;
+    NSString *names = nil;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--duration") && i + 1 < argc) {
+            if (!parseUnsignedBounded(argv[++i], 1, 90, &duration)) return 2;
+        } else if (!strcmp(argv[i], "--processes") && i + 1 < argc) {
+            names = [NSString stringWithUTF8String:argv[++i]];
+        } else if (!strcmp(argv[i], "--max") && i + 1 < argc) {
+            if (!parseUnsignedBounded(argv[++i], 1, 3000, &maxLines)) return 2;
+        } else {
+            return 2;
+        }
+    }
+    if (!duration || !validOSLogProcessList(names)) {
+        fprintf(stderr, "usage: x910-helper --oslog-once --duration 1..90 --processes name[,name...] [--max 1..3000]\n");
+        return 2;
+    }
+    report(@"oslog-once start duration=%u processes=%@ max=%u flags=0x180", duration, names, maxLines);
+    if (!oslogFor(duration, names, 0x180, (int)maxLines, false)) return 1;
+    report(@"oslog-once complete");
+    return 0;
 }
 
 // apps1 sweep: whether a process whose short name (p_comm, 16 characters) starts with <name> is running, e.g. after open-fbs, so a
@@ -382,7 +635,6 @@ static void alive(NSString *name) {
 #include <sys/resource.h>
 extern int proc_listallpids(void *buffer, int buffersize);
 extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
-extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <mach/mach_host.h>
 static void memReport(int top) {
     vm_statistics64_data_t vm = {}; mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -404,6 +656,48 @@ static void memReport(int top) {
     [list sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {return [b[0] compare:a[0]];}];
     for (int i = 0; i < (int)list.count && i < top; i++)
         [row appendFormat:@" %@[%@] %.0f", list[i][2], list[i][1], [list[i][0] doubleValue] / 1048576.0];
+    report(@"%@", row);
+}
+
+// night11: CPU by process over a window (proc_pid_rusage user+system time, mach units), with wakeups: who keeps the cores busy while
+// the tablet looks idle (launchd at ~90 % of a core in perf60a). `top SECONDS N`.
+#include <mach/mach_time.h>
+static bool lsKeepCheck(NSTimeInterval started, bool write);
+static void topReport(int seconds, int top) {
+    if (seconds < 1) seconds = 1; if (seconds > 30) seconds = 30;
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    int cap = proc_listallpids(NULL, 0) + 256; if (cap <= 256) { report(@"top: no pids"); return; }
+    pid_t *pids = calloc((size_t)cap, sizeof(pid_t));
+    NSMutableDictionary *before = [NSMutableDictionary dictionary];
+    int n = proc_listallpids(pids, (int)(cap * sizeof(pid_t)));
+    for (int i = 0; i < n; i++) {
+        struct rusage_info_v4 ri = {};
+        if (proc_pid_rusage(pids[i], RUSAGE_INFO_V4, (rusage_info_t *)&ri)) continue;
+        before[@(pids[i])] = @[@(ri.ri_user_time + ri.ri_system_time), @(ri.ri_interrupt_wkups + ri.ri_pkg_idle_wkups), @(ri.ri_proc_start_abstime)];
+    }
+    const uint64_t t0 = mach_absolute_time();
+    sleep((unsigned)seconds);
+    const double span = (double)(mach_absolute_time() - t0);
+    n = proc_listallpids(pids, (int)(cap * sizeof(pid_t)));
+    NSMutableArray *list = [NSMutableArray array]; double total = 0; int fresh = 0;
+    for (int i = 0; i < n; i++) {
+        struct rusage_info_v4 ri = {};
+        if (proc_pid_rusage(pids[i], RUSAGE_INFO_V4, (rusage_info_t *)&ri)) continue;
+        NSArray *b = before[@(pids[i])];
+        const BOOL same = b && [b[2] unsignedLongLongValue] == ri.ri_proc_start_abstime;
+        if (!same) fresh++;
+        const double cpu = (double)(ri.ri_user_time + ri.ri_system_time - (same ? [b[0] unsignedLongLongValue] : 0));
+        const uint64_t wk = ri.ri_interrupt_wkups + ri.ri_pkg_idle_wkups - (same ? [b[1] unsignedLongLongValue] : 0);
+        char name[64] = ""; proc_name(pids[i], name, sizeof name);
+        total += cpu;
+        [list addObject:@[@(cpu), @(pids[i]), @(name), @(wk), @(same)]];
+    }
+    free(pids);
+    [list sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {return [b[0] compare:a[0]];}];
+    NSMutableString *row = [NSMutableString stringWithFormat:@"top %d s: %d procs (%d new), all %.0f%% of one core |", seconds, n, fresh, 100.0 * total / span];
+    for (int i = 0; i < (int)list.count && i < top; i++)
+        [row appendFormat:@" %@[%@]%@ %.1f%% wk %@", list[i][2], list[i][1], [list[i][4] boolValue] ? @"" : @"*", 100.0 * [list[i][0] doubleValue] / span, list[i][3]];
+    (void)tb;
     report(@"%@", row);
 }
 
@@ -571,30 +865,390 @@ static void unlockDevice(void) {
 // iconls / iconpurge the IconServices store (root only).
 // Child: the exact CoreUI icon-rasterizer sequence ([[CIContext alloc] init] + CIAppleSmithGossettScale + createCGImage,
 // CoreUI 0x1bb595264..0x1bb595364 in 24A446), or the two alternative backends.
-static int ciChild(const char *mode) {
+// gest6 (glyph1): MODE[:FILTER[:SCALE[:W[:H]]]] -- MODE metal (default context), sw (software) or gl; FILTER sg
+// (CIAppleSmithGossettScale, CoreUI's glyph downscale), lz (CILanczosScaleTransform) or none; the input is a W x H image (default
+// 174 x 174), transparent with a white rounded rectangle inset by a fifth; prints the output's size, opaque and white pixels.
+static int ciChild(const char *arg) {
     @autoreleasepool {
+        NSArray<NSString *> *p = [@(arg) componentsSeparatedByString:@":"];
+        NSString *mode = p[0], *filter = p.count > 1 ? p[1] : @"sg";
+        double scale = p.count > 2 ? p[2].doubleValue : 58.0 / 174.0;
+        size_t w = p.count > 3 ? (size_t)p[3].integerValue : 174, h = p.count > 4 ? (size_t)p[4].integerValue : 174;
+        double aspect = p.count > 5 ? p[5].doubleValue : 1.0;   // CILanczosScaleTransform: x scale = scale * aspect
+        NSString *src = p.count > 6 ? p[6] : @"cg";   // cg: the RGBA8 image as is; gamma: through CIGammaAdjust first (an RGBAh
+                                                       // intermediate); color: a generated white rectangle (no uploaded texture)
         NSDictionary *opt = nil;
-        if (!strcmp(mode, "sw")) opt = @{@"software_renderer": @2};            // initWithOptions 0x1a580df88: intValue == 2 -> SW context
-        else if (!strcmp(mode, "gl")) opt = @{@"kCIContextUseMetalRenderer": @NO};
+        if ([mode isEqualToString:@"sw"]) opt = @{@"software_renderer": @2};
+        else if ([mode isEqualToString:@"gl"]) opt = @{@"kCIContextUseMetalRenderer": @NO};
         CIContext *ctx = opt ? [CIContext contextWithOptions:opt] : [[CIContext alloc] init];
-        printf("ctx %s\n", ctx ? ctx.description.UTF8String : "nil");
-        fflush(stdout);
+        printf("ctx %s\n", ctx ? ctx.description.UTF8String : "nil"); fflush(stdout);
         if (!ctx) return 2;
-        CIImage *in = [[CIImage imageWithColor:[CIColor colorWithRed:1 green:1 blue:1]] imageByCroppingToRect:CGRectMake(0, 0, 174, 174)];
-        CIFilter *f = [CIFilter filterWithName:@"CIAppleSmithGossettScale"];
-        if (!f) { printf("no CIAppleSmithGossettScale\n"); return 3; }
-        [f setValue:in forKey:kCIInputImageKey];
-        [f setValue:@(58.0 / 174.0) forKey:kCIInputScaleKey];
-        CIImage *out = f.outputImage;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef bc = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGContextClearRect(bc, CGRectMake(0, 0, w, h));
+        CGContextSetRGBFillColor(bc, 1, 1, 1, 1);
+        CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(w / 5.0, h / 5.0, w * 3 / 5.0, h * 3 / 5.0), w / 20.0, h / 20.0, NULL);
+        CGContextAddPath(bc, path); CGContextFillPath(bc); CGPathRelease(path);
+        CGImageRef srcImage = CGBitmapContextCreateImage(bc); CGContextRelease(bc);
+        CIImage *in = [CIImage imageWithCGImage:srcImage]; CGImageRelease(srcImage);
+        if ([src isEqualToString:@"gamma"]) in = [in imageByApplyingFilter:@"CIGammaAdjust" withInputParameters:@{@"inputPower": @1.02}];
+        else if ([src isEqualToString:@"color"])
+            in = [[CIImage imageWithColor:[CIColor colorWithRed:1 green:1 blue:1]] imageByCroppingToRect:CGRectMake(w / 5.0, h / 5.0, w * 3 / 5.0, h * 3 / 5.0)];
+        CIImage *out = in;
+        if ([filter isEqualToString:@"sg"] || [filter isEqualToString:@"lz"]) {
+            CIFilter *f = [CIFilter filterWithName:[filter isEqualToString:@"sg"] ? @"CIAppleSmithGossettScale" : @"CILanczosScaleTransform"];
+            if (!f) { printf("no filter %s\n", filter.UTF8String); return 3; }
+            [f setValue:in forKey:kCIInputImageKey];
+            [f setValue:@(scale) forKey:kCIInputScaleKey];
+            if ([filter isEqualToString:@"lz"]) [f setValue:@(aspect) forKey:kCIInputAspectRatioKey];
+            out = f.outputImage;
+        }
         CGImageRef cg = [ctx createCGImage:out fromRect:out.extent];
         if (!cg) { printf("createCGImage nil\n"); return 4; }
-        printf("cg %zux%zu\n", CGImageGetWidth(cg), CGImageGetHeight(cg));
-        CGImageRelease(cg);
+        size_t ow = CGImageGetWidth(cg), oh = CGImageGetHeight(cg);
+        uint8_t *px = calloc(ow * oh, 4);
+        CGContextRef rc = CGBitmapContextCreate(px, ow, oh, 8, ow * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGContextDrawImage(rc, CGRectMake(0, 0, ow, oh), cg);
+        unsigned long opaque = 0, white = 0, any = 0;
+        for (size_t i = 0; i < ow * oh; i++) {
+            const uint8_t *q = px + 4 * i;
+            if (q[3]) any++;
+            if (q[3] > 200) { opaque++; if (q[0] > 230 && q[1] > 230 && q[2] > 230) white++; }
+        }
+        printf("%s %s %s scale %.4f aspect %.3f in %zux%zu -> cg %zux%zu alpha>0 %lu opaque %lu white %lu\n", mode.UTF8String, filter.UTF8String, src.UTF8String, scale, aspect, w, h,
+               ow, oh, any, opaque, white);
+        free(px); CGContextRelease(rc); CGImageRelease(cg); CGColorSpaceRelease(cs);
         return 0;
     }
 }
 
-static void ciTest(NSString *mode, NSString *envSpec) {
+
+// gest9 (switcher1): catest KIND:RADIUS[:SIZE[:BG]] -- Core Animation's own blur in a child, through CARenderer into a shared BGRA8
+// Metal texture: KIND none, blur (gaussianBlur filter on a 4-colour image layer), blurn (the same with inputNormalizeEdges, as the
+// materials use) or backdrop / backdropn (a CABackdropLayer over the centre half with that filter, as the switcher's home screen
+// backdrop). Prints the centre / quadrant pixels, the average colour, transparent and near-black counts.
+static int caChild(const char *arg) {
+    @autoreleasepool {
+        setvbuf(stdout, NULL, _IONBF, 0);
+        NSArray<NSString *> *p = [@(arg) componentsSeparatedByString:@":"];
+        NSString *kind = p[0];
+        double radius = p.count > 1 ? p[1].doubleValue : 30.0;
+        size_t W = p.count > 2 ? (size_t)p[2].integerValue : 512, H = p.count > 3 ? (size_t)p[3].integerValue : W;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { printf("no device\n"); return 2; }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if ([kind isEqualToString:@"mips"]) {   // gest10: blit generateMipmaps on a solid BGRA8 / RGBA16F texture, levels read back
+            for (int fmt = 0; fmt < 2; fmt++) {
+                MTLPixelFormat pf = fmt ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+                size_t bpp = fmt ? 8 : 4;
+                MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:W height:H mipmapped:YES];
+                md.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; md.storageMode = MTLStorageModeShared;
+                id<MTLTexture> mt = [dev newTextureWithDescriptor:md];
+                uint8_t *fill = malloc(W * H * bpp);
+                for (size_t i = 0; i < W * H; i++) {
+                    if (fmt) { uint16_t *h = (uint16_t *)(fill + 8 * i); h[0] = 0x3a66; h[1] = 0x3666; h[2] = 0x2e66; h[3] = 0x3c00; }   // 0.8 0.4 0.1 1
+                    else { fill[4 * i] = 50; fill[4 * i + 1] = 100; fill[4 * i + 2] = 200; fill[4 * i + 3] = 255; }
+                }
+                [mt replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:fill bytesPerRow:W * bpp];
+                id<MTLCommandBuffer> mc = [q commandBuffer]; id<MTLBlitCommandEncoder> mb = [mc blitCommandEncoder];
+                [mb generateMipmapsForTexture:mt]; [mb endEncoding]; [mc commit]; [mc waitUntilCompleted];
+                printf("mips fmt %s levels %lu status %ld:", fmt ? "rgba16f" : "bgra8", (unsigned long)mt.mipmapLevelCount, (long)mc.status);
+                for (NSUInteger l = 0; l < mt.mipmapLevelCount; l++) {
+                    uint8_t v[8] = {0};
+                    size_t lw = MAX(W >> l, 1), lh = MAX(H >> l, 1);
+                    [mt getBytes:v bytesPerRow:lw * bpp fromRegion:MTLRegionMake2D(lw / 2, lh / 2, 1, 1) mipmapLevel:l];
+                    if (fmt) printf(" L%lu %04x,%04x,%04x,%04x", (unsigned long)l, ((uint16_t *)v)[0], ((uint16_t *)v)[1], ((uint16_t *)v)[2], ((uint16_t *)v)[3]);
+                    else printf(" L%lu %d,%d,%d,%d", (unsigned long)l, v[2], v[1], v[0], v[3]);
+                }
+                printf("\n"); free(fill);
+            }
+            return 0;
+        }
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        CARenderer *r = [CARenderer rendererWithMTLTexture:tex options:@{kCARendererMetalCommandQueue: q}];
+        printf("dev %s tex %p renderer %p\n", dev.name.UTF8String, (__bridge void *)tex, (__bridge void *)r);
+        if (!tex || !r) return 3;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef bc = CGBitmapContextCreate(NULL, W, H, 8, W * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        const CGFloat cols[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}};
+        for (int i = 0; i < 4; i++) {
+            CGContextSetRGBFillColor(bc, cols[i][0], cols[i][1], cols[i][2], 1);
+            CGContextFillRect(bc, CGRectMake((i & 1) * W / 2.0, (i >> 1) * H / 2.0, W / 2.0, H / 2.0));
+        }
+        CGImageRef img = CGBitmapContextCreateImage(bc); CGContextRelease(bc);
+        Class Filter = NSClassFromString(@"CAFilter");
+        id f = nil;
+        if (![kind isEqualToString:@"none"] && Filter) {
+            f = ((id (*)(id, SEL, id))objc_msgSend)(Filter, sel_registerName("filterWithType:"), @"gaussianBlur");
+            [f setValue:@(radius) forKey:@"inputRadius"];
+            if ([kind hasSuffix:@"n"]) [f setValue:@YES forKey:@"inputNormalizeEdges"];
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        CALayer *root = [CALayer layer]; root.frame = CGRectMake(0, 0, W, H);
+        root.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+        CALayer *il = [CALayer layer]; il.frame = root.bounds; il.contents = (__bridge id)img;
+        [root addSublayer:il];
+        if ([kind hasPrefix:@"blur"] && f) [il setValue:@[f] forKey:@"filters"];
+        if ([kind hasPrefix:@"backdrop"]) {
+            Class BD = NSClassFromString(@"CABackdropLayer");
+            CALayer *bd = BD ? [[BD alloc] init] : nil;
+            printf("backdrop class %p layer %p\n", (__bridge void *)BD, (__bridge void *)bd);
+            if (bd) { bd.frame = CGRectMake(W / 4.0, H / 4.0, W / 2.0, H / 2.0); if (f) [bd setValue:@[f] forKey:@"filters"]; [root addSublayer:bd]; }
+        }
+        [CATransaction commit];
+        [CATransaction flush];
+        // gest10: clear the target to grey through Metal first and read it back the same two ways (getBytes and a blit into a
+        // shared buffer), so an empty result tells a readback failure from a renderer that drew nothing.
+        {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = tex; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore; rp.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.5, 0.5, 1);
+            id<MTLCommandBuffer> c0 = [q commandBuffer]; [[c0 renderCommandEncoderWithDescriptor:rp] endEncoding]; [c0 commit]; [c0 waitUntilCompleted];
+            uint8_t pre[16] = {0}; [tex getBytes:pre bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(W / 2, H / 2, 1, 1) mipmapLevel:0];
+            printf("pre-clear getBytes %d,%d,%d,%d\n", pre[2], pre[1], pre[0], pre[3]);
+        }
+        r.layer = root; r.bounds = CGRectMake(0, 0, W, H);
+        [CATransaction flush];
+        for (int frame = 0; frame < 3; frame++) {
+            [r beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
+            CGRect ub = r.updateBounds;
+            [r addUpdateRect:r.bounds];
+            [r render];
+            [r endFrame];
+            printf("frame %d updateBounds %.0f,%.0f %.0fx%.0f next %.3f\n", frame, ub.origin.x, ub.origin.y, ub.size.width, ub.size.height, r.nextFrameTime);
+            usleep(20000);
+        }
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBuffer> rb = [dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                   toBuffer:rb destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+        [be endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        uint8_t *px = calloc(W * H, 4);
+        [tex getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        { const uint8_t *b = (const uint8_t *)rb.contents + 4 * ((H / 2) * W + W / 2);
+          printf("blit centre %d,%d,%d,%d getBytes centre %d,%d,%d,%d\n", b[2], b[1], b[0], b[3],
+                 px[4 * ((H / 2) * W + W / 2) + 2], px[4 * ((H / 2) * W + W / 2) + 1], px[4 * ((H / 2) * W + W / 2)], px[4 * ((H / 2) * W + W / 2) + 3]); }
+        unsigned long transparent = 0, black = 0; double sum[4] = {0};
+        for (size_t i = 0; i < W * H; i++) {
+            const uint8_t *c = px + 4 * i;
+            if (!c[3]) transparent++;
+            if (c[0] < 12 && c[1] < 12 && c[2] < 12) black++;
+            for (int k = 0; k < 4; k++) sum[k] += c[k];
+        }
+        #define PX(x, y) px[4 * ((y) * W + (x)) + 2], px[4 * ((y) * W + (x)) + 1], px[4 * ((y) * W + (x)) + 0], px[4 * ((y) * W + (x)) + 3]
+        printf("%s r %.1f %zux%zu centre rgba %d,%d,%d,%d q1 %d,%d,%d,%d q2 %d,%d,%d,%d q3 %d,%d,%d,%d q4 %d,%d,%d,%d edge %d,%d,%d,%d "
+               "avg %.0f,%.0f,%.0f,%.0f transparent %lu black %lu\n", kind.UTF8String, radius, W, H, PX(W / 2, H / 2), PX(W / 4, H / 4),
+               PX(3 * W / 4, H / 4), PX(W / 4, 3 * H / 4), PX(3 * W / 4, 3 * H / 4), PX(W / 2, H / 4 + 4),
+               sum[2] / (W * H), sum[1] / (W * H), sum[0] / (W * H), sum[3] / (W * H), transparent, black);
+        #undef PX
+        free(px); CGImageRelease(img); CGColorSpaceRelease(cs);
+        return 0;
+    }
+}
+
+
+// gest11 (switcher2): snaptest -- the render server snapshot SpringBoard's home screen backdrop takes (SBCreateSnapshotBelowWindowWithOptions:
+// _UIRenderingBufferCreate + CARenderServerSnapshot, a quarter-scale transform, then UIImage _initWithIOSurface). In a child: the main
+// display's name, then CARenderServerRenderDisplay and CARenderServerSnapshot (mode display, scale 1 and 0.25) into BGRA IOSurfaces and
+// a _UIRenderingBufferCreate surface; each prints its result, the surface's format and how many pixels are not black.
+#include <IOSurface/IOSurfaceRef.h>
+static void snapCount(const char *what, IOSurfaceRef sf, long ok) {
+    if (!sf) { printf("%s: no surface (ok %ld)\n", what, ok); return; }
+    IOSurfaceLock(sf, kIOSurfaceLockReadOnly, NULL);
+    const uint8_t *b = (const uint8_t *)IOSurfaceGetBaseAddress(sf);
+    size_t w = IOSurfaceGetWidth(sf), h = IOSurfaceGetHeight(sf), row = IOSurfaceGetBytesPerRow(sf), bpe = IOSurfaceGetBytesPerElement(sf);
+    unsigned long lit = 0, alpha = 0, n = 0; unsigned long sum[4] = {0};
+    size_t bx0 = SIZE_MAX, by0 = SIZE_MAX, bx1 = 0, by1 = 0;
+    for (size_t y = 0; y < h; y += 2) for (size_t x = 0; x < w; x += 2) {
+        const uint8_t *q = b + y * row + x * bpe; n++;
+        if (bpe == 4) { if (q[0] > 16 || q[1] > 16 || q[2] > 16) { lit++; if (x < bx0) bx0 = x; if (y < by0) by0 = y; if (x > bx1) bx1 = x; if (y > by1) by1 = y; }
+                        if (q[3]) alpha++; for (int k = 0; k < 4; k++) sum[k] += q[k]; }
+    }
+    if (lit) printf("%s: lit box x %zu..%zu y %zu..%zu\n", what, bx0, bx1, by0, by1);
+    uint32_t fmt = IOSurfaceGetPixelFormat(sf);
+    printf("%s: ok %ld surface %zux%zu fmt %c%c%c%c bpe %zu row %zu: lit %lu/%lu alpha %lu avg bgra %lu,%lu,%lu,%lu\n", what, ok, w, h,
+           (fmt >> 24) & 255, (fmt >> 16) & 255, (fmt >> 8) & 255, fmt & 255, bpe, row, lit, n, alpha, n ? sum[0] / n : 0, n ? sum[1] / n : 0,
+           n ? sum[2] / n : 0, n ? sum[3] / n : 0);
+    IOSurfaceUnlock(sf, kIOSurfaceLockReadOnly, NULL);
+}
+// gest12: the same surface read by the GPU (a Metal texture over the IOSurface, blitted into a shared buffer): content here but black
+// through IOSurfaceLock = the CPU sees stale cache lines of what the GPU wrote.
+static void snapGpuCount(const char *what, IOSurfaceRef sf) {
+    static id<MTLDevice> dev; static id<MTLCommandQueue> q;
+    if (!dev) { dev = MTLCreateSystemDefaultDevice(); q = [dev newCommandQueue]; }
+    if (!sf || !dev) { printf("%s gpu: no surface/device\n", what); return; }
+    size_t w = IOSurfaceGetWidth(sf), h = IOSurfaceGetHeight(sf);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td iosurface:sf plane:0];
+    id<MTLBuffer> b = [dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+    if (!t || !b) { printf("%s gpu: texture %p buffer %p\n", what, (__bridge void *)t, (__bridge void *)b); return; }
+    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    [be copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+               toBuffer:b destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
+    [be endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    const uint8_t *p = (const uint8_t *)b.contents; unsigned long lit = 0, n = 0; unsigned long sum[3] = {0};
+    for (size_t y = 0; y < h; y += 2) for (size_t x = 0; x < w; x += 2) {
+        const uint8_t *c = p + 4 * (y * w + x); n++;
+        if (c[0] > 16 || c[1] > 16 || c[2] > 16) lit++;
+        for (int k = 0; k < 3; k++) sum[k] += c[k];
+    }
+    printf("%s gpu read: status %ld lit %lu/%lu avg bgr %lu,%lu,%lu\n", what, (long)cb.status, lit, n, n ? sum[0] / n : 0, n ? sum[1] / n : 0, n ? sum[2] / n : 0);
+}
+static IOSurfaceRef snapSurface(size_t w, size_t h) {
+    NSDictionary *props = @{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4,
+                            (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'), (id)kIOSurfaceBytesPerRow: @(((w * 4) + 63) & ~63UL)};
+    return IOSurfaceCreate((__bridge CFDictionaryRef)props);
+}
+static int snapChild(const char *arg) {
+    @autoreleasepool {
+        setvbuf(stdout, NULL, _IONBF, 0);
+        Class D = NSClassFromString(@"CADisplay");
+        id main = D ? ((id (*)(id, SEL))objc_msgSend)(D, sel_registerName("mainDisplay")) : nil;
+        NSString *name = main ? ((id (*)(id, SEL))objc_msgSend)(main, sel_registerName("name")) : nil;
+        CGRect bounds = main ? ((CGRect (*)(id, SEL))objc_msgSend)(main, sel_registerName("bounds")) : CGRectZero;
+        printf("display %s bounds %.0fx%.0f\n", name ? name.UTF8String : "?", bounds.size.width, bounds.size.height);
+        if (!name) name = @"LCD";
+        size_t W = bounds.size.width > 0 ? (size_t)bounds.size.width : 2960, H = bounds.size.height > 0 ? (size_t)bounds.size.height : 1848;
+        void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
+        int (*renderDisplay)(mach_port_t, CFStringRef, IOSurfaceRef, int, int) = qc ? dlsym(qc, "CARenderServerRenderDisplay") : NULL;
+        bool (*snapshot)(mach_port_t, CFDictionaryRef) = qc ? dlsym(qc, "CARenderServerSnapshot") : NULL;
+        CFStringRef *kMode = qc ? dlsym(qc, "kCASnapshotMode") : NULL, *kModeDisplay = qc ? dlsym(qc, "kCASnapshotModeDisplay") : NULL;
+        CFStringRef *kDest = qc ? dlsym(qc, "kCASnapshotDestination") : NULL, *kName = qc ? dlsym(qc, "kCASnapshotDisplayName") : NULL;
+        CFStringRef *kTransform = qc ? dlsym(qc, "kCASnapshotTransform") : NULL;
+        if (!strcmp(arg, "displays") && renderDisplay && D) {   // gest21: every CA display the client sees, each rendered by name
+            NSArray *all = ((id (*)(id, SEL))objc_msgSend)(D, sel_registerName("displays"));
+            printf("displays %lu\n", (unsigned long)all.count);
+            NSMutableArray *names = [NSMutableArray array];
+            for (id d in all) {
+                NSString *n = ((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("name"));
+                unsigned did = [d respondsToSelector:sel_registerName("displayId")] ? ((unsigned (*)(id, SEL))objc_msgSend)(d, sel_registerName("displayId")) : 0;
+                id uid = [d respondsToSelector:sel_registerName("uniqueId")] ? ((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("uniqueId")) : nil;
+                CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(d, sel_registerName("bounds"));
+                printf("display %s id %u unique %s bounds %.0fx%.0f class %s\n", n.UTF8String ?: "?", did, [[uid description] UTF8String] ?: "-",
+                       b.size.width, b.size.height, object_getClassName(d));
+                if (n) [names addObject:n];
+            }
+            for (NSString *extra in @[@"LCD", @"TVOut", @"External", @"Main", @"Virtual", @"Twin"]) if (![names containsObject:extra]) [names addObject:extra];
+            for (NSString *n in names) {
+                IOSurfaceRef sf = snapSurface(W, H);
+                int kr = renderDisplay(0, (__bridge CFStringRef)n, sf, 0, 0);
+                char what[160]; snprintf(what, sizeof what, "RenderDisplay %s (kr %d)", n.UTF8String, kr);
+                snapCount(what, sf, kr == 0);
+                if (sf) CFRelease(sf);
+            }
+            return 0;
+        }
+        printf("symbols renderDisplay %p snapshot %p keys %p %p %p %p %p\n", renderDisplay, snapshot, kMode, kModeDisplay, kDest, kName, kTransform);
+        NSString *which = @(arg);
+        if (renderDisplay && ([which isEqualToString:@"all"] || [which isEqualToString:@"render"])) {
+            IOSurfaceRef sf = snapSurface(W, H);
+            int kr = renderDisplay(0, (__bridge CFStringRef)name, sf, 0, 0);
+            snapCount("RenderDisplay full", sf, kr); snapGpuCount("RenderDisplay full", sf); snapCount("RenderDisplay full (CPU again)", sf, kr); if (sf) CFRelease(sf);
+        }
+        if (snapshot && kMode && kModeDisplay && kDest && kName && kTransform) {
+            for (int quarter = 0; quarter < 2; quarter++) {
+                IOSurfaceRef sf = quarter ? snapSurface(W / 4, H / 4) : snapSurface(W, H);
+                NSMutableDictionary *o = [@{(__bridge id)*kMode: (__bridge id)*kModeDisplay, (__bridge id)*kDest: (__bridge id)sf,
+                                           (__bridge id)*kName: name} mutableCopy];
+                if (quarter) { CATransform3D t = CATransform3DMakeScale(0.25, 0.25, 1); o[(__bridge id)*kTransform] = [NSValue valueWithCATransform3D:t]; }
+                bool ok = snapshot(0, (__bridge CFDictionaryRef)o);
+                snapCount(quarter ? "Snapshot display x0.25" : "Snapshot display x1", sf, ok);
+                snapGpuCount(quarter ? "Snapshot display x0.25" : "Snapshot display x1", sf); if (sf) CFRelease(sf);
+            }
+            // gest13: the display is portrait-native under CA_MAIN_DISPLAY_ORIENTATION=1: a portrait destination, and the landscape one
+            // with a quarter turn (both signs) about the origin moved back into the frame.
+            {
+                IOSurfaceRef sf = snapSurface(H, W);
+                NSDictionary *o = @{(__bridge id)*kMode: (__bridge id)*kModeDisplay, (__bridge id)*kDest: (__bridge id)sf, (__bridge id)*kName: name};
+                bool ok = snapshot(0, (__bridge CFDictionaryRef)o);
+                snapCount("Snapshot display portrait", sf, ok); if (sf) CFRelease(sf);
+                if (renderDisplay) { IOSurfaceRef pf = snapSurface(H, W); int kr = renderDisplay(0, (__bridge CFStringRef)name, pf, 0, 0);
+                                     snapCount("RenderDisplay portrait", pf, kr); if (pf) CFRelease(pf); }
+            }
+            for (int sign = -1; sign <= 1; sign += 2) {
+                IOSurfaceRef sf = snapSurface(W, H);
+                CATransform3D t = CATransform3DMakeRotation(sign * M_PI_2, 0, 0, 1);
+                t = CATransform3DConcat(t, CATransform3DMakeTranslation(sign > 0 ? W : 0, sign > 0 ? 0 : H, 0));
+                NSDictionary *o = @{(__bridge id)*kMode: (__bridge id)*kModeDisplay, (__bridge id)*kDest: (__bridge id)sf, (__bridge id)*kName: name,
+                                    (__bridge id)*kTransform: [NSValue valueWithCATransform3D:t]};
+                bool ok = snapshot(0, (__bridge CFDictionaryRef)o);
+                snapCount(sign > 0 ? "Snapshot display rot+90" : "Snapshot display rot-90", sf, ok); if (sf) CFRelease(sf);
+            }
+            // gest16 (sw12): which snapshot option brings the other processes' contexts back: each key alone set to YES or NO.
+            {
+                const char *keys[][2] = {{"kCASnapshotIgnoreDisableUpdateMasks", "1"}, {"kCASnapshotEnforceSecureMode", "0"},
+                                         {"kCASnapshotIgnoreRootAccessibilityFilters", "1"}, {"kCASnapshotIgnoreLayerFixup", "1"},
+                                         {"kCASnapshotIgnoreContextualAssistanceLayers", "1"}, {"kCASnapshotSelfGenerated", "1"},
+                                         {"kCASnapshotEnforceSecureMode", "1"}, {"kCASnapshotTrackBackdropReuseFailures", "1"}};
+                for (unsigned k = 0; k < sizeof keys / sizeof *keys; k++) {
+                    CFStringRef *key = qc ? dlsym(qc, keys[k][0]) : NULL;
+                    if (!key) { printf("%s: no symbol\n", keys[k][0]); continue; }
+                    IOSurfaceRef sf = snapSurface(W / 4, H / 4);
+                    CATransform3D t = CATransform3DMakeScale(0.25, 0.25, 1);
+                    NSDictionary *o = @{(__bridge id)*kMode: (__bridge id)*kModeDisplay, (__bridge id)*kDest: (__bridge id)sf, (__bridge id)*kName: name,
+                                        (__bridge id)*kTransform: [NSValue valueWithCATransform3D:t], (__bridge id)*key: @(keys[k][1][0] == '1')};
+                    bool ok = snapshot(0, (__bridge CFDictionaryRef)o);
+                    char what[96]; snprintf(what, sizeof what, "Snapshot x0.25 %s=%s", keys[k][0] + 11, keys[k][1]);
+                    snapCount(what, sf, ok); if (sf) CFRelease(sf);
+                }
+            }
+            // gest14: is the snapshot the whole display drawn tiny at the centre? Zoom x60 about the centre and save PNGs (the zoomed one
+            // and the plain one's centre 128x128) to Logs/x910-snap-*.png.
+            for (int zoom = 0; zoom < 2; zoom++) {
+                IOSurfaceRef sf = snapSurface(W, H);
+                NSMutableDictionary *o = [@{(__bridge id)*kMode: (__bridge id)*kModeDisplay, (__bridge id)*kDest: (__bridge id)sf, (__bridge id)*kName: name} mutableCopy];
+                if (zoom) {
+                    CATransform3D t = CATransform3DMakeTranslation(-(CGFloat)W / 2, -(CGFloat)H / 2, 0);
+                    t = CATransform3DConcat(t, CATransform3DMakeScale(60, 60, 1));
+                    t = CATransform3DConcat(t, CATransform3DMakeTranslation((CGFloat)W / 2, (CGFloat)H / 2, 0));
+                    o[(__bridge id)*kTransform] = [NSValue valueWithCATransform3D:t];
+                }
+                bool ok = snapshot(0, (__bridge CFDictionaryRef)o);
+                snapCount(zoom ? "Snapshot display zoom x60" : "Snapshot display plain", sf, ok);
+                IOSurfaceLock(sf, kIOSurfaceLockReadOnly, NULL);
+                size_t cw = zoom ? W : 128, ch = zoom ? H : 128, cx = zoom ? 0 : W / 2 - 64, cy = zoom ? 0 : H / 2 - 64;
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(sf) + cy * IOSurfaceGetBytesPerRow(sf) + cx * 4;
+                CGContextRef bc = CGBitmapContextCreate((void *)base, cw, ch, 8, IOSurfaceGetBytesPerRow(sf), cs,
+                                                        (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
+                CGImageRef img = bc ? CGBitmapContextCreateImage(bc) : NULL;
+                NSString *path = zoom ? @"/private/var/mobile/Library/Logs/x910-snap-zoom.png" : @"/private/var/mobile/Library/Logs/x910-snap-centre.png";
+                CGImageDestinationRef dst = img ? CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, NULL) : NULL;
+                if (dst) { CGImageDestinationAddImage(dst, img, NULL); printf("png %s %d\n", path.UTF8String, CGImageDestinationFinalize(dst)); CFRelease(dst); }
+                if (img) CGImageRelease(img); if (bc) CGContextRelease(bc); CGColorSpaceRelease(cs);
+                IOSurfaceUnlock(sf, kIOSurfaceLockReadOnly, NULL); if (sf) CFRelease(sf);
+            }
+            void *uik = dlopen("/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore", RTLD_NOW);
+            CFTypeRef (*rb)(CGSize, NSDictionary *) = uik ? dlsym(uik, "_UIRenderingBufferCreate") : NULL;
+            printf("_UIRenderingBufferCreate %p\n", rb);
+            if (rb) {
+                CFTypeRef buf = rb(CGSizeMake(W / 4, H / 4), @{});
+                IOSurfaceRef sf = (buf && CFGetTypeID(buf) == IOSurfaceGetTypeID()) ? (IOSurfaceRef)buf : NULL;
+                if (!sf) printf("rendering buffer %p is not an IOSurface\n", buf);
+                else {
+                    NSMutableDictionary *o = [@{(__bridge id)*kMode: (__bridge id)*kModeDisplay, (__bridge id)*kDest: (__bridge id)sf,
+                                               (__bridge id)*kName: name} mutableCopy];
+                    CATransform3D t = CATransform3DMakeScale(0.25, 0.25, 1); o[(__bridge id)*kTransform] = [NSValue valueWithCATransform3D:t];
+                    bool ok = snapshot(0, (__bridge CFDictionaryRef)o);
+                    snapCount("Snapshot display x0.25 into _UIRenderingBuffer", sf, ok);
+                }
+                if (buf) CFRelease(buf);
+            }
+        }
+        return 0;
+    }
+}
+
+static void ciTestFlag(NSString *mode, NSString *envSpec, const char *flag);
+static void ciTest(NSString *mode, NSString *envSpec) { ciTestFlag(mode, envSpec, "--citest"); }
+static void ciTestFlag(NSString *mode, NSString *envSpec, const char *flag) {
     char me[PATH_MAX]; uint32_t n = sizeof me;
     if (_NSGetExecutablePath(me, &n)) { report(@"citest: no path"); return; }
     NSMutableArray<NSString *> *env = [NSMutableArray array];
@@ -606,7 +1260,7 @@ static void ciTest(NSString *mode, NSString *envSpec) {
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
     posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
-    char *argv[] = {me, "--citest", (char *)mode.UTF8String, NULL};
+    char *argv[] = {me, (char *)flag, (char *)mode.UTF8String, NULL};
     pid_t pid = 0; int rc = posix_spawn(&pid, me, &fa, NULL, argv, envp);
     close(fds[1]);
     NSMutableData *buf = [NSMutableData data]; char chunk[512]; ssize_t got;
@@ -615,11 +1269,11 @@ static void ciTest(NSString *mode, NSString *envSpec) {
     int st = 0; if (!rc) waitpid(pid, &st, 0);
     NSString *how = WIFSIGNALED(st) ? [NSString stringWithFormat:@"signal %d", WTERMSIG(st)] : [NSString stringWithFormat:@"exit %d", WEXITSTATUS(st)];
     // ci2: the child's whole output (with SHENG_LOG_GPU=1 the Metal bridge's own messages) in Logs/x910-citest-<pid>.txt
-    [buf writeToFile:[NSString stringWithFormat:@"/private/var/mobile/Library/Logs/x910-citest-%d.txt", pid] atomically:NO];
+    [buf writeToFile:[NSString stringWithFormat:@"/private/var/mobile/Library/Logs/x910-%s-%d.txt", flag + 2, pid] atomically:NO];
     if (buf.length > 4096) [buf setLength:4096];
     NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
     // the driver log of the child, if it compiled anything: /var/mobile/Library/Caches/org.unixnu.metal/pipelines-<pid>.log
-    report(@"citest %@ env %@ pid %d rc %d %@ | %@", mode, envSpec, pid, rc, how, [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
+    report(@"%s %@ env %@ pid %d rc %d %@ | %@", flag + 2, mode, envSpec, pid, rc, how, [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
     posix_spawn_file_actions_destroy(&fa); free(envp);
 }
 
@@ -708,16 +1362,35 @@ static int bootOrientation(void) {
     const int n = text ? [text intValue] : 0;
     return n >= 1 && n <= 4 ? n : 0;
 }
+static volatile int gAutorot;
+// gest23: autorotation sense fixes without a rebuild: bit 0 swaps landscape left/right, bit 1 portrait/upside down. Kept in
+// /private/var/mobile/Library/Logs/x910-autorot-flip (Data, read at each run), set with the remote command `autorotflip N`.
+// gest29 (owner, 2026-11-10 evening, with use25): portrait right, both landscapes 180 degrees off. After the gest28 quarter turn the
+// landscape results come from the raw portrait reading, so bit 1 (raw portrait 1 <-> 2) is the default: final landscape 3 <-> 4.
+static const int kAutorotFlipDefault = 2;
+static volatile int gAutorotFlip = kAutorotFlipDefault;
+static NSString *const kAutorotFlipPath = @"/private/var/mobile/Library/Logs/x910-autorot-flip";
+// gest28 (owner, 2026-11-10 16:50): with use24 the interface always came out turned 90 degrees to the left, whatever the pose (lock fine).
+// The orientation from gravity is turned by gAutorotTurn quarter turns along the device's clockwise cycle 1 -> 4 -> 2 -> 3 (portrait,
+// landscape right, upside down, landscape left); 3 = one step back, which undoes a report one step ahead (UI 90 degrees left).
+// Logs/x910-autorot-turn (0-3, remote `autorotturn N`) overrides it without a rebuild.
+static volatile int gAutorotTurn = 3;
+static NSString *const kAutorotTurnPath = @"/private/var/mobile/Library/Logs/x910-autorot-turn";
+static int autorotTurned(int o) {
+    static const int cycle[4] = {1, 4, 2, 3};
+    for (int i = 0; i < 4; i++) if (cycle[i] == o) return cycle[(i + (gAutorotTurn & 3)) & 3];
+    return o;
+}   // gest18: autorot owns the device orientation while it runs (the hold below steps aside)
 static void holdOrientation(int n, unsigned seconds) {
     void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
     void (*setOrientation)(uint8_t) = h ? (void (*)(uint8_t))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL;
     int (*getOrientation)(void) = h ? (int (*)(void))dlsym(h, "BKHIDServicesGetCurrentDeviceOrientation") : NULL;
     if (!setOrientation) { report(@"orientation: no symbol"); return; }
     unsigned sets = 0;
-    for (CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); CFAbsoluteTimeGetCurrent() - t0 < seconds; sleep(5)) {setOrientation((uint8_t)n); ++sets;}
+    for (CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); CFAbsoluteTimeGetCurrent() - t0 < seconds; sleep(5)) {if (!gAutorot) {setOrientation((uint8_t)n); ++sets;}}
     report(@"orientation %d held for %u s (%u sets), now %d", n, seconds, sets, getOrientation ? getOrientation() : -1);
     // use10: then every 30 s for good (a restarted backboardd starts unrotated; there is no accelerometer yet).
-    for (;;) {sleep(30); setOrientation((uint8_t)n);}
+    for (;;) {sleep(30); if (!gAutorot) setOrientation((uint8_t)n);}
 }
 
 // ci3: load a metallib with the system Metal device (the port's bridge) and report the library or the bridge's own refusal (Core Image only
@@ -772,13 +1445,26 @@ static void waitReady(unsigned most) {
     void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
     BOOL (*lockStatus)(BOOL *) = h ? (BOOL (*)(BOOL *))dlsym(h, "SBSGetScreenLockStatus") : NULL;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); BOOL passcode = NO, locked = NO;
+    // night11 (use27t, perf66a): SBSGetScreenLockStatus is a synchronous XPC to SpringBoard; with SpringBoard's main thread stuck
+    // at boot it never returned, the remote server (one client at a time) stayed in it, and no `reboot` could reach the tablet.
+    // Each call now runs on its own thread and is given up after the time left.
+    __block BOOL answered = NO, lockedNow = NO;
     while (lockStatus && CFAbsoluteTimeGetCurrent() - t0 < most) {
-        locked = lockStatus(&passcode);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        answered = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            BOOL code = NO; const BOOL l = lockStatus(&code);
+            lockedNow = l; answered = YES; dispatch_semaphore_signal(done);
+        });
+        const double left = most - (CFAbsoluteTimeGetCurrent() - t0);
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((left > 1 ? left : 1) * NSEC_PER_SEC)))) break;   // no answer
+        locked = lockedNow;
         if (locked) break;
         sleep(3);
     }
-    sleep(3);
-    report(@"waitready -> locked %d after %.0f s", locked, CFAbsoluteTimeGetCurrent() - t0);
+    (void)passcode;
+    if (answered) sleep(3);
+    report(@"waitready -> locked %d after %.0f s%@", locked, CFAbsoluteTimeGetCurrent() - t0, answered ? @"" : @" (SpringBoard does not answer)");
 }
 // fast1: end the round as soon as its script is done: a reboot returns the tablet to TWRP (the loader's misc arm), instead of waiting
 // for the watchdog ping (600-720 s).
@@ -900,24 +1586,823 @@ static void homeButton(void) {
     report(@"homebutton sent");
 }
 // ci6: SIGTERM to every process named (p_comm prefix) — iconservicesagent re-renders after iconpurge; launchd restarts it on demand.
+static NSArray *signalProc(NSString *name, int sig);
 static void killProc(NSString *name) {
+    NSArray *killed = signalProc(name, SIGTERM);
+    report(@"killproc %@ -> %@", name, killed.count ? [killed componentsJoinedByString:@","] : @"none");
+}
+// gest5: put a saved Home Screen layout back (IconState.plist from SRC, mobile 0644, renamed into place), then SIGKILL SpringBoard so
+// its in-memory layout is never written over it; the relaunched SpringBoard reads the restored file.
+static void restoreIcons(NSString *src) {
+    NSString *dst = @"/private/var/mobile/Library/SpringBoard/IconState.plist", *tmp = [dst stringByAppendingString:@".x910"];
+    NSData *d = [NSData dataWithContentsOfFile:src];
+    if (!d.length || ![NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:nil]) { report(@"restoreicons %@ -> unreadable", src); return; }
+    if (![d writeToFile:tmp atomically:NO]) { report(@"restoreicons %@ -> write failed", src); return; }
+    chown(tmp.fileSystemRepresentation, 501, 501); chmod(tmp.fileSystemRepresentation, 0644);
+    if (rename(tmp.fileSystemRepresentation, dst.fileSystemRepresentation)) { report(@"restoreicons %@ -> rename errno %d", src, errno); return; }
+    NSArray *killed = signalProc(@"SpringBoard", SIGKILL);
+    report(@"restoreicons %@ -> %lu bytes, SpringBoard %@", src, (unsigned long)d.length, killed.count ? [killed componentsJoinedByString:@","] : @"none");
+}
+static NSArray *signalProc(NSString *name, int sig) {
     int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL}; size_t len = 0;
-    if (sysctl(mib, 3, NULL, &len, NULL, 0)) return;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0)) return @[];
     len += 32 * sizeof(struct kinfo_proc);
     struct kinfo_proc *procs = malloc(len);
-    if (!procs || sysctl(mib, 3, procs, &len, NULL, 0)) { free(procs); return; }
+    if (!procs || sysctl(mib, 3, procs, &len, NULL, 0)) { free(procs); return @[]; }
     const char *want = name.UTF8String; const size_t wantLen = strlen(want) < MAXCOMLEN ? strlen(want) : MAXCOMLEN;
     NSMutableArray *killed = [NSMutableArray array];
     for (size_t i = 0; i < len / sizeof(struct kinfo_proc); ++i)
         if (!strncmp(procs[i].kp_proc.p_comm, want, wantLen) && procs[i].kp_proc.p_pid != getpid()) {
-            kill(procs[i].kp_proc.p_pid, SIGTERM); [killed addObject:@(procs[i].kp_proc.p_pid)];
+            kill(procs[i].kp_proc.p_pid, sig); [killed addObject:@(procs[i].kp_proc.p_pid)];
         }
     free(procs);
-    report(@"killproc %@ -> %@", name, killed.count ? [killed componentsJoinedByString:@","] : @"none");
+    return killed;
 }
 
 // ci4: a child of the helper runs args (its own stdout/stderr captured, whole output in Logs/x910-<tag>-<pid>.txt); ci3's in-process
 // mtllib got the helper killed by jetsam (launchd's 6 MB inactive limit for daemons) as soon as Metal loaded.
+// gest17 (rot4): runbg LOG PATH [ARGS...] starts PATH as the helper's user (root) with stdout/stderr appended to LOG and does not wait;
+// filetail PATH [BYTES] reports the file's last BYTES (default 2000, at most 3500) with newlines as " / ".
+static void runBg(NSArray<NSString *> *w) {
+    int fd = open(w[1].UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) { report(@"runbg: open %@: %s", w[1], strerror(errno)); return; }
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fd, 1);
+    posix_spawn_file_actions_adddup2(&fa, fd, 2);
+    char **argv = calloc(w.count, sizeof(char *));
+    for (NSUInteger i = 2; i < w.count; i++) argv[i - 2] = (char *)w[i].UTF8String;
+    pid_t pid = 0; int rc = posix_spawn(&pid, w[2].UTF8String, &fa, NULL, argv, environ);
+    close(fd); posix_spawn_file_actions_destroy(&fa); free(argv);
+    report(@"runbg %@ pid %d rc %d (%s)", w[2], pid, rc, rc ? strerror(rc) : "ok");
+}
+static void fileTail(NSString *path, unsigned bytes) {
+    if (!bytes || bytes > 3500) bytes = bytes ? 3500 : 2000;
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (!d) { report(@"filetail %@: unreadable", path); return; }
+    NSUInteger from = d.length > bytes ? d.length - bytes : 0;
+    NSString *t = [[NSString alloc] initWithData:[d subdataWithRange:NSMakeRange(from, d.length - from)] encoding:NSUTF8StringEncoding] ?: @"(not utf8)";
+    report(@"filetail %@ (%lu B) | %@", path, (unsigned long)d.length, [t stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
+}
+// gest18 (rot R3): the Qualcomm sensor core client of libssc over kern.x910_ssc (kernel r72: our QRTR port to the sensors' QMI service
+// 0x190). QMI control 0x20 carries a protobuf SscClientRequest (TLV 0x01, u16 length prefix) with report type large (TLV 0x10 = 1);
+// reports come as indications 0x21/0x22 (TLV 0x02 = SscClientResponse). ssc SECONDS RATE [TYPE] looks up TYPE's sensor id (SUID sensor
+// 0xABAB.., msg 512 -> 768), enables its stream (513, SscEnableConfigRequest sample_rate) and reports the samples (1025) once a second.
+// With orient=1 (autorot) it also turns the UI: gravity -> device orientation with hysteresis (rotation lock is SpringBoard's job).
+typedef struct { uint8_t b[1024]; uint32_t n; } PB;
+static void pbByte(PB *p, uint8_t v) { if (p->n < sizeof p->b) p->b[p->n++] = v; }
+static void pbVar(PB *p, uint64_t v) { do { uint8_t c = v & 0x7f; v >>= 7; pbByte(p, c | (v ? 0x80 : 0)); } while (v); }
+static void pbKey(PB *p, unsigned field, unsigned wire) { pbVar(p, (field << 3) | wire); }
+static void pbF32(PB *p, unsigned field, uint32_t v) { pbKey(p, field, 5); for (int i = 0; i < 4; i++) pbByte(p, (v >> (8 * i)) & 0xff); }
+static void pbF64(PB *p, unsigned field, uint64_t v) { pbKey(p, field, 1); for (int i = 0; i < 8; i++) pbByte(p, (v >> (8 * i)) & 0xff); }
+static void pbBytes(PB *p, unsigned field, const void *d, uint32_t n) { pbKey(p, field, 2); pbVar(p, n); for (uint32_t i = 0; i < n; i++) pbByte(p, ((const uint8_t *)d)[i]); }
+static void pbSub(PB *p, unsigned field, const PB *sub) { pbBytes(p, field, sub->b, sub->n); }
+// A protobuf field walker: returns 1 and the next field (wire 0: v; 1/5: v; 2: d/n), 0 at the end or on a malformed buffer.
+typedef struct { const uint8_t *d; uint32_t n, at; } PR;
+static int prVar(PR *r, uint64_t *v) { *v = 0; for (int s = 0; s < 64 && r->at < r->n; s += 7) { uint8_t c = r->d[r->at++]; *v |= (uint64_t)(c & 0x7f) << s; if (!(c & 0x80)) return 1; } return 0; }
+static int prNext(PR *r, unsigned *field, unsigned *wire, uint64_t *v, const uint8_t **d, uint32_t *n) {
+    uint64_t key; if (r->at >= r->n || !prVar(r, &key)) return 0;
+    *field = (unsigned)(key >> 3); *wire = key & 7; *d = NULL; *n = 0;
+    if (*wire == 0) return prVar(r, v);
+    if (*wire == 1 || *wire == 5) { unsigned k = *wire == 1 ? 8 : 4; if (r->at + k > r->n) return 0; *v = 0; for (unsigned i = 0; i < k; i++) *v |= (uint64_t)r->d[r->at + i] << (8 * i); *d = r->d + r->at; r->at += k; return 1; }
+    if (*wire == 2) { uint64_t len; if (!prVar(r, &len) || r->at + len > r->n) return 0; *d = r->d + r->at; *n = (uint32_t)len; r->at += (uint32_t)len; return 1; }
+    return 0;
+}
+static uint16_t gSscTxn = 1;
+static int sscSend(uint64_t low, uint64_t high, uint32_t msgId, const PB *body) {
+    PB uid = {0}, cfg = {0}, req = {0}, all = {0};
+    pbF64(&uid, 1, low); pbF64(&uid, 2, high);
+    pbKey(&cfg, 1, 0); pbVar(&cfg, 1); pbKey(&cfg, 2, 0); pbVar(&cfg, 0);   // processor APSS, suspend mode wakeup
+    if (body) pbBytes(&req, 2, body->b, body->n);
+    pbSub(&all, 1, &uid); pbF32(&all, 2, msgId); pbSub(&all, 3, &cfg); pbSub(&all, 4, &req);
+    uint8_t q[1100]; uint32_t n = 7;
+    q[n++] = 0x01; uint16_t tl = (uint16_t)(2 + all.n); q[n++] = tl & 0xff; q[n++] = tl >> 8; q[n++] = all.n & 0xff; q[n++] = all.n >> 8;
+    memcpy(q + n, all.b, all.n); n += all.n;
+    q[n++] = 0x10; q[n++] = 1; q[n++] = 0; q[n++] = 1;   // report type large
+    const uint16_t txn = gSscTxn++, len = (uint16_t)(n - 7);
+    q[0] = 0; q[1] = txn & 0xff; q[2] = txn >> 8; q[3] = 0x20; q[4] = 0; q[5] = len & 0xff; q[6] = len >> 8;
+    int32_t rc = -9; size_t rl = sizeof rc;
+    if (sysctlbyname("kern.x910_ssc", &rc, &rl, q, n)) return -errno;
+    return rc;
+}
+static NSString *hexOf(const uint8_t *d, uint32_t n, uint32_t cap) {
+    NSMutableString *s = [NSMutableString string]; for (uint32_t i = 0; i < n && i < cap; i++) [s appendFormat:@"%02x", d[i]]; return s;
+}
+static void (*gSampleHook)(const float g[3]);
+static int hidAccelSetup(void);
+static int gHidVerbose;   // gest24: every accelerometer sample (m/s2, SSC frame) also goes here when set
+static int sscRun(unsigned seconds, float rate, NSString *type, int orient) {   // seconds 0: for good (boot autorot, quiet)
+    const uint64_t kSuid = 0xABABABABABABABABull;
+    PB look = {0}; const char *t = type.UTF8String; pbBytes(&look, 1, t, (uint32_t)strlen(t)); pbKey(&look, 2, 0); pbVar(&look, 1);
+    int rc = sscSend(kSuid, kSuid, 512, &look);
+    if (seconds || rc) report(@"ssc lookup %@ -> %d", type, rc);
+    if (rc) return -1;
+    uint64_t sLow = 0, sHigh = 0; int enabled = 0; unsigned samples = 0, msgs = 0, other = 0, lastShown = 0; float g[3] = {0, 0, 0};
+    int cur = 0, cand = 0; unsigned candSince = 0;
+    // gest22: start from the use orientation (etc/x910/orientation, 4) so a tablet lying flat keeps it; change only on clear gravity.
+    void (*setOrientation)(uint8_t) = NULL;
+    if (orient) {
+        gAutorot = 1;
+        NSString *flip = [NSString stringWithContentsOfFile:kAutorotFlipPath encoding:NSUTF8StringEncoding error:nil];
+        gAutorotFlip = flip ? ([flip intValue] & 3) : kAutorotFlipDefault;
+        NSString *turn = [NSString stringWithContentsOfFile:kAutorotTurnPath encoding:NSUTF8StringEncoding error:nil];
+        if (turn) gAutorotTurn = [turn intValue] & 3;
+    }
+    if (orient) { void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW); setOrientation = h ? (void (*)(uint8_t))dlsym(h, "BKSHIDServicesSetDeviceOrientationForAutomation") : NULL; }
+    if (setOrientation) { cur = cand = bootOrientation() ? bootOrientation() : 4; setOrientation((uint8_t)cur); }
+    const uint64_t t0 = mach_absolute_time(); mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    for (;;) {
+        const unsigned ms = (unsigned)((mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000);
+        if (seconds && ms > seconds * 1000) break;
+        if (!seconds && !enabled && ms > 15000) { gAutorot = 0; return -2; }   // no answer to the lookup: the caller retries
+        uint8_t buf[4 + 2048]; size_t bl = sizeof buf;
+        if (sysctlbyname("kern.x910_ssc", buf, &bl, NULL, 0)) { report(@"ssc pop: %s", strerror(errno)); gAutorot = 0; return -3; }
+        uint32_t got; memcpy(&got, buf, 4);
+        if (!got) { usleep(seconds ? 20000 : 60000); if (seconds && ms / 1000 != lastShown && samples) { lastShown = ms / 1000; report(@"ssc %@ t=%u s samples %u g %.2f %.2f %.2f orient %d", type, lastShown, samples, g[0], g[1], g[2], cur); } continue; }
+        msgs++;
+        const uint8_t *m = buf + 4; if (got < 7) continue;
+        const uint8_t kind = m[0]; const uint16_t mid = m[3] | m[4] << 8; const uint32_t tlen = m[5] | m[6] << 8;
+        if (msgs <= 6) report(@"ssc msg type %u id 0x%x len %u: %@", kind, mid, tlen, hexOf(m, got, 48));
+        const uint8_t *data = NULL; uint32_t dn = 0;
+        for (uint32_t at = 7; at + 3 <= got && at + 3 <= 7 + tlen;) {
+            const uint8_t ty = m[at]; const uint32_t l = m[at + 1] | m[at + 2] << 8; at += 3; if (at + l > got) break;
+            if ((mid == 0x21 || mid == 0x22) && ty == 0x02 && l >= 2) { dn = m[at] | m[at + 1] << 8; data = m + at + 2; if (dn > l - 2) dn = l - 2; }
+            if (mid == 0x20 && ty == 0x02 && l >= 4 && (m[at] | m[at + 1])) report(@"ssc response result %u error %u", m[at] | m[at + 1] << 8, m[at + 2] | m[at + 3] << 8);
+            at += l;
+        }
+        if (!data) continue;
+        PR r = {data, dn, 0}; unsigned f, wt; uint64_t v; const uint8_t *d; uint32_t n; uint64_t uLow = 0, uHigh = 0;
+        while (prNext(&r, &f, &wt, &v, &d, &n)) {
+            if (f == 1 && wt == 2) { PR u = {d, n, 0}; unsigned f2, w2; uint64_t v2; const uint8_t *d2; uint32_t n2; while (prNext(&u, &f2, &w2, &v2, &d2, &n2)) { if (f2 == 1) uLow = v2; else if (f2 == 2) uHigh = v2; } }
+            if (f != 2 || wt != 2) continue;
+            PR e = {d, n, 0}; unsigned f2, w2; uint64_t v2; const uint8_t *d2; uint32_t n2; uint32_t emsg = 0; const uint8_t *pd = NULL; uint32_t pn = 0;
+            while (prNext(&e, &f2, &w2, &v2, &d2, &n2)) { if (f2 == 1) emsg = (uint32_t)v2; else if (f2 == 3 && w2 == 2) { pd = d2; pn = n2; } }
+            if (emsg == 768 && pd) {   // SscSuidResponse: the first sensor id of our type
+                PR s2 = {pd, pn, 0}; unsigned f3, w3; uint64_t v3; const uint8_t *d3; uint32_t n3;
+                while (prNext(&s2, &f3, &w3, &v3, &d3, &n3)) if (f3 == 2 && w3 == 2 && !sLow && !sHigh) {
+                    PR u = {d3, n3, 0}; unsigned f4, w4; uint64_t v4; const uint8_t *d4; uint32_t n4;
+                    while (prNext(&u, &f4, &w4, &v4, &d4, &n4)) { if (f4 == 1) sLow = v4; else if (f4 == 2) sHigh = v4; }
+                }
+                report(@"ssc suid %@ low 0x%llx high 0x%llx", type, sLow, sHigh);
+                if ((sLow || sHigh) && !enabled) {
+                    PB en = {0}; uint32_t bits; memcpy(&bits, &rate, 4); pbF32(&en, 1, bits);
+                    rc = sscSend(sLow, sHigh, 513, &en); enabled = 1; report(@"ssc enable %.1f Hz -> %d", rate, rc);
+                }
+            } else if (emsg == 1025 && pd && uLow == sLow && uHigh == sHigh) {
+                PR s2 = {pd, pn, 0}; unsigned f3, w3; uint64_t v3; const uint8_t *d3; uint32_t n3; unsigned k = 0;
+                while (prNext(&s2, &f3, &w3, &v3, &d3, &n3)) if (f3 == 1) {
+                    if (w3 == 5 && k < 3) { uint32_t b = (uint32_t)v3; memcpy(&g[k++], &b, 4); }
+                    else if (w3 == 2) for (uint32_t i = 0; i + 4 <= n3 && k < 3; i += 4) memcpy(&g[k++], d3 + i, 4);
+                }
+                samples++;
+                if (gSampleHook) gSampleHook(g);
+                if (setOrientation) {   // Linux mount matrix 0,1,0;-1,0,0;0,0,1: device x = sensor y, device y = -sensor x
+                    // gest22: iio-sensor-proxy's reading of that frame (Ubuntu on this tablet): y < 0 normal, y > 0 bottom up, x > 0 right
+                    // edge up (= UIKit landscape left, 3), x < 0 left edge up (landscape right, 4). Only clear tilts count (|dz| < 7 m/s2).
+                    const float dx = g[1], dy = -g[0], dz = g[2];
+                    int raw = 0;
+                    if (fabsf(dz) < 7.0f) {
+                        if (fabsf(dy) > fabsf(dx) * 1.4f && fabsf(dy) > 4.0f) raw = ((dy > 0) ^ ((gAutorotFlip >> 1) & 1)) ? 2 : 1;  // portrait
+                        else if (fabsf(dx) > fabsf(dy) * 1.4f && fabsf(dx) > 4.0f) raw = ((dx > 0) ^ (gAutorotFlip & 1)) ? 3 : 4;  // landscape
+                    }
+                    const int want = raw ? autorotTurned(raw) : cur;   // gest28: the 90-degree correction
+                    if (want != cand) { cand = want; candSince = ms; }
+                    if (cand && cand != cur && ms - candSince > 400) { cur = cand; setOrientation((uint8_t)cur); report(@"ssc orient -> %d (g %.2f %.2f %.2f)", cur, g[0], g[1], g[2]); }
+                }
+            } else if (other++ < 6) report(@"ssc event msg %u (%u B) from 0x%llx", emsg, pn, uLow);
+        }
+    }
+    if (enabled) report(@"ssc disable -> %d", sscSend(sLow, sHigh, 10, NULL));
+    gAutorot = 0;
+    report(@"ssc end %@: %u messages, %u samples, last g %.2f %.2f %.2f orient %d", type, msgs, samples, g[0], g[1], g[2], cur);
+    return 0;
+}
+// gest19 (rot R4): with etc/x910/autorot the helper starts the sensors itself at boot: waits for kern.x910_ssc (kernel r72, registered once
+// the sensors domain is attached), starts /usr/libexec/hexagonrpcd (log Logs/x910-rpcd.log) and keeps `autorot` running for good,
+// retrying while the sensors' service is not up and restarting the file server if it exits.
+static void autorotBoot(void) {
+    int mib[8]; size_t n = 8; unsigned waited = 0;
+    while (sysctlnametomib("kern.x910_ssc", mib, &n) && waited < 1800) { sleep(5); waited += 5; n = 8; }
+    if (waited >= 1800) { report(@"autorot boot: no kern.x910_ssc after %u s", waited); return; }
+    report(@"autorot boot: kern.x910_ssc after %u s", waited);
+    if ([[NSFileManager defaultManager] fileExistsAtPath:@"/private/var/ngpu/etc/x910/hidaccel"]) {   // gest26: CoreMotion's accelerometer
+        gHidVerbose = 0;
+        report(@"autorot boot: HID accelerometer service %d", hidAccelSetup());
+    }
+    pid_t rpcd = 0; unsigned tries = 0;
+    for (;;) {
+        if (!rpcd || kill(rpcd, 0)) {
+            // gest22: a fresh log each boot (the file server logs every file the DSP opens, ~1 MB a boot)
+            int fd = open("/private/var/mobile/Library/Logs/x910-rpcd.log", O_WRONLY | O_CREAT | (rpcd ? O_APPEND : O_TRUNC), 0644);
+            posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+            if (fd >= 0) { posix_spawn_file_actions_adddup2(&fa, fd, 1); posix_spawn_file_actions_adddup2(&fa, fd, 2); }
+            char *argv[] = {"/usr/libexec/hexagonrpcd", "-f", "/dev/null", "-d", "adsp", "-s", "-R", "/private/var/ngpu/hexfs", NULL};
+            int rc = posix_spawn(&rpcd, argv[0], &fa, NULL, argv, environ);
+            if (fd >= 0) close(fd);
+            posix_spawn_file_actions_destroy(&fa);
+            report(@"autorot boot: hexagonrpcd pid %d rc %d", rpcd, rc);
+            if (rc) rpcd = 0;
+        }
+        const int r = sscRun(0, 10.0f, @"accel", 1);
+        if (++tries <= 3 || tries % 60 == 0) report(@"autorot boot: run %u ended %d", tries, r);
+        sleep(r == -1 ? 1 : 2);   // gest29: the sensors service usually appears within seconds of the file server
+    }
+}
+// gest24 (native rotation path, prototype): a user-space HID virtual service in backboardd's event system that looks like an iPad's
+// accelerometer (PrimaryUsagePage 0xff00, PrimaryUsage 3) and carries the SSC samples as accelerometer events in G (Apple's frame:
+// face up z = -1). locationd finds its sensors through IOHIDEventSystemClient matching (its imports), so CoreMotion (and from it the
+// device orientation and apps' CMMotionManager) may read it. `--hidaccel SECONDS` runs it in a child; each property locationd asks for
+// or sets is logged. `--cmaccel SECONDS` reads CMMotionManager's accelerometer in another child to see whether the chain reaches it.
+typedef void (*VSNotify)(void *target, void *refcon, void *svc, uint32_t type, CFDictionaryRef prop);
+typedef Boolean (*VSSetProp)(void *target, void *refcon, void *svc, CFStringRef key, CFTypeRef val);
+typedef CFTypeRef (*VSCopyProp)(void *target, void *refcon, void *svc, CFStringRef key);
+typedef void *(*VSCopyEvent)(void *target, void *refcon, void *svc, uint32_t type, void *matching, uint32_t options);
+typedef int (*VSSetOutput)(void *target, void *refcon, void *svc, void *event);
+typedef struct { VSNotify notify; VSSetProp setProperty; VSCopyProp copyProperty; VSCopyEvent copyEvent; VSSetOutput setOutputEvent; } VSCallbacks;
+static void *gVsvc;
+static Boolean (*pVsDispatch)(void *svc, void *event);
+static void *(*pAccelEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+static unsigned gHidSent, gHidAsked;
+static int gHidVerbose = 1;
+static void vsNotify(void *t, void *r, void *svc, uint32_t type, CFDictionaryRef prop) { printf("vs notify %u %s\n", type, prop ? [[(__bridge NSDictionary *)prop description] UTF8String] : "-"); }
+static Boolean vsSetProp(void *t, void *r, void *svc, CFStringRef key, CFTypeRef val) { printf("vs set %s = %s\n", [(__bridge NSString *)key UTF8String], val ? [[(__bridge id)val description] UTF8String] : "-"); return true; }
+static CFTypeRef vsCopyProp(void *t, void *r, void *svc, CFStringRef key) {
+    NSString *k = (__bridge NSString *)key; id v = nil;
+    if ([k isEqualToString:@"PrimaryUsagePage"]) v = @0xff00;
+    else if ([k isEqualToString:@"PrimaryUsage"]) v = @3;
+    else if ([k isEqualToString:@"DeviceUsagePairs"]) v = @[@{@"DeviceUsagePage": @0xff00, @"DeviceUsage": @3}];
+    else if ([k isEqualToString:@"Built-In"]) v = @YES;
+    else if ([k isEqualToString:@"Transport"]) v = @"SPU";
+    else if ([k isEqualToString:@"Product"]) v = @"X910 accelerometer";
+    else if ([k isEqualToString:@"PhysicalDeviceUniqueID"]) v = @"org.unixnu.x910.accel";
+    else if ([k isEqualToString:@"SupportsAccelEvents"] || [k isEqualToString:@"Accel"]) v = @YES;
+    if (gHidAsked++ < 200) printf("vs copy %s -> %s\n", k.UTF8String, v ? [[v description] UTF8String] : "(none)");
+    return v ? CFBridgingRetain(v) : NULL;
+}
+static void *vsCopyEvent(void *t, void *r, void *svc, uint32_t type, void *matching, uint32_t options) { printf("vs copyEvent type %u\n", type); return NULL; }
+static int vsSetOutput(void *t, void *r, void *svc, void *event) { return 0; }
+static void hidHook(const float g[3]) {
+    if (!gVsvc || !pVsDispatch || !pAccelEvent) return;
+    // the SSC frame through the Linux mount matrix (portrait-native frame), then Apple's sign (gravity reads -1 G on the down axis)
+    const double ax = -g[1] / 9.80665, ay = g[0] / 9.80665, az = -g[2] / 9.80665;
+    void *ev = pAccelEvent(kCFAllocatorDefault, mach_absolute_time(), ax, ay, az, 0);
+    if (!ev) return;
+    const Boolean ok = pVsDispatch(gVsvc, ev);
+    CFRelease(ev);
+    if (gHidSent++ < 3 || (gHidVerbose && gHidSent % 100 == 1)) printf("vs dispatch #%u ok %d g %.3f %.3f %.3f\n", gHidSent, ok, ax, ay, az);
+}
+static int hidAccelSetup(void) {
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    void *(*clientCreate)(CFAllocatorRef, int, CFDictionaryRef) = dlsym(iokit, "IOHIDEventSystemClientCreateWithType");
+    void (*setQueue)(void *, dispatch_queue_t) = dlsym(iokit, "IOHIDEventSystemClientSetDispatchQueue");
+    void (*activate)(void *) = dlsym(iokit, "IOHIDEventSystemClientActivate");
+    void *(*vsCreate)(void *, void *, VSCallbacks, void *, void *) = dlsym(iokit, "IOHIDVirtualServiceClientCreate");
+    pVsDispatch = dlsym(iokit, "IOHIDVirtualServiceClientDispatchEvent");
+    pAccelEvent = dlsym(iokit, "IOHIDEventCreateAccelerometerEvent");
+    printf("hidaccel symbols client %p queue %p activate %p vs %p dispatch %p accel %p\n", clientCreate, setQueue, activate, vsCreate, pVsDispatch, pAccelEvent);
+    if (!clientCreate || !vsCreate || !pVsDispatch || !pAccelEvent) return 2;
+    void *client = clientCreate(kCFAllocatorDefault, 4, NULL);   // simple client
+    printf("hidaccel client %p\n", client);
+    if (!client) return 3;
+    dispatch_queue_t q = dispatch_queue_create("x910.hidaccel", DISPATCH_QUEUE_SERIAL);
+    if (setQueue) setQueue(client, q);
+    if (activate) activate(client);
+    VSCallbacks cb = {vsNotify, vsSetProp, vsCopyProp, vsCopyEvent, vsSetOutput};
+    gVsvc = vsCreate(client, NULL, cb, NULL, NULL);
+    printf("hidaccel virtual service %p\n", gVsvc);
+    if (!gVsvc) return 4;
+    gSampleHook = hidHook;
+    return 0;
+}
+static int hidAccelChild(unsigned seconds) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    const int rc = hidAccelSetup();
+    if (rc) return rc;
+    sscRun(seconds, 25.0f, @"accel", 0);
+    printf("hidaccel end: %u events dispatched, %u property questions\n", gHidSent, gHidAsked);
+    return 0;
+}
+// gest26 (owner 2026-11-10: "lo que tengas que hacer para que funcione"): locationd back. sheng-lite disabled it during bring-up and
+// launchd keeps that in its own /private/var/db/com.apple.xpc.launchd/disabled.plist on Data (the kernel's policy writer runs before Data is
+// mounted, so it can no longer undo it). With etc/x910/enable-locationd the helper removes the label from that file at each boot; launchd
+// reads it at its next start, so locationd runs from the following boot (CoreMotion, location).
+static void enableLaunchdJob(NSString *label) {
+    NSString *path = @"/private/var/db/com.apple.xpc.launchd/disabled.plist";
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    NSMutableDictionary *m = d ? [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListMutableContainers format:NULL error:nil] : nil;
+    if (![m isKindOfClass:[NSMutableDictionary class]]) { report(@"enablejob %@: %@ unreadable", label, path); return; }
+    struct stat st0 = {0}; stat(path.fileSystemRepresentation, &st0);
+    if (!m[label]) {
+        // gest27: keep launchd from writing it back (it rewrote the file from its own state after gest26's edit, chg1 -> chg2)
+        if (!(st0.st_flags & UF_IMMUTABLE)) chflags(path.fileSystemRepresentation, st0.st_flags | UF_IMMUTABLE);
+        report(@"enablejob %@: not disabled (%lu entries, flags 0x%x)", label, (unsigned long)m.count, st0.st_flags);
+        return;
+    }
+    [m removeObjectForKey:label];
+    if (st0.st_flags & UF_IMMUTABLE) chflags(path.fileSystemRepresentation, st0.st_flags & ~UF_IMMUTABLE);
+    NSData *out = [NSPropertyListSerialization dataWithPropertyList:m format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+    NSString *tmp = [path stringByAppendingString:@".x910"];
+    if (!out || ![out writeToFile:tmp atomically:NO]) { report(@"enablejob %@: write failed", label); return; }
+    chown(tmp.fileSystemRepresentation, 0, 0); chmod(tmp.fileSystemRepresentation, 0644);
+    if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation)) { report(@"enablejob %@: rename errno %d", label, errno); return; }
+    const int fl = chflags(path.fileSystemRepresentation, UF_IMMUTABLE) ? errno : 0;   // gest27: launchd may not write its old state back
+    report(@"enablejob %@: removed from %@ (%lu entries left; locked %d; effective at the next boot)", label, path, (unsigned long)m.count, fl);
+}
+// gest30 (Apple services baseline, 2026-11-10): read-only probes of the native auth / keychain / FairPlay stack. Nothing here prints a
+// secret: keychain probes store a fixed public test value, MobileGestalt identifiers are reported by length only.
+#import <Security/Security.h>
+static void disableLaunchdJob(NSString *label) {
+    NSString *path = @"/private/var/db/com.apple.xpc.launchd/disabled.plist";
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    NSMutableDictionary *m = d ? [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListMutableContainers format:NULL error:nil] : nil;
+    if (![m isKindOfClass:[NSMutableDictionary class]]) { report(@"disablejob %@: %@ unreadable", label, path); return; }
+    if ([m[label] boolValue]) { report(@"disablejob %@: already disabled", label); return; }
+    m[label] = @YES;
+    struct stat st0 = {0}; stat(path.fileSystemRepresentation, &st0);
+    if (st0.st_flags & UF_IMMUTABLE) chflags(path.fileSystemRepresentation, st0.st_flags & ~UF_IMMUTABLE);
+    NSData *out = [NSPropertyListSerialization dataWithPropertyList:m format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+    NSString *tmp = [path stringByAppendingString:@".x910"];
+    if (!out || ![out writeToFile:tmp atomically:NO]) { report(@"disablejob %@: write failed", label); return; }
+    chown(tmp.fileSystemRepresentation, 0, 0); chmod(tmp.fileSystemRepresentation, 0644);
+    if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation)) { report(@"disablejob %@: rename errno %d", label, errno); return; }
+    const int fl = chflags(path.fileSystemRepresentation, UF_IMMUTABLE) ? errno : 0;
+    report(@"disablejob %@: added (%lu entries; locked %d; effective at the next boot)", label, (unsigned long)m.count, fl);
+}
+static void listJobs(NSString *sub) {
+    NSData *d = [NSData dataWithContentsOfFile:@"/private/var/db/com.apple.xpc.launchd/disabled.plist"];
+    NSDictionary *m = d ? [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:nil] : nil;
+    NSMutableArray *hit = [NSMutableArray array];
+    for (NSString *k in [m.allKeys sortedArrayUsingSelector:@selector(compare:)])
+        if (!sub.length || [k rangeOfString:sub options:NSCaseInsensitiveSearch].location != NSNotFound) [hit addObject:[NSString stringWithFormat:@"%@=%@", k, m[k]]];
+    report(@"jobs %@: %lu entries, %lu match: %@", sub, (unsigned long)m.count, (unsigned long)hit.count, [hit componentsJoinedByString:@" "]);
+}
+static void ioClass(NSString *name) {
+    io_iterator_t it = 0;
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(name.UTF8String), &it);
+    if (kr) { report(@"ioclass %@: kr 0x%x", name, kr); return; }
+    NSMutableArray *found = [NSMutableArray array]; io_service_t s;
+    while ((s = IOIteratorNext(it))) {
+        io_name_t cls = {0}; IOObjectGetClass(s, cls);
+        CFTypeRef uc = IORegistryEntryCreateCFProperty(s, CFSTR("IOUserClientClass"), kCFAllocatorDefault, 0);
+        CFTypeRef busy = IORegistryEntryCreateCFProperty(s, CFSTR("IOMatchedPersonality"), kCFAllocatorDefault, 0);
+        uint32_t state = 0; IOServiceGetBusyState(s, &state);
+        [found addObject:[NSString stringWithFormat:@"%s(uc=%@ busy=%u pers=%d)", cls, uc ? (__bridge id)uc : @"-", state, busy != NULL]];
+        if (uc) CFRelease(uc); if (busy) CFRelease(busy);
+        IOObjectRelease(s);
+    }
+    IOObjectRelease(it);
+    report(@"ioclass %@: %lu %@", name, (unsigned long)found.count, [found componentsJoinedByString:@" "]);
+}
+static void ioOpen(NSString *name, uint32_t type) {
+    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name.UTF8String));
+    if (!s) { report(@"ioopen %@: no service", name); return; }
+    io_connect_t c = 0; kern_return_t kr = IOServiceOpen(s, mach_task_self(), type, &c);
+    report(@"ioopen %@ type %u: kr 0x%x", name, type, kr);
+    if (!kr) IOServiceClose(c);
+    IOObjectRelease(s);
+}
+// kctest write|read: one generic password per accessibility class with a fixed public value ("x910-kctest-<class>"), so a later boot can
+// check that the items persisted and still decrypt (software wrap key from the ADT identity, AppleKeyStoreState 5454637).
+static void kcTest(NSString *mode) {
+    NSDictionary *classes = @{@"ak": (__bridge id)kSecAttrAccessibleAfterFirstUnlock, @"aku": (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                              @"ck": (__bridge id)kSecAttrAccessibleWhenUnlocked, @"cku": (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                              @"akpu": (__bridge id)kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly};
+    NSMutableArray *res = [NSMutableArray array];
+    for (NSString *k in [classes.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSData *val = [[NSString stringWithFormat:@"x910-kctest-%@", k] dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *q = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword, (__bridge id)kSecAttrService: @"org.unixnu.x910.kctest",
+                            (__bridge id)kSecAttrAccount: k, (__bridge id)kSecAttrAccessGroup: @"org.unixnu.x910.helper"};
+        OSStatus del = 0, add = 0;
+        if ([mode isEqualToString:@"write"]) {
+            del = SecItemDelete((__bridge CFDictionaryRef)q);
+            NSMutableDictionary *a = [q mutableCopy]; a[(__bridge id)kSecValueData] = val; a[(__bridge id)kSecAttrAccessible] = classes[k];
+            add = SecItemAdd((__bridge CFDictionaryRef)a, NULL);
+        }
+        NSMutableDictionary *r = [q mutableCopy]; r[(__bridge id)kSecReturnData] = @YES; r[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+        CFTypeRef out = NULL; OSStatus get = SecItemCopyMatching((__bridge CFDictionaryRef)r, &out);
+        BOOL same = out && [(__bridge NSData *)out isEqualToData:val];
+        if (out) CFRelease(out);
+        [res addObject:[NSString stringWithFormat:@"%@:del %d add %d get %d %@", k, (int)del, (int)add, (int)get, same ? @"match" : @"-"]];
+    }
+    report(@"kctest %@: %@", mode, [res componentsJoinedByString:@" | "]);
+}
+static void mgProbe(NSArray<NSString *> *keys) {
+    void *h = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+    CFTypeRef (*copy)(CFStringRef, CFDictionaryRef) = h ? (CFTypeRef (*)(CFStringRef, CFDictionaryRef))dlsym(h, "MGCopyAnswer") : NULL;
+    if (!copy) { report(@"mg: no MGCopyAnswer"); return; }
+    NSSet *idKeys = [NSSet setWithArray:@[@"UniqueDeviceID", @"SerialNumber", @"MLBSerialNumber", @"UniqueChipID", @"DieId", @"WifiAddress", @"BluetoothAddress", @"EthernetMacAddress", @"InverseDeviceID"]];
+    NSMutableArray *res = [NSMutableArray array];
+    for (NSString *k in keys) {
+        CFTypeRef v = copy((__bridge CFStringRef)k, NULL);
+        id o = (__bridge id)v; NSString *s;
+        if (!o) s = @"nil";
+        else if ([idKeys containsObject:k]) s = [NSString stringWithFormat:@"<%@ len %lu>", [o class], (unsigned long)([o respondsToSelector:@selector(length)] ? [o length] : 0)];
+        else s = [[o description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        if (s.length > 160) s = [s substringToIndex:160];
+        [res addObject:[NSString stringWithFormat:@"%@=%@", k, s]];
+        if (v) CFRelease(v);
+    }
+    report(@"mg %@", [res componentsJoinedByString:@" | "]);
+}
+// https URL: an anonymous GET (no cookies, no credentials, no device headers) to check DNS, TLS trust (trustd) and reachability.
+static void httpsProbe(NSString *url) {
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 20; cfg.HTTPShouldSetCookies = NO; cfg.URLCache = nil;
+    NSURLSession *s = [NSURLSession sessionWithConfiguration:cfg];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSString *line = @"timeout";
+    [[s dataTaskWithURL:[NSURL URLWithString:url] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSHTTPURLResponse *h = (NSHTTPURLResponse *)r;
+        if (e) line = [NSString stringWithFormat:@"error %@ %ld %@", e.domain, (long)e.code, e.localizedDescription];
+        else line = [NSString stringWithFormat:@"HTTP %ld, %lu bytes, type %@, storefront %@", (long)h.statusCode, (unsigned long)d.length,
+                     h.allHeaderFields[@"Content-Type"] ?: @"-", h.allHeaderFields[@"x-set-apple-store-front"] ?: @"-"];
+        dispatch_semaphore_signal(done);
+    }] resume];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+    [s invalidateAndCancel];
+    report(@"https %@: %@", url, line);
+}
+// bgdl1 (2026-11-11): bgdl URL [seconds] [default]: a download task in a background NSURLSession (nsurlsessiond does the transfer), as apps
+// that download large files do; with `default`, the same in an in-process session. Reports the delegate's calls.
+@interface X910BgDl : NSObject <NSURLSessionDownloadDelegate>
+@property dispatch_semaphore_t done; @property int64_t last; @property int calls;
+@end
+@implementation X910BgDl
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didWriteData:(int64_t)b totalBytesWritten:(int64_t)w totalBytesExpectedToWrite:(int64_t)e {
+    self.calls++; if (self.calls <= 3 || w - self.last >= (4 << 20)) { self.last = w; report(@"bgdl progress %lld of %lld (call %d)", w, e, self.calls); }
+}
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didFinishDownloadingToURL:(NSURL *)u {
+    NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:u.path error:nil];
+    report(@"bgdl finished file %@ size %@ status %ld", u.path, a[NSFileSize], (long)[(NSHTTPURLResponse *)t.response statusCode]);
+}
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
+    report(@"bgdl complete error %@ %ld %@ (received %lld, calls %d)", e.domain ?: @"none", (long)e.code, e.localizedDescription ?: @"", t.countOfBytesReceived, self.calls);
+    dispatch_semaphore_signal(self.done);
+}
+- (void)URLSession:(NSURLSession *)s didBecomeInvalidWithError:(NSError *)e { report(@"bgdl session invalid %@ %ld %@", e.domain, (long)e.code, e.localizedDescription); dispatch_semaphore_signal(self.done); }
+@end
+static void bgDownload(NSString *url, int seconds, bool inProcess) {
+    X910BgDl *d = [X910BgDl new]; d.done = dispatch_semaphore_create(0);
+    NSString *ident = [NSString stringWithFormat:@"org.unixnu.x910.helper.bgdl.%d.%u", getpid(), arc4random()];
+    NSURLSessionConfiguration *cfg = inProcess ? [NSURLSessionConfiguration defaultSessionConfiguration]
+                                               : [NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:ident];
+    cfg.URLCache = nil;
+    NSURLSession *s = [NSURLSession sessionWithConfiguration:cfg delegate:d delegateQueue:nil];
+    NSURLSessionDownloadTask *t = [s downloadTaskWithURL:[NSURL URLWithString:url]];
+    report(@"bgdl start %@ %@ task %@", inProcess ? @"default" : ident, url, t);
+    [t resume];
+    for (int i = 0; i < seconds; i += 5) {
+        if (!dispatch_semaphore_wait(d.done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) { [s finishTasksAndInvalidate]; return; }
+        report(@"bgdl at %d s: state %ld received %lld expected %lld calls %d error %@", i + 5, (long)t.state, t.countOfBytesReceived, t.countOfBytesExpectedToReceive, d.calls, t.error);
+    }
+    report(@"bgdl timed out"); [s invalidateAndCancel];
+}
+// ipadn9: logstore SECONDS NAMES [MAX] [TEXT]: the last SECONDS of the unified log for the processes named (comma list, exact names), through
+// OSLogStore (the public API; entitlement com.apple.logging.local-store). TEXT keeps only messages containing it.
+static void logStore(int seconds, NSString *names, int most, NSString *needle) {
+    dlopen("/System/Library/Frameworks/OSLog.framework/OSLog", RTLD_NOW);
+    Class cls = NSClassFromString(@"OSLogStore");
+    NSError *e = nil;
+    id store = ((id (*)(id, SEL, NSError **))objc_msgSend)(cls, NSSelectorFromString(@"localStoreAndReturnError:"), &e);
+    if (!store) { report(@"logstore: no store (%@ %ld %@)", e.domain, (long)e.code, e.localizedDescription); return; }
+    id pos = ((id (*)(id, SEL, NSTimeInterval))objc_msgSend)(store, NSSelectorFromString(@"positionWithTimeIntervalSinceEnd:"), -(NSTimeInterval)seconds);
+    NSPredicate *p = [NSPredicate predicateWithFormat:@"process IN %@", [names componentsSeparatedByString:@","]];
+    id en = ((id (*)(id, SEL, NSUInteger, id, id, NSError **))objc_msgSend)(store, NSSelectorFromString(@"entriesEnumeratorWithOptions:position:predicate:error:"), 0, pos, p, &e);
+    if (!en) { report(@"logstore: no enumerator (%@ %ld %@)", e.domain, (long)e.code, e.localizedDescription); return; }
+    int n = 0, all = 0; NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"HH:mm:ss.SSS";
+    for (id entry in (id<NSFastEnumeration>)en) {
+        all++;
+        NSString *m = [entry respondsToSelector:@selector(composedMessage)] ? [entry performSelector:@selector(composedMessage)] : nil;
+        if (!m.length || (needle && ![m localizedCaseInsensitiveContainsString:needle])) continue;
+        if (n >= most) continue;
+        n++;
+        NSString *proc = [entry respondsToSelector:@selector(process)] ? [entry performSelector:@selector(process)] : @"-";
+        NSString *cat = [entry respondsToSelector:@selector(category)] ? [entry performSelector:@selector(category)] : @"-";
+        if (m.length > 420) m = [m substringToIndex:420];
+        report(@"L %@ %@ [%@] %@", [f stringFromDate:[entry performSelector:@selector(date)]], proc, cat, [m stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
+    }
+    report(@"logstore %d s %@: %d entries, %d lines", seconds, names, all, n);
+}
+// gest31: objcls FRAMEWORK SUBSTR lists the classes (and their instance methods) of a loaded framework; anisette [provision] asks akd for
+// anisette data the way AuthKit clients do (AKAnisetteProvisioningController). Only lengths and error codes are reported, never values.
+#import <objc/runtime.h>
+static void objcClasses(NSString *fw, NSString *sub) {
+    NSString *path = [NSString stringWithFormat:@"/System/Library/PrivateFrameworks/%@.framework/%@", fw, fw];
+    if (!dlopen(path.UTF8String, RTLD_NOW)) path = [NSString stringWithFormat:@"/System/Library/Frameworks/%@.framework/%@", fw, fw];
+    dlopen(path.UTF8String, RTLD_NOW);
+    unsigned n = 0; const char **names = objc_copyClassNamesForImage(path.UTF8String, &n);
+    NSMutableString *out = [NSMutableString string];
+    for (unsigned i = 0; i < n; i++) {
+        if (![@(names[i]) localizedCaseInsensitiveContainsString:sub]) continue;
+        [out appendFormat:@"[%s:", names[i]];
+        unsigned m = 0; Method *ms = class_copyMethodList(objc_getClass(names[i]), &m);
+        for (unsigned k = 0; k < m; k++) [out appendFormat:@" %s", sel_getName(method_getName(ms[k]))];
+        free(ms); [out appendString:@"] "];
+    }
+    free(names);
+    report(@"objcls %@ %@ (%u classes): %@", fw, sub, n, out.length > 3400 ? [out substringToIndex:3400] : out);
+}
+static void anisetteProbe(BOOL provision) {
+    dlopen("/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit", RTLD_NOW);
+    Class C = NSClassFromString(@"AKAnisetteProvisioningController");
+    if (!C) { report(@"anisette: no AKAnisetteProvisioningController"); return; }
+    id c = [[C alloc] init];
+    SEL sel = provision ? NSSelectorFromString(@"provisionWithCompletion:") : NSSelectorFromString(@"anisetteDataWithCompletion:");
+    if (![c respondsToSelector:sel]) { report(@"anisette: %@ does not respond to %@", C, NSStringFromSelector(sel)); return; }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSString *line = @"timeout 60 s";
+    void (^cb)(id, NSError *) = ^(id data, NSError *e) {
+        if (provision) line = [NSString stringWithFormat:@"provision ok=%@ error %@ %ld %@", data, e.domain ?: @"-", (long)e.code, e.localizedDescription ?: @""];
+        else {
+            NSUInteger mid = 0, otp = 0; id rinfo = nil;
+            @try { mid = [[data valueForKey:@"machineID"] length]; otp = [[data valueForKey:@"oneTimePassword"] length]; rinfo = [data valueForKey:@"routingInfo"]; } @catch (id x) {}
+            line = [NSString stringWithFormat:@"data %@ (MID len %lu, OTP len %lu, routing %@) error %@ %ld %@", data ? NSStringFromClass([data class]) : @"nil",
+                    (unsigned long)mid, (unsigned long)otp, rinfo ? @"set" : @"-", e.domain ?: @"-", (long)e.code, e.localizedDescription ?: @""];
+        }
+        dispatch_semaphore_signal(done);
+    };
+    if (provision) ((void (*)(id, SEL, void (^)(BOOL, NSError *)))objc_msgSend)(c, sel, ^(BOOL ok, NSError *e) { cb(@(ok), e); });
+    else ((void (*)(id, SEL, id))objc_msgSend)(c, sel, cb);
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+    report(@"anisette %@: %@", provision ? @"provision" : @"fetch", line);
+}
+static int cmAccelChild(unsigned seconds) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    dlopen("/System/Library/Frameworks/CoreMotion.framework/CoreMotion", RTLD_NOW);
+    Class MM = NSClassFromString(@"CMMotionManager");
+    if (!MM) { printf("cmaccel: no CMMotionManager\n"); return 2; }
+    id mm = [[MM alloc] init];
+    BOOL avail = ((BOOL (*)(id, SEL))objc_msgSend)(mm, sel_registerName("isAccelerometerAvailable"));
+    printf("cmaccel available %d\n", avail);
+    ((void (*)(id, SEL, double))objc_msgSend)(mm, sel_registerName("setAccelerometerUpdateInterval:"), 0.1);
+    ((void (*)(id, SEL))objc_msgSend)(mm, sel_registerName("startAccelerometerUpdates"));
+    for (unsigned i = 0; i < seconds * 2; i++) {
+        usleep(500000);
+        id data = ((id (*)(id, SEL))objc_msgSend)(mm, sel_registerName("accelerometerData"));
+        if (data && i % 2 == 1) {
+            typedef struct { double x, y, z; } X910Accel;
+            X910Accel a = ((X910Accel (*)(id, SEL))objc_msgSend)(data, sel_registerName("acceleration"));
+            printf("cmaccel t=%.1f x %.3f y %.3f z %.3f\n", (i + 1) / 2.0, a.x, a.y, a.z);
+        } else if (!data && i % 4 == 3) printf("cmaccel t=%.1f no data\n", (i + 1) / 2.0);
+    }
+    ((void (*)(id, SEL))objc_msgSend)(mm, sel_registerName("stopAccelerometerUpdates"));
+    return 0;
+}
+// gest25: lsdir DIR SUBSTR lists the files of DIR (one level) whose name contains SUBSTR, newest first: "name size mtime" (at most 20).
+static void lsDir(NSString *dir, NSString *sub) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSString *n in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+        if (sub.length && [n rangeOfString:sub].location == NSNotFound) continue;
+        NSDictionary *a = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:n] error:nil];
+        [rows addObject:@{@"n": n, @"s": a[NSFileSize] ?: @0, @"t": a[NSFileModificationDate] ?: [NSDate distantPast]}];
+    }
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [y[@"t"] compare:x[@"t"]]; }];
+    NSMutableString *out = [NSMutableString stringWithFormat:@"lsdir %@ %@: %lu", dir, sub, (unsigned long)rows.count];
+    for (NSUInteger i = 0; i < rows.count && i < 20; i++) [out appendFormat:@" | %@ %@ %.0f", rows[i][@"n"], rows[i][@"s"], [rows[i][@"t"] timeIntervalSince1970]];
+    report(@"%@", out);
+}
+
+// iris2 (2026-11-11): "irisdec PATH [MAX] [DUMP]" = one H.264 stream through the kernel's video decoder (IOService X910VideoDecoder,
+// package/X910Iris.cpp). PATH is an X9AU file (rounds/video/make_x9au.py: "X9AU", codec, width, height, then per access unit
+// u32 bytes, u64 timestamp, Annex B bytes). Every access unit is queued, pictures are taken as they come (their buffer goes straight
+// back), then a drain. Picture DUMP (0-based, -1 none) is written as visible NV12 to Library/Logs/iris-frame.nv12. Runs as a child.
+struct X910IrisFrame { uint32_t status, index, generation, offset, dataSize, width, height, stride, scanlines, cropLeft, cropTop, picture, flags, regionBytes, failure, reserved; uint64_t pts; };
+// iris3: a diary that survives a freeze: every step appended to Library/Logs/irisdec.log and synced at once, with the driver's
+// counters (selector 6: [4] access units queued, [5] pictures, [6] settings changes, [7]/[8] errors, [9] window bytes, [10] failures).
+static void irisNote(io_connect_t c, const char *format, ...) __attribute__((format(printf, 2, 3)));
+static void irisNote(io_connect_t c, const char *format, ...) {
+    static int fd = -1;
+    if (fd < 0) fd = open("/private/var/mobile/Library/Logs/irisdec.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    char line[320]; va_list args; va_start(args, format);
+    int n = snprintf(line, sizeof line, "%.3f ", CFAbsoluteTimeGetCurrent());
+    n += vsnprintf(line + n, sizeof line - (size_t)n, format, args);
+    va_end(args);
+    uint32_t st[16] = {0}; size_t bytes = sizeof st;
+    if (c && !IOConnectCallStructMethod(c, 6, NULL, 0, st, &bytes))
+        n += snprintf(line + n, sizeof line - (size_t)n, " | q %u pic %u chg %u err %u/%x win %uK fail %u irq %u", st[4], st[5], st[6], st[7], st[8], st[9] >> 10, st[10], st[1]);
+    if (n > (int)sizeof line - 2) n = sizeof line - 2;
+    line[n++] = '\n';
+    if (fd >= 0) { (void)write(fd, line, (size_t)n); fsync(fd); }
+}
+// vid1: "irismon SECONDS" = a thread that appends the decode service's counters to the diary whenever they change (100 ms steps,
+// synced), so a freeze during Safari playback shows how far the VideoToolbox plug-in's session got.
+static void irisMonitor(int seconds) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("X910VideoDecoder"));
+        io_connect_t c = 0;
+        if (!service || IOServiceOpen(service, mach_task_self(), 0, &c)) { irisNote(0, "MON no service"); return; }
+        irisNote(c, "MON start %d s", seconds);
+        uint32_t last[16] = {0};
+        for (int i = 0; i < seconds * 10; i++) {
+            uint32_t st[16] = {0}; size_t bytes = sizeof st;
+            if (!IOConnectCallStructMethod(c, 6, NULL, 0, st, &bytes) && (st[2] != last[2] || st[3] != last[3] || st[4] != last[4] || st[5] / 30 != last[5] / 30 || st[6] != last[6] || st[7] != last[7] || st[10] != last[10])) {
+                irisNote(0, "MON opened %u closed %u q %u pic %u chg %u err %u/%x win %uK fail %u drop %u", st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9] >> 10, st[10], st[11]);
+                memcpy(last, st, sizeof last);
+            }
+            usleep(100000);
+        }
+        irisNote(c, "MON end");
+        IOServiceClose(c);
+    });
+}
+static int irisDecChild(const char *path, int maxUnits, int dump, int pauseMs, uint32_t property, uint32_t value, uint32_t port) {
+    @autoreleasepool {
+        NSData *file = [NSData dataWithContentsOfFile:@(path) options:NSDataReadingMappedAlways error:nil];
+        const uint8_t *b = file.bytes;
+        if (file.length < 16 || memcmp(b, "X9AU", 4)) { printf("irisdec: %s is not an X9AU file (%lu bytes)\n", path, (unsigned long)file.length); return 1; }
+        uint32_t head[3]; memcpy(head, b + 4, 12);
+        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("X910VideoDecoder"));
+        io_connect_t c = 0;
+        kern_return_t kr = service ? IOServiceOpen(service, mach_task_self(), 0, &c) : KERN_FAILURE;
+        if (kr) { printf("irisdec: service %u open %x\n", service, kr); return 1; }
+        uint64_t open[3] = {head[0], head[1], head[2]};
+        irisNote(c, "START %s max %d dump %d pause %d", path, maxUnits, dump, pauseMs);
+        uint64_t open6[6] = {head[0], head[1], head[2], property, value, port};
+        kr = property ? IOConnectCallScalarMethod(c, 0, open6, 6, NULL, NULL) : IOConnectCallScalarMethod(c, 0, open, 3, NULL, NULL);
+        irisNote(c, "open -> %x (property %x = %u port %u)", kr, property, value, port);
+        if (kr) { printf("irisdec: session open %x (codec %u %ux%u)\n", kr, head[0], head[1], head[2]); IOServiceClose(c); return 1; }
+        __block mach_vm_address_t map = 0; __block mach_vm_size_t mapBytes = 0; __block uint32_t mapGeneration = 0;
+        __block unsigned pictures = 0, outOfOrder = 0, corrupt = 0; unsigned units = 0, busy = 0; __block uint64_t lastPts = 0;
+        uint64_t sumStore[3] = {0, 0, 0}, *sums = sumStore;
+        __block struct X910IrisFrame first = {0}; __block double firstAt = 0; double start = CFAbsoluteTimeGetCurrent(); int status = 1; kern_return_t failed = 0;
+        // Takes every picture that is ready (waiting up to `wait` ms for the first); returns the last status seen.
+        int (^take)(uint32_t) = ^int(uint32_t wait) {
+            for (;;) {
+                struct X910IrisFrame f; size_t size = sizeof f; uint64_t w = wait;
+                kern_return_t r = IOConnectCallMethod(c, 2, &w, 1, NULL, 0, NULL, NULL, &f, &size);
+                if (r) { printf("irisdec: dequeue %x\n", r); return 3; }
+                if (f.status) { if (f.status != 1) irisNote(c, "dequeue status %u failure %x", f.status, f.failure); return (int)f.status; }
+                if (pictures < 3) irisNote(c, "picture %u: index %u gen %u offset %u size %u %ux%u stride %u/%u type %x", pictures, f.index, f.generation, f.offset, f.dataSize, f.width, f.height, f.stride, f.scanlines, f.picture);
+                if (!map || mapGeneration != f.generation) {
+                    if (map) IOConnectUnmapMemory64(c, 0, mach_task_self(), map);
+                    map = 0; mapBytes = 0;
+                    r = IOConnectMapMemory64(c, 0, mach_task_self(), &map, &mapBytes, kIOMapAnywhere | kIOMapReadOnly);
+                    irisNote(c, "map -> %x at %llx bytes %llu", r, (unsigned long long)map, (unsigned long long)mapBytes);
+                    if (r) { printf("irisdec: map %x\n", r); return 3; }
+                    mapGeneration = f.generation;
+                }
+                const uint8_t *y = (const uint8_t *)map + f.offset, *uv = y + (size_t)f.stride * f.scanlines;
+                if (!pictures) { first = f; firstAt = CFAbsoluteTimeGetCurrent() - start; }
+                if (pictures < 3) irisNote(c, "reading picture %u (first luma %u)", pictures, y[0]);
+                if (pictures < 3) for (uint32_t row = 0; row < f.height; row += 8) for (uint32_t x = 0; x < f.width; x += 8) sums[pictures] += y[(size_t)row * f.stride + x];
+                if ((int)pictures == dump) {
+                    NSMutableData *out = [NSMutableData dataWithCapacity:(NSUInteger)f.width * f.height * 3 / 2];
+                    for (uint32_t row = 0; row < f.height; row++) [out appendBytes:y + (size_t)(row + f.cropTop) * f.stride + f.cropLeft length:f.width];
+                    for (uint32_t row = 0; row < f.height / 2; row++) [out appendBytes:uv + (size_t)(row + f.cropTop / 2) * f.stride + (f.cropLeft & ~1u) length:f.width];
+                    [out writeToFile:@"/private/var/mobile/Library/Logs/iris-frame.nv12" atomically:YES];
+                }
+                if (pictures && f.pts < lastPts) outOfOrder++;
+                if (f.picture & 0x80000000u) corrupt++;
+                lastPts = f.pts; pictures++;
+                uint64_t back[2] = {f.index, f.generation};
+                IOConnectCallScalarMethod(c, 3, back, 2, NULL, NULL);
+                wait = 0;
+            }
+        };
+        // MAX < 0: the session is only opened and closed.
+        for (size_t at = 16; maxUnits >= 0 && at + 12 <= file.length && (maxUnits == 0 || (int)units < maxUnits);) {
+            uint32_t bytes; uint64_t pts; memcpy(&bytes, b + at, 4); memcpy(&pts, b + at + 4, 8);
+            if (!bytes || at + 12 + bytes > file.length) break;
+            uint64_t in[2] = {pts, 0};
+            for (int tries = 0;; tries++) {
+                kr = IOConnectCallMethod(c, 1, in, 2, b + at + 12, bytes, NULL, NULL, NULL, NULL);
+                if (kr != kIOReturnBusy || tries == 5) break;
+                busy++; status = take(100);
+            }
+            if (units < 6 || kr) irisNote(c, "unit %u (%u bytes) -> %x", units, bytes, kr);
+            if (kr) { failed = kr; break; }
+            units++; at += 12 + bytes;
+            if (pauseMs > 0 && units <= 8) { usleep((useconds_t)pauseMs * 1000); irisNote(c, "after unit %u", units - 1); }
+            // PAUSE < 0: a drain after the first -PAUSE units, its end awaited, then the rest: does decoding go on correctly after one?
+            if (pauseMs < 0 && (int)units == -pauseMs) {
+                IOConnectCallScalarMethod(c, 4, NULL, 0, NULL, NULL);
+                for (int i = 0; i < 40 && status != 2 && status != 3; i++) status = take(50);
+                irisNote(c, "mid drain after %u units: %u pictures, status %d", units, pictures, status);
+                status = 1;
+            }
+            status = take(0);
+            if (status == 3) break;
+        }
+        double fed = CFAbsoluteTimeGetCurrent() - start;
+        irisNote(c, "fed %u units, %u pictures, status %d", units, pictures, status);
+        if (status != 3 && !failed && maxUnits >= 0) {
+            kr = IOConnectCallScalarMethod(c, 4, NULL, 0, NULL, NULL);
+            irisNote(c, "drain -> %x", kr);
+            for (int i = 0; i < 40 && status != 2 && status != 3; i++) status = take(100);
+        }
+        double total = CFAbsoluteTimeGetCurrent() - start;
+        uint32_t stats[16] = {0}; size_t statBytes = sizeof stats;
+        IOConnectCallStructMethod(c, 6, NULL, 0, stats, &statBytes);
+        printf("irisdec: prop %x: %u units in %.0f ms, %u pictures in %.0f ms = %.1f fps (first after %.0f ms), %ux%u in %ux%u crop %u,%u, out of order %u, corrupt %u, busy %u, "
+               "end status %d decode error %x, luma sums %llu %llu %llu | irq %u opened %u closed %u queued %u delivered %u changes %u errors %u (%x) window %u KiB failures %u\n",
+               property, units, fed * 1000, pictures, total * 1000, total > 0 ? pictures / total : 0, firstAt * 1000, first.width, first.height, first.stride, first.scanlines,
+               first.cropLeft, first.cropTop, outOfOrder, corrupt, busy, status, failed, sums[0], sums[1], sums[2], stats[1], stats[2], stats[3], stats[4], stats[5],
+               stats[6], stats[7], stats[8], stats[9] >> 10, stats[10]);
+        irisNote(c, "closing: %u pictures, status %d", pictures, status);
+        IOConnectCallScalarMethod(c, 5, NULL, 0, NULL, NULL);
+        irisNote(c, "closed");
+        IOServiceClose(c);
+    }
+    return 0;
+}
+
+// vid2: "vtdec PATH [MAX] [DUMP]" = the X9AU stream through VideoToolbox, as Safari's GPU process does it: a VTDecompressionSession
+// (remote, in videocodecd, since this process has no in-process entitlement), asynchronous with temporal processing, bi-planar 4:2:0
+// IOSurface output. Reports which decoder served it (hardware or not), pictures, speed, errors and luma sums of the pictures with
+// the three lowest timestamps; picture DUMP (by arrival) goes to Library/Logs/vt-frame.nv12.
+#import <VideoToolbox/VideoToolbox.h>
+#import <CoreMedia/CoreMedia.h>
+static int vtDecChild(const char *path, int maxUnits, int dump) {
+    @autoreleasepool {
+        NSData *file = [NSData dataWithContentsOfFile:@(path) options:NSDataReadingMappedAlways error:nil];
+        const uint8_t *b = file.bytes;
+        if (file.length < 16 || memcmp(b, "X9AU", 4)) { printf("vtdec: %s is not an X9AU file\n", path); return 1; }
+        // Units as (type, pointer, length) lists; the parameter sets of the first unit make the format description.
+        const uint8_t *sps = NULL, *pps = NULL; size_t spsBytes = 0, ppsBytes = 0;
+        CMVideoFormatDescriptionRef format = NULL; VTDecompressionSessionRef session = NULL;
+        __block unsigned pictures = 0, errors = 0, dropped = 0; __block OSStatus lastError = 0; __block double firstAt = 0;
+        uint64_t sumStore[3] = {0, 0, 0}, *sums = sumStore; int64_t lowStore[3] = {INT64_MAX, INT64_MAX, INT64_MAX}, *lows = lowStore;
+        __block size_t outW = 0, outH = 0; __block OSType outType = 0;
+        NSLock *lock = [NSLock new];
+        double start = CFAbsoluteTimeGetCurrent(); unsigned units = 0; OSStatus decodeError = 0;
+        NSMutableData *avcc = [NSMutableData data];
+        for (size_t at = 16; at + 12 <= file.length && (maxUnits <= 0 || (int)units < maxUnits);) {
+            uint32_t bytes; uint64_t pts; memcpy(&bytes, b + at, 4); memcpy(&pts, b + at + 4, 8);
+            if (!bytes || at + 12 + bytes > file.length) break;
+            const uint8_t *u = b + at + 12; at += 12 + bytes;
+            avcc.length = 0;
+            for (size_t i = 0; i + 3 < bytes;) {   // start codes -> 4-byte lengths, without delimiters and parameter sets
+                size_t sc = (u[i] == 0 && u[i + 1] == 0 && u[i + 2] == 1) ? 3 : (i + 4 < bytes && u[i] == 0 && u[i + 1] == 0 && u[i + 2] == 0 && u[i + 3] == 1) ? 4 : 0;
+                if (!sc) { i++; continue; }
+                size_t from = i + sc, to = from;
+                while (to + 3 < bytes && !(u[to] == 0 && u[to + 1] == 0 && (u[to + 2] == 1 || (u[to + 2] == 0 && u[to + 3] == 1)))) to++;
+                if (to + 3 >= bytes) to = bytes;
+                int type = u[from] & 0x1f;
+                if (type == 7 && !sps) { sps = u + from; spsBytes = to - from; }
+                else if (type == 8 && !pps) { pps = u + from; ppsBytes = to - from; }
+                else if (type != 7 && type != 8 && type != 9) { uint32_t n = htonl((uint32_t)(to - from)); [avcc appendBytes:&n length:4]; [avcc appendBytes:u + from length:to - from]; }
+                i = to;
+            }
+            if (!session) {
+                if (!sps || !pps) { printf("vtdec: no parameter sets in the first unit\n"); return 1; }
+                const uint8_t *sets[2] = {sps, pps}; size_t sizes[2] = {spsBytes, ppsBytes};
+                OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &format);
+                NSDictionary *dest = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange), (id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+                if (!st) st = VTDecompressionSessionCreate(NULL, format, NULL, (__bridge CFDictionaryRef)dest, NULL, &session);
+                if (st || !session) { printf("vtdec: session %d\n", (int)st); return 1; }
+            }
+            if (!avcc.length) continue;
+            CMBlockBufferRef block = NULL; CMSampleBufferRef sample = NULL;
+            CMBlockBufferCreateWithMemoryBlock(NULL, NULL, avcc.length, NULL, NULL, 0, avcc.length, kCMBlockBufferAssureMemoryNowFlag, &block);
+            CMBlockBufferReplaceDataBytes(avcc.bytes, block, 0, avcc.length);
+            CMSampleTimingInfo timing = {CMTimeMake(1, 60), CMTimeMake((int64_t)(pts / 1000), 1000000), kCMTimeInvalid}; size_t size = avcc.length;
+            CMSampleBufferCreateReady(NULL, block, format, 1, 1, &timing, 1, &size, &sample);
+            VTDecodeInfoFlags info = 0;
+            OSStatus st = VTDecompressionSessionDecodeFrameWithOutputHandler(session, sample, kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_EnableTemporalProcessing, &info,
+                ^(OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime time, CMTime duration) {
+                    [lock lock];
+                    if (status) { errors++; lastError = status; }
+                    else if (!image) dropped++;
+                    else {
+                        if (!pictures) { firstAt = CFAbsoluteTimeGetCurrent() - start; outW = CVPixelBufferGetWidth(image); outH = CVPixelBufferGetHeight(image); outType = CVPixelBufferGetPixelFormatType(image); }
+                        int64_t t = time.value; int slot = -1;
+                        for (int k = 0; k < 3; k++) if (t < lows[k]) { slot = k; break; }
+                        const BOOL want = slot >= 0 || (int)pictures == dump;
+                        if (want && !CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly)) {
+                            const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(image, 0); size_t row = CVPixelBufferGetBytesPerRowOfPlane(image, 0), h = CVPixelBufferGetHeight(image), w = CVPixelBufferGetWidth(image);
+                            if (slot >= 0) {
+                                uint64_t sum = 0; for (size_t r = 0; r < h; r += 8) for (size_t x = 0; x < w; x += 8) sum += y[r * row + x];
+                                for (int k = 2; k > slot; k--) { lows[k] = lows[k - 1]; sums[k] = sums[k - 1]; }
+                                lows[slot] = t; sums[slot] = sum;
+                            }
+                            if ((int)pictures == dump) {
+                                NSMutableData *out = [NSMutableData data]; const uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(image, 1); size_t rowUV = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+                                for (size_t r = 0; r < h; r++) [out appendBytes:y + r * row length:w];
+                                for (size_t r = 0; r < h / 2; r++) [out appendBytes:uv + r * rowUV length:w];
+                                [out writeToFile:@"/private/var/mobile/Library/Logs/vt-frame.nv12" atomically:YES];
+                            }
+                            CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+                        }
+                        pictures++;
+                    }
+                    [lock unlock];
+                });
+            CFRelease(sample); CFRelease(block);
+            if (st) { decodeError = st; break; }
+            units++;
+        }
+        double fed = CFAbsoluteTimeGetCurrent() - start;
+        OSStatus waited = session ? VTDecompressionSessionWaitForAsynchronousFrames(session) : -1;
+        double total = CFAbsoluteTimeGetCurrent() - start;
+        CFBooleanRef hw = NULL; if (session) VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, NULL, &hw);
+        printf("vtdec: hardware %d, %u units in %.0f ms, %u pictures in %.0f ms = %.1f fps (first after %.0f ms), %zux%zu type %c%c%c%c, errors %u (last %d), dropped %u, "
+               "decode error %d wait %d, luma sums %llu %llu %llu\n", hw == kCFBooleanTrue, units, fed * 1000, pictures, total * 1000, total > 0 ? pictures / total : 0, firstAt * 1000,
+               outW, outH, (char)(outType >> 24), (char)(outType >> 16), (char)(outType >> 8), (char)outType, errors, (int)lastError, dropped, (int)decodeError, (int)waited,
+               sums[0], sums[1], sums[2]);
+        if (session) { VTDecompressionSessionInvalidate(session); CFRelease(session); }
+    }
+    return 0;
+}
 static void spawnReport(NSString *tag, NSArray<NSString *> *args) {
     char me[PATH_MAX]; uint32_t n = sizeof me;
     if (_NSGetExecutablePath(me, &n)) { report(@"%@: no path", tag); return; }
@@ -939,6 +2424,58 @@ static void spawnReport(NSString *tag, NSArray<NSString *> *args) {
     NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
     report(@"%@ pid %d rc %d %@ | %@", tag, pid, rc, how, [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "]);
     posix_spawn_file_actions_destroy(&fa); free(argv);
+}
+
+// gest20 (switcher): snapctx SECONDS shows a solid red 600x400 layer (and a green IOSurface-backed one beside it) in a remote CAContext of
+// the helper at a high level, then runs snaptest while they are on screen: if the snapshot holds the red box, other processes' contexts
+// are captured and only their IOSurface contents go missing (the green one tells which); if not, the render server leaves out every
+// context but its own.
+static void snapCtx(unsigned seconds) {
+    void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
+    Class C = NSClassFromString(@"CAContext");
+    if (!qc || !C) { report(@"snapctx: no CAContext"); return; }
+    NSMutableDictionary *opts = [NSMutableDictionary dictionary];
+    CFStringRef *kHit = dlsym(qc, "kCAContextIgnoresHitTest"), *kName = dlsym(qc, "kCAContextDisplayName");
+    CFStringRef *kDisp = dlsym(qc, "kCAContextDisplayable");   // gest21: without it the context never reached the screen (rot5)
+    if (kHit) opts[(__bridge NSString *)*kHit] = @YES;
+    if (kDisp) opts[(__bridge NSString *)*kDisp] = @YES;
+    Class D = NSClassFromString(@"CADisplay");
+    id main = D ? ((id (*)(id, SEL))objc_msgSend)(D, sel_registerName("mainDisplay")) : nil;
+    NSString *dname = main ? ((id (*)(id, SEL))objc_msgSend)(main, sel_registerName("name")) : nil;
+    if (kName && dname) opts[(__bridge NSString *)*kName] = dname;
+    id ctx = ((id (*)(Class, SEL, id))objc_msgSend)(C, sel_registerName("remoteContextWithOptions:"), opts);
+    if (!ctx) { report(@"snapctx: no context (%@)", opts); return; }
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGFloat red[4] = {1, 0, 0, 1};
+    [CATransaction begin];
+    CALayer *root = [CALayer layer]; root.frame = CGRectMake(0, 0, 2960, 1848);
+    CALayer *box = [CALayer layer]; box.frame = CGRectMake(200, 200, 600, 400);
+    CGColorRef c = CGColorCreate(cs, red); box.backgroundColor = c; CGColorRelease(c);
+    [root addSublayer:box];
+    // the green one carries IOSurface contents, as other processes' layers do
+    NSDictionary *props = @{(id)kIOSurfaceWidth: @600, (id)kIOSurfaceHeight: @400, (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
+    IOSurfaceRef sf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (sf) {
+        IOSurfaceLock(sf, 0, NULL);
+        uint32_t *px = IOSurfaceGetBaseAddress(sf); size_t row = IOSurfaceGetBytesPerRow(sf) / 4;
+        for (size_t y = 0; y < 400; y++) for (size_t x = 0; x < 600; x++) px[y * row + x] = 0xff00ff00;
+        IOSurfaceUnlock(sf, 0, NULL);
+        CALayer *img = [CALayer layer]; img.frame = CGRectMake(900, 200, 600, 400); img.contents = (__bridge id)sf;
+        [root addSublayer:img];
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setLayer:"), root);
+    ((void (*)(id, SEL, float))objc_msgSend)(ctx, sel_registerName("setLevel:"), 1e7f);
+    [CATransaction commit]; [CATransaction flush];
+    unsigned cid = ((unsigned (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("contextId"));
+    report(@"snapctx context %u on %@ (iosurface %p), snaptest follows", cid, dname, sf);
+    sleep(2);
+    spawnReport(@"snaptest", @[@"--snaptest", @"all"]);
+    if (seconds > 2) sleep(seconds - 2);
+    [CATransaction begin]; ((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setLayer:"), nil); [CATransaction commit]; [CATransaction flush];
+    ((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("invalidate"));
+    if (sf) CFRelease(sf);
+    CGColorSpaceRelease(cs);
+    report(@"snapctx done");
 }
 
 // diag1: opens a Metal device from a given build of the plugin and Turnip, in a child (the system's own plugin stays the known-good one): the
@@ -1417,6 +2954,75 @@ static void registerOwnerApps(void) {
                [proxy valueForKey:@"isInstalled"], [proxy valueForKey:@"applicationType"]);
     }
 }
+// apps5 (2026-11-11): every app of the addon's apps/ (Data: /private/var/ngpu/apps) other than Geometry Dash (which the kernel copies)
+// goes into /private/var/ngpu/apps4, the directory the kernel unions over /Applications, when it is missing there or its executable
+// or Info.plist differ in size; then LaunchServices is told about /Applications/NAME.app (it also finds it by itself at the next boot).
+// This is how the owner's extra apps (TrollStore, iPadn) are installed: their binaries are in the owner trust cache through the addon.
+static void syncOwnerApps(bool force) {   // force (remote `syncapps force`): also compare the seal and update an existing copy in place
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *from = @"/private/var/ngpu/apps", *to = @"/private/var/ngpu/apps4";
+    if (![fm fileExistsAtPath:to]) return;
+    NSMutableArray<NSString *> *fresh = [NSMutableArray array];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:from error:nil]) {
+        if (![name hasSuffix:@".app"] || [name isEqualToString:@"GeometryJump.app"]) continue;
+        NSString *src = [from stringByAppendingPathComponent:name], *dst = [to stringByAppendingPathComponent:name];
+        NSString *exe = [NSDictionary dictionaryWithContentsOfFile:[src stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"];
+        if (!exe) continue;
+        unsigned long long (^size)(NSString *) = ^unsigned long long(NSString *path) { return [[fm attributesOfItemAtPath:path error:nil] fileSize]; };
+        if ([fm fileExistsAtPath:dst] && size([src stringByAppendingPathComponent:exe]) == size([dst stringByAppendingPathComponent:exe]) &&
+            size([src stringByAppendingPathComponent:@"Info.plist"]) == size([dst stringByAppendingPathComponent:@"Info.plist"])) {
+            if (!force) continue;
+            // yt5: a re-signed library inside the bundle changes neither size: the seal (CodeResources) tells.
+            // yt10: mapped, not read: two 3 MB seals read into memory ended the helper without a crash report (yt9; its memory limit).
+            NSData *sa = [NSData dataWithContentsOfFile:[src stringByAppendingPathComponent:@"_CodeSignature/CodeResources"] options:NSDataReadingMappedAlways error:nil];
+            NSData *sb = [NSData dataWithContentsOfFile:[dst stringByAppendingPathComponent:@"_CodeSignature/CodeResources"] options:NSDataReadingMappedAlways error:nil];
+            report(@"syncapps %@: seal %lu / %lu bytes, %@", name, (unsigned long)sa.length, (unsigned long)sb.length, [sa isEqualToData:sb] ? @"same" : @"differs");
+            if (sa && sb && [sa isEqualToData:sb]) continue;
+        }
+        NSError *error = nil;
+        BOOL ok = YES;
+        if (![fm fileExistsAtPath:dst] || !force) {
+            // yt12: at boot (not forced) an existing copy whose executable or Info.plist changed size is removed and copied again.
+            if ([fm fileExistsAtPath:dst]) { report(@"syncapps %@: removing the old copy", name); BOOL gone = [fm removeItemAtPath:dst error:&error]; report(@"syncapps %@: removed %d %@", name, gone, error ? error.localizedDescription : @""); error = nil; }
+            report(@"syncapps %@: copying", name);
+            ok = [fm copyItemAtPath:src toPath:dst error:&error];
+        } else {
+            // yt8: an existing copy is brought up to date file by file, in place, without removing anything: removing the bundle from
+            // the directory the kernel unions over /Applications left the system stuck at the lock screen (yt6, yt7).
+            report(@"syncapps %@: updating in place", name);
+            unsigned changed = 0, failed = 0;
+            for (NSString *rel in [fm enumeratorAtPath:src]) { @autoreleasepool {
+                NSString *a = [src stringByAppendingPathComponent:rel], *b = [dst stringByAppendingPathComponent:rel];
+                BOOL dir = NO;
+                if (![fm fileExistsAtPath:a isDirectory:&dir]) continue;
+                if (dir) { if (![fm fileExistsAtPath:b]) [fm createDirectoryAtPath:b withIntermediateDirectories:YES attributes:nil error:nil]; continue; }
+                NSData *da = [NSData dataWithContentsOfFile:a options:NSDataReadingMappedAlways error:nil];
+                if (!da) continue;
+                if (size(b) == da.length && [fm fileExistsAtPath:b] && [da isEqualToData:[NSData dataWithContentsOfFile:b options:NSDataReadingMappedAlways error:nil] ?: [NSData data]]) continue;
+                report(@"syncapps write %@ (%lu bytes)", rel, (unsigned long)da.length);
+                if ([da writeToFile:b atomically:NO]) changed++; else failed++;
+            } }
+            report(@"syncapps %@: %u files written, %u failed", name, changed, failed);
+            ok = !failed;
+        }
+        report(@"syncapps %@ -> %d %@", name, ok, error ? error.localizedDescription : @"");
+        if (ok) [fresh addObject:name];
+    }
+    if (!fresh.count) return;
+    Class wsClass = NSClassFromString(@"LSApplicationWorkspace"), proxyClass = NSClassFromString(@"LSApplicationProxy");
+    if (!wsClass || !proxyClass) return;
+    for (unsigned waited = 0; waited < 180; ++waited) {   // lsd rebuilds its database after boot: wait until Settings is in it
+        id p = ((id (*)(Class, SEL, NSString *))objc_msgSend)(proxyClass, sel_registerName("applicationProxyForIdentifier:"), @"com.apple.Preferences");
+        if (p && [[p valueForKey:@"isInstalled"] boolValue]) break;
+        sleep(1);
+    }
+    id ws = ((id (*)(Class, SEL))objc_msgSend)(wsClass, sel_registerName("defaultWorkspace"));
+    for (NSString *name in fresh) {
+        NSURL *url = [NSURL fileURLWithPath:[@"/Applications" stringByAppendingPathComponent:name]];
+        BOOL ok = [ws respondsToSelector:sel_registerName("registerApplication:")] && ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(ws, sel_registerName("registerApplication:"), url);
+        report(@"syncapps register %@ -> %d", url.path, ok);
+    }
+}
 static bool runLine(NSString *line) {
         NSArray<NSString *> *w = [line componentsSeparatedByString:@" "];
         NSString *cmd = w[0];
@@ -1427,6 +3033,7 @@ static bool runLine(NSString *line) {
             BOOL ok = ws ? (BOOL)(uintptr_t)[ws performSelector:@selector(openApplicationWithBundleID:) withObject:w[1]] : NO;
             report(@"open-app %@ -> %d", w[1], ok);
         } else if ([cmd isEqualToString:@"open-fbs"] && w.count > 1) {
+            touchBoost();
             // FrontBoard's own launch request (entitlement com.apple.frontboard.launchapplications), as SpringBoard's clients use it.
             dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
             Class svc = NSClassFromString(@"FBSSystemService");
@@ -1503,13 +3110,36 @@ static bool runLine(NSString *line) {
             id mode = [main respondsToSelector:NSSelectorFromString(@"currentMode")] ? [main valueForKey:@"currentMode"] : nil;
             report(@"%@ mode=%@", row, mode);
         } else if ([cmd isEqualToString:@"mem"]) { memReport(w.count > 1 ? [w[1] intValue] : 12);
+        } else if ([cmd isEqualToString:@"lskeep"]) { spawnReport(@"lskeep", @[@"--lskeep", @"0", @"0"]);
+        } else if ([cmd isEqualToString:@"top"]) { topReport(w.count > 1 ? [w[1] intValue] : 5, w.count > 2 ? [w[2] intValue] : 20);
         } else if ([cmd isEqualToString:@"waitready"]) { waitReady(w.count > 1 ? (unsigned)[w[1] intValue] : 300);
         } else if ([cmd isEqualToString:@"reboot"]) { rebootNow();
         } else if ([cmd isEqualToString:@"dispinfo"]) { dispInfo();
         } else if ([cmd isEqualToString:@"dlrate"]) { spawnReport(@"dlrate", @[@"--dlrate", w.count > 1 ? w[1] : @"120", w.count > 2 ? w[2] : @"3"]);
         } else if ([cmd isEqualToString:@"a11y"]) { a11ySet(w.count > 2 ? w[1] : nil, w.count > 2 ? [w[2] intValue] : -1);
-        } else if ([cmd isEqualToString:@"homebutton"]) { homeButton();
+        } else if ([cmd isEqualToString:@"homebutton"]) { touchBoost(); homeButton();
         } else if ([cmd isEqualToString:@"killproc"] && w.count > 1) { killProc(w[1]);
+        } else if ([cmd isEqualToString:@"restoreicons"] && w.count > 1) { restoreIcons(w[1]);
+        } else if ([cmd isEqualToString:@"ioprop"] && w.count > 2) {
+            // gest15 (rot2): one property of an IODeviceTree entry (the kernel publishes x910-fastrpc-stats/-text on /chosen): its bytes
+            // as little-endian int32s and as text.
+            io_registry_entry_t e = IORegistryEntryFromPath(kIOMainPortDefault, [NSString stringWithFormat:@"IODeviceTree:%@", w[1]].UTF8String);
+            CFTypeRef v = e ? IORegistryEntryCreateCFProperty(e, (__bridge CFStringRef)w[2], kCFAllocatorDefault, 0) : NULL;
+            if (e) IOObjectRelease(e);
+            if (!v) report(@"ioprop %@ %@: none (entry %u)", w[1], w[2], e);
+            else if (CFGetTypeID(v) == CFDataGetTypeID()) {
+                NSData *d = (__bridge NSData *)v; const uint8_t *b = d.bytes; NSMutableString *ints = [NSMutableString string], *text = [NSMutableString string];
+                for (NSUInteger i = 0; i + 4 <= d.length && i < 256; i += 4) [ints appendFormat:@" %d", *(const int32_t *)(b + i)];
+                for (NSUInteger i = 0; i < d.length && i < 1024; i++) [text appendFormat:@"%c", (b[i] >= 32 && b[i] < 127) ? b[i] : '.'];
+                report(@"ioprop %@ %@: %lu bytes ints%@ | text %@", w[1], w[2], (unsigned long)d.length, ints, text);
+            } else report(@"ioprop %@ %@: %@", w[1], w[2], (__bridge id)v);
+            if (v) CFRelease(v);
+        } else if ([cmd isEqualToString:@"snaptest"]) { spawnReport(@"snaptest", @[@"--snaptest", w.count > 1 ? w[1] : @"all"]);
+        } else if ([cmd isEqualToString:@"vtdec"] && w.count > 1) { spawnReport(@"vtdec", @[@"--vtdec", w[1], w.count > 2 ? w[2] : @"0", w.count > 3 ? w[3] : @"-1"]);
+        } else if ([cmd isEqualToString:@"irismon"]) { irisMonitor(w.count > 1 ? [w[1] intValue] : 120); report(@"irismon started");
+        } else if ([cmd isEqualToString:@"irisdec"] && w.count > 1) { spawnReport(@"irisdec", @[@"--irisdec", w[1], w.count > 2 ? w[2] : @"0", w.count > 3 ? w[3] : @"-1", w.count > 4 ? w[4] : @"0", w.count > 5 ? w[5] : @"0", w.count > 6 ? w[6] : @"1", w.count > 7 ? w[7] : @"1"]);
+        } else if ([cmd isEqualToString:@"catest"] && w.count > 2) { ciTestFlag(w[1], w[2], "--catest");
+        } else if ([cmd isEqualToString:@"catest"] && w.count > 1) { spawnReport(@"catest", @[@"--catest", w[1]]);
         } else if ([cmd isEqualToString:@"cibundle"]) { spawnReport(@"cibundle", @[@"--cibundle"]);
         } else if ([cmd isEqualToString:@"mtllib"] && w.count > 1) { spawnReport(@"mtllib", @[@"--mtllib", w[1]]);
         } else if ([cmd isEqualToString:@"gltest"]) { glTest();
@@ -1562,8 +3192,45 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"envof"] && w.count > 1) { envOf(w[1]);
         } else if ([cmd isEqualToString:@"sysctl"] && w.count > 1) { sysctlInt(w[1], w.count > 2 ? w[2] : nil);
         } else if ([cmd isEqualToString:@"regapps"]) { registerOwnerApps();
+        } else if ([cmd isEqualToString:@"syncapps"]) { syncOwnerApps(w.count > 1); report(@"syncapps done");
         } else if ([cmd isEqualToString:@"iconls"]) { iconLs();
         } else if ([cmd isEqualToString:@"iconpurge"]) { iconPurge();
+        } else if ([cmd isEqualToString:@"ssc"] && w.count > 2) { sscRun((unsigned)[w[1] intValue], [w[2] floatValue], w.count > 3 ? w[3] : @"accel", 0);
+        } else if ([cmd isEqualToString:@"autorot"] && w.count > 1) { sscRun((unsigned)[w[1] intValue], w.count > 2 ? [w[2] floatValue] : 25.0f, @"accel", 1);
+        } else if ([cmd isEqualToString:@"snapctx"]) { snapCtx(w.count > 1 ? (unsigned)[w[1] intValue] : 10);
+        } else if ([cmd isEqualToString:@"autorotflip"] && w.count > 1) {
+            gAutorotFlip = [w[1] intValue] & 3;
+            [[NSString stringWithFormat:@"%d\n", gAutorotFlip] writeToFile:kAutorotFlipPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            report(@"autorotflip %d (saved)", gAutorotFlip);
+        } else if ([cmd isEqualToString:@"hidaccel"] && w.count > 1) {   // gest24: the child in the background, its output in Logs/x910-hidaccel.log
+            char me[PATH_MAX]; uint32_t n = sizeof me;
+            if (!_NSGetExecutablePath(me, &n)) runBg(@[@"runbg", @"/private/var/mobile/Library/Logs/x910-hidaccel.log", [NSString stringWithUTF8String:me], @"--hidaccel", w[1]]);
+        } else if ([cmd isEqualToString:@"cmaccel"] && w.count > 1) { spawnReport(@"cmaccel", @[@"--cmaccel", w[1]]);
+        } else if ([cmd isEqualToString:@"lsdir"] && w.count > 1) { lsDir(w[1], w.count > 2 ? w[2] : @"");
+        } else if ([cmd isEqualToString:@"enablejob"] && w.count > 1) { enableLaunchdJob(w[1]);
+        } else if ([cmd isEqualToString:@"disablejob"] && w.count > 1) { disableLaunchdJob(w[1]);
+        } else if ([cmd isEqualToString:@"jobs"]) { listJobs(w.count > 1 ? w[1] : @"");
+        } else if ([cmd isEqualToString:@"ioclass"] && w.count > 1) { ioClass(w[1]);
+        } else if ([cmd isEqualToString:@"ioopen"] && w.count > 1) { ioOpen(w[1], w.count > 2 ? (uint32_t)[w[2] intValue] : 0);
+        } else if ([cmd isEqualToString:@"kctest"] && w.count > 1) { kcTest(w[1]);
+        } else if ([cmd isEqualToString:@"mg"] && w.count > 1) { mgProbe([w subarrayWithRange:NSMakeRange(1, w.count - 1)]);
+        } else if ([cmd isEqualToString:@"https"] && w.count > 1) { httpsProbe(w[1]);
+        } else if ([cmd isEqualToString:@"urlapps"] && w.count > 1) {
+            id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:NSSelectorFromString(@"defaultWorkspace")];
+            NSArray *apps = [ws performSelector:NSSelectorFromString(@"applicationsAvailableForOpeningURL:") withObject:[NSURL URLWithString:w[1]]];
+            NSMutableString *o = [NSMutableString string];
+            for (id a in apps) [o appendFormat:@" %@", [a performSelector:NSSelectorFromString(@"bundleIdentifier")]];
+            report(@"urlapps %@ ->%@ (%lu)", w[1], o, (unsigned long)apps.count);
+        } else if ([cmd isEqualToString:@"logstore"] && w.count > 2) { logStore([w[1] intValue], w[2], w.count > 3 ? [w[3] intValue] : 200, w.count > 4 ? w[4] : nil);
+        } else if ([cmd isEqualToString:@"bgdl"] && w.count > 1) { bgDownload(w[1], w.count > 2 ? [w[2] intValue] : 40, w.count > 3);
+        } else if ([cmd isEqualToString:@"objcls"] && w.count > 2) { objcClasses(w[1], w[2]);
+        } else if ([cmd isEqualToString:@"anisette"]) { anisetteProbe(w.count > 1 && [w[1] isEqualToString:@"provision"]);
+        } else if ([cmd isEqualToString:@"autorotturn"] && w.count > 1) {
+            gAutorotTurn = [w[1] intValue] & 3;
+            [[NSString stringWithFormat:@"%d\n", gAutorotTurn] writeToFile:kAutorotTurnPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            report(@"autorotturn %d (saved)", gAutorotTurn);
+        } else if ([cmd isEqualToString:@"runbg"] && w.count > 2) { runBg(w);
+        } else if ([cmd isEqualToString:@"filetail"] && w.count > 1) { fileTail(w[1], w.count > 2 ? (unsigned)[w[2] intValue] : 0);
         } else report(@"unknown: %@", line);
     return true;
 }
@@ -1602,7 +3269,7 @@ static void remoteClient(int c, NSString *token) {
         if ([line isEqualToString:@"quit"]) break;
         @autoreleasepool {
             if ([line hasPrefix:@"cat "]) {
-                NSData *d = [NSData dataWithContentsOfFile:[line substringFromIndex:4] options:NSDataReadingMappedIfSafe error:nil];
+                NSData *d = [NSData dataWithContentsOfFile:[line substringFromIndex:4] options:NSDataReadingMappedAlways error:nil];
                 if (d && d.length <= 256u * 1024 * 1024) { sendText(c, [NSString stringWithFormat:@"OK %lu\n", (unsigned long)d.length]); sendAll(c, d.bytes, d.length); }
                 else sendText(c, @"ERR cannot read\n");
             } else if ([line hasPrefix:@"ls "]) {
@@ -1628,6 +3295,28 @@ static bool startRemote(void) {
     NSString *token = [[NSString stringWithContentsOfFile:@"/private/var/ngpu/etc/x910/remote" encoding:NSUTF8StringEncoding error:nil]
                        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (token.length < 16) return false;
+    // night11: a second listener (7911) that only reboots, on its own thread: the main remote serves one client at a time and a
+    // command stuck in a system call (waitready against a hung SpringBoard) left the tablet at the Apple logo for the 4 h of the
+    // use menu's watchdog pings. Protocol: the token line, then the line "reboot".
+    dispatch_async(dispatch_queue_create("x910.rescue", DISPATCH_QUEUE_SERIAL), ^{
+        int s = socket(AF_INET, SOCK_STREAM, 0); int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in a = {0}; a.sin_len = sizeof a; a.sin_family = AF_INET; a.sin_port = htons(7911); a.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 2)) { if (s >= 0) close(s); return; }
+        for (;;) {
+            int c = accept(s, NULL, NULL);
+            if (c < 0) { if (errno != EINTR) sleep(1); continue; }
+            struct timeval tv = {10, 0}; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            char buf[512] = {0}; size_t n = 0; ssize_t got;
+            while (n < sizeof buf - 1 && (got = read(c, buf + n, sizeof buf - 1 - n)) > 0) { n += (size_t)got; if (strstr(buf, "reboot")) break; }
+            NSArray<NSString *> *lines = [@(buf) componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+            const bool ok = lines.count >= 2 && [[lines[0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] isEqualToString:token] &&
+                [[lines[1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] isEqualToString:@"reboot"];
+            (void)write(c, ok ? "REBOOTING\n" : "DENIED\n", ok ? 10 : 7);
+            close(c);
+            if (ok) { sync(); reboot(0); }
+        }
+    });
     dispatch_async(dispatch_queue_create("x910.remote", DISPATCH_QUEUE_SERIAL), ^{
         int s = socket(AF_INET, SOCK_STREAM, 0); int one = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -1657,8 +3346,92 @@ static void sysctlInt(NSString *name, NSString *value) {
     report(@"sysctl %@ was %d, set %d -> rc %d errno %d", name, old, set, rc, rc ? errno : 0);
 }
 
+// night11 lskeep: the kernel (patch x910-ls-keep) drops LaunchServices' database at boot unless /private/var/ngpu/ls-keep holds this
+// boot's app arguments; the rebuild loads the system for minutes after every boot. The marker is written here once the database
+// lists the apps and lsd has saved it after the owner apps registered (the file's date), so a boot that ends early keeps none.
+static unsigned bootArgValue(const char *name) {
+    char args[1024] = ""; size_t n = sizeof args;
+    if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) return 0;
+    for (const char *at = args; (at = strstr(at, name)) != NULL; at += strlen(name))
+        if (at == args || at[-1] == ' ') return (unsigned)strtoul(at + strlen(name), NULL, 0);
+    return 0;
+}
+static NSString *lsKeepPath(void) {
+    return [NSString stringWithFormat:@"/private/var/ngpu/ls-keep-%u-%u", bootArgValue("x910-apps="), bootArgValue("owner-staged-apps=")];
+}
+static NSTimeInterval lsStoreNewest(unsigned long long *size, unsigned *files) {
+    NSFileManager *fm = [NSFileManager defaultManager]; NSTimeInterval newest = 0;
+    for (NSString *parent in @[@"/private/var/mobile/Containers/Data/InternalDaemon", @"/private/var/containers/Data/InternalDaemon", @"/private/var/containers/Data/System"])
+        for (NSString *c in [fm contentsOfDirectoryAtPath:parent error:nil]) {
+            NSString *caches = [NSString stringWithFormat:@"%@/%@/Library/Caches", parent, c];
+            for (NSString *f in [fm contentsOfDirectoryAtPath:caches error:nil]) {
+                if (![f hasPrefix:@"com.apple.LaunchServices-"]) continue;
+                NSDictionary *a = [fm attributesOfItemAtPath:[caches stringByAppendingPathComponent:f] error:nil];
+                const NSTimeInterval t = [a[NSFileModificationDate] timeIntervalSince1970];
+                if (files) ++*files;
+                if (t > newest) { newest = t; if (size) *size = [a[NSFileSize] unsignedLongLongValue]; }
+            }
+        }
+    return newest;
+}
+static bool lsKeepCheck(NSTimeInterval started, bool write) {
+    id ws = workspace();
+    NSArray *apps = [ws respondsToSelector:NSSelectorFromString(@"allInstalledApplications")] ? [ws performSelector:NSSelectorFromString(@"allInstalledApplications")] : nil;
+    bool safari = false;
+    for (id proxy in apps) { id b = [proxy valueForKey:@"bundleIdentifier"]; if ([b isKindOfClass:[NSString class]] && [b isEqualToString:@"com.apple.mobilesafari"]) safari = true; }
+    unsigned long long size = 0; unsigned files = 0;
+    const NSTimeInterval saved = lsStoreNewest(&size, &files), now = [[NSDate date] timeIntervalSince1970];
+    // perf64a: lsd saved its store once, 50 s after the helper's start (7 s after the owner apps registered), and not again.
+    bool owner = true;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:@"/private/var/ngpu/apps/GeometryJump.app"]) {
+        owner = false;
+        for (id proxy in apps) { id b = [proxy valueForKey:@"bundleIdentifier"]; if ([b isKindOfClass:[NSString class]] && [b isEqualToString:@"com.robtop.geometryjump"]) owner = true; }
+    }
+    const bool ok = apps.count >= 40 && safari && owner && saved > started + 30 && size > (1u << 20);
+    // The kernel only looks the marker up by name (r94: its text never compared equal there).
+    NSString *marker = lsKeepPath();
+    bool wrote = false;
+    if (ok && write) wrote = [@"kept\n" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    report(@"lskeep: apps %lu safari %d store files %u size %llu saved %.0f s after start (now %.0f) -> %@", (unsigned long)apps.count, safari, files, size,
+           saved ? saved - started : -1.0, now - started, ok ? (write ? (wrote ? @"marked" : @"marker not written") : @"whole") : @"not yet");
+    return ok && (wrote || !write);
+}
+// The check runs in a child (`--lskeep STARTED WRITE`): the first version ran in the helper itself and the helper died with it
+// (perf63a, connection refused 120 s after its start), which lost the round's remote.
+static void lsKeepBoot(void) {
+    // use27t: the first boot whose kernel kept the store stayed at the Apple logo (SpringBoard's main thread in a synchronous
+    // ActivityKit XPC, as in perf66a). Until that is understood the marker is made only with etc/x910/ls-keep, and one left by an
+    // earlier helper is removed, so the kernel drops the store at every boot as before.
+    if (![[NSFileManager defaultManager] fileExistsAtPath:@"/private/var/ngpu/etc/x910/ls-keep"]) {
+        for (NSString *n in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/private/var/ngpu" error:nil])
+            if ([n hasPrefix:@"ls-keep"]) [[NSFileManager defaultManager] removeItemAtPath:[@"/private/var/ngpu" stringByAppendingPathComponent:n] error:nil];
+        return;
+    }
+    if (bootArgHas("x910-ls-drop=1")) return;
+    const NSTimeInterval started = [[NSDate date] timeIntervalSince1970];
+    sleep(120);
+    for (int k = 0; k < 24; k++) {
+        spawnReport(@"lskeep", @[@"--lskeep", [NSString stringWithFormat:@"%.0f", started], @"1"]);
+        if ([[NSFileManager defaultManager] fileExistsAtPath:lsKeepPath()]) return;
+        sleep(30);
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--oslog-once")) {
+        @autoreleasepool {
+            gReport = [NSFileHandle fileHandleWithStandardOutput];
+            return oslogOnceMain(argc, argv);
+        }
+    }
+    if (argc > 3 && !strcmp(argv[1], "--lskeep")) { @autoreleasepool { gReport = [NSFileHandle fileHandleWithStandardOutput]; return lsKeepCheck(atof(argv[2]), atoi(argv[3]) != 0) ? 0 : 1; } }
     if (argc > 2 && !strcmp(argv[1], "--citest")) return ciChild(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "--catest")) return caChild(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "--snaptest")) return snapChild(argv[2]);
+    if (argc > 4 && !strcmp(argv[1], "--vtdec")) return vtDecChild(argv[2], atoi(argv[3]), atoi(argv[4]));
+    if (argc > 8 && !strcmp(argv[1], "--irisdec")) return irisDecChild(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), (uint32_t)strtoul(argv[6], NULL, 16), (uint32_t)atoi(argv[7]), (uint32_t)atoi(argv[8]));
+    if (argc > 2 && !strcmp(argv[1], "--hidaccel")) { @autoreleasepool { return hidAccelChild((unsigned)atoi(argv[2])); } }
+    if (argc > 2 && !strcmp(argv[1], "--cmaccel")) { @autoreleasepool { return cmAccelChild((unsigned)atoi(argv[2])); } }
     if (argc > 1 && !strcmp(argv[1], "--gltest")) return glChild();
     if (argc > 3 && !strcmp(argv[1], "--devtest")) return devChild(argv[2], argv[3]);
     if (argc > 2 && !strcmp(argv[1], "--mtldev")) return mtlDevChild(argv[2]);
@@ -1684,6 +3457,11 @@ int main(int argc, char **argv) {
         if (tweaks) applyTweaks();
         const int orientation = bootOrientation();
         const bool remote = startRemote();
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"enable-locationd"]]) enableLaunchdJob(@"com.apple.locationd");
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ lsKeepBoot(); });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ syncOwnerApps(false); });
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"autorot"]])
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{ autorotBoot(); });
         if ([[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"register-apps"]])
             dispatch_async(dispatch_get_global_queue(0, 0), ^{ registerOwnerApps(); });
         if (!tests) { importFiles(); if (orientation) holdOrientation(orientation, 300); if (remote) for (;;) pause(); return 0; }

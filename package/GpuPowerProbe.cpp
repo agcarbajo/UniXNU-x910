@@ -49,6 +49,8 @@
 // about ten seconds after the desktop is up so the page already exists if a read faults. Nothing here is validated on the device
 // until a boot has shown it.
 #include <IOKit/IOService.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -1735,6 +1737,9 @@ void gpuStart() {
         if (p0 || p1) {snprintf(row, sizeof row, "C4 preempt %x/%x", unsigned(p0), unsigned(p1)); setRow(7, row); return;}
         gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);
     }
+    // perf48: sheng-gpu-lean=1 leaves the UCHE flush/invalidate and the wait for idle out of the framed prologues without a context
+    // entry (NativeAdrenoRing::setLean); off by default.
+    {unsigned lean = 0; PE_parse_boot_argn("sheng-gpu-lean", &lean, sizeof lean); gRing.setLean(lean == 1); gRing1.setLean(lean == 1);}
     gpuWr(A740_CP_SQE_CNTL, 1);
     // 5. a7xx_patch_pwrup_reglist (preemption list only; IFPC is off) and a7xx_cp_init through the ring.
     c[0] = 5;
@@ -1796,12 +1801,13 @@ void gpuStart() {
 // app launch took 30-36 ms to finish at 348 MHz, the 10 s windows around them 348 MHz 94-100 % of the time): work after the idle drop
 // starts at the lowest level at or above max(2 x now, 578 MHz) for 50 ms, and a touch report holds the top level until
 // `sheng-gpu-dcvs-boost-ms` (default 1000, 0 = off) after the last one. [13] counts the touch boosts started.
-constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};
-constexpr unsigned kGpuTop = 8;
+// X910: level 9 = 719 MHz, the stock top level of this tablet (scripts/prepare-sheng-gmu-votes.py).
+constexpr uint32_t kGpuMHz[10] = {0, 220, 295, 348, 401, 475, 550, 615, 680, 719};
+constexpr unsigned kGpuTop = 9;
 extern "C" {
-// [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..12] % of those 10 s at levels 1..8,
-// [13] touch boosts, [14] wake boosts
-volatile uint32_t native_gpu_dcvs[15];
+// [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..13] % of those 10 s at levels 1..9,
+// [14] touch boosts, [15] wake boosts
+volatile uint32_t native_gpu_dcvs[16];
 // Every level change, the newest 256: [0] time (us since boot), [1] from << 56 | to << 48 | reason << 40 | window busy % << 32 | the MHz the window
 // would have needed (32 bits). Reasons: 1 busy over 85 % or 50 ms without a break, 2 more frequency needed, 3 one step down, 4 idle for 80 ms,
 // 5 touch boost, 6 wake boost, 7 raised to the floor, 8 the vote failed.
@@ -1812,7 +1818,13 @@ volatile uint32_t native_gpu_dcvs_log_count;
 // of up to one window (8/16 ms) later at the 348 MHz floor. Only arms while idle: one wakeup per idle period, votes stay on this thread.
 // [0] wakeups by a submission.
 volatile uint32_t native_gpu_dcvs_kicks;
+// X910 night11: the GPU's busy share as a moving average over about a quarter of a second, per mille. Frames that load the GPU
+// little (a ticking clock widget: 1 % busy, and the frame floor held 615 MHz for it all day) get the light floor
+// `x910-gpu-frame-light` (level, default 4 = 401 MHz) instead of sheng-gpu-dcvs-frame-level; CpuFreqProbe reads it for its own floor.
+volatile uint32_t native_gpu_load_permille;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+// X910 night11: touches the test helper injects (CpuFreqProbe's kern.x910_boost): they boost as the digitizer's reports do.
+extern volatile uint32_t x910_synthetic_touches;
 // perf1: the compositor's flips (NativeLegacyDisplay direct scanout) and the GPU submits (NativeAdrenoUserClient method 5).
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
@@ -1841,9 +1853,10 @@ bool gpuVote(unsigned level) {
     native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
     return true;
 }
+static unsigned gGpuTop = kGpuTop;
 unsigned gpuLevelFor(uint64_t mhz) {
     unsigned l = 1;
-    while (l < kGpuTop && kGpuMHz[l] < mhz) ++l;
+    while (l < gGpuTop && kGpuMHz[l] < mhz) ++l;
     return l;
 }
 void gpuPerfTick(uint64_t busyTicks) {
@@ -1891,29 +1904,39 @@ void gpuDcvsThread(void *, wait_result_t) {
     const unsigned hispeedPct = frameAware ? bootArg("sheng-gpu-dcvs-hispeed-pct", 60) : 85;
     const unsigned periodMs = frameAware ? bootArg("sheng-gpu-dcvs-period-ms", 8) : 16;
     const uint64_t idleNs = (uint64_t)(frameAware ? bootArg("sheng-gpu-dcvs-idle-ms", 300) : 80) * 1000000ull;
+    // X910 night11: `x910-gpu-top=<level>` caps the governor (9 = 719 MHz, 8 = 680 MHz). Default 8: at level 9 the heavy frames of an
+    // app opening took 19-21 ms of GPU against 13-16 ms at level 8 (perf69a/perf70a against perf71a, the same animation, 48 % and
+    // 51 % of the window at the top level): the 719 MHz row (Samsung's bin 0 values from the Ubuntu port) runs slower under
+    // sustained load here, so it stays in the table but is not voted.
+    gGpuTop = bootArg("x910-gpu-top", 8);
+    if (gGpuTop < 1 || gGpuTop > kGpuTop) gGpuTop = kGpuTop;
     unsigned frameLevel = bootArg("sheng-gpu-dcvs-frame-level", 7);
-    if (frameLevel > kGpuTop) frameLevel = kGpuTop;
+    if (frameLevel > gGpuTop) frameLevel = gGpuTop;
+    unsigned frameLight = bootArg("x910-gpu-frame-light", 4);
+    if (frameLight > frameLevel) frameLight = frameLevel;
+    uint64_t loadAvg = 0, heavyEnd = 0, heavyAbs = 0;   // per mille << 8
+    nanoseconds_to_absolutetime(500000000ull, &heavyAbs);
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)(frameAware ? bootArg("sheng-gpu-dcvs-frame-ms", 500) : 0) * 1000000ull, &frameAbs);
     uint32_t flips = &native_legacy_direct ? native_legacy_direct[0] : 0, submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
     unsigned floor = bootArg("sheng-gpu-dcvs-min", 3);
     if (floor < 1) floor = 1;
-    if (floor > kGpuTop) floor = kGpuTop;
+    if (floor > gGpuTop) floor = gGpuTop;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
     uint32_t sel = 0;
     io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), &sel);
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), (sel & ~0xffu) | 1u << 5);
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f840), 1);
     io.barrier(io.cookie);
-    unsigned cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : kGpuTop;
+    unsigned cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : gGpuTop;
     native_gpu_dcvs[0] = 1; native_gpu_dcvs[1] = cur;
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
-    uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
+    uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[10] = {};
     unsigned down = 0, hold = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)bootArg("sheng-gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime((uint64_t)(frameAware ? bootArg("sheng-gpu-dcvs-wake-ms", 200) : 50) * 1000000ull, &wakeAbs);
-    uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
+    uint32_t touches = (&native_hid_input_events ? native_hid_input_events[6] : 0) + x910_synthetic_touches;
     bool idle = false;
     const bool tracePerf=bootArg("sheng-gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
@@ -1928,12 +1951,18 @@ void gpuDcvsThread(void *, wait_result_t) {
         lastBusy = busy; lastT = t;
         if (!ns) continue;
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
+        loadAvg += ((busyNs * 1000 / ns) << 8) / 32 - loadAvg / 32;   // 32 windows of 8 ms
+        // perf67a: the average alone answered late (opens 68 fps against 78: the first frames of an animation ran at the light floor
+        // until it crossed 10 %). One window a quarter busy marks the load heavy for half a second.
+        if (busyNs * 4 >= ns) heavyEnd = t + heavyAbs;
+        const bool heavyLoad = t < heavyEnd || (loadAvg >> 8) >= 100;
+        native_gpu_load_permille = heavyLoad ? 1000 : (uint32_t)(loadAvg >> 8);
         const bool active = kicked || busyNs > 0 || gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR);
         const uint64_t need = busyNs * kGpuMHz[cur] * 2 / ns;
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
         unsigned want = cur, reason = 0;
         if (busyNs * 100 > ns * hispeedPct || runNs >= 50000000ull) {
-            want = kGpuTop;reason = 1;
+            want = gGpuTop;reason = 1;
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10);reason = 2;
         } else if (active) {
@@ -1950,23 +1979,24 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (active) idleSince = t;
         if (!active && want == floor) idle = true;
         if (active && idle) {
-            idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+            idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[15] = native_gpu_dcvs[15] + 1;
         }
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
-            if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+        if (boostAbs && (&native_hid_input_events ? native_hid_input_events[6] : 0) + x910_synthetic_touches != touches) {
+            touches = (&native_hid_input_events ? native_hid_input_events[6] : 0) + x910_synthetic_touches;
+            if (t >= touchEnd) native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
             touchEnd = t + boostAbs;
         }
         if (frameAbs) {   // perf1: a new flip or GPU submit since the last window
             const uint32_t f = &native_legacy_direct ? native_legacy_direct[0] : 0, sb = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
             if (f != flips || sb != submits) {flips = f; submits = sb; frameEnd = t + frameAbs;}
         }
-        if (t < touchEnd) {want = kGpuTop;reason = 5;}
+        if (t < touchEnd) {want = gGpuTop;reason = 5;}
         else if (t < wakeEnd) {
-            const unsigned wake = frameAware ? kGpuTop : gpuLevelFor(kGpuMHz[cur] * 2 > 578 ? kGpuMHz[cur] * 2 : 578);
+            const unsigned wake = frameAware ? gGpuTop : gpuLevelFor(kGpuMHz[cur] * 2 > 578 ? kGpuMHz[cur] * 2 : 578);
             if (want < wake) {want = wake;reason = 6;}
         }
-        if (t < frameEnd && want < frameLevel) {want = frameLevel;reason = 9;}
+        {const unsigned frameFloor = heavyLoad ? frameLevel : frameLight;
+         if (t < frameEnd && want < frameFloor) {want = frameFloor;reason = 9;}}
         if (want < floor) {want = floor;reason = 7;}
         if (want != cur) {
             const bool voted = gpuVote(want);
@@ -1986,6 +2016,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
             for (unsigned l = 1; l <= kGpuTop; ++l) {native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}
+            // X910: the 10 s figures on IODeviceTree:/chosen x910-gpu-dcvs (16 ints, as native_gpu_dcvs) for the helper's ioprop.
+            {static IORegistryEntry *chosen; if (!chosen) chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+             uint32_t v[16]; for (unsigned i = 0; i < 16; ++i) v[i] = native_gpu_dcvs[i];
+             if (chosen) if (OSData *d = OSData::withBytes(v, sizeof v)) {chosen->setProperty("x910-gpu-dcvs", d); d->release();}}
             winBusy = winNs = 0;
         }
     }

@@ -98,7 +98,13 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!enabled && !jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
- if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+ // X910 r80: x910-locationd=1 keeps locationd out of the lite list (CoreMotion and location need it; the rest of the list stays).
+ int keep_locationd=0;PE_parse_boot_argn("x910-locationd",&keep_locationd,sizeof(keep_locationd));
+ if(lite)for(const char *c=lite_jobs;*c;) {
+  static const char ld[]="com.apple.locationd,";
+  if(keep_locationd==1 && !strncmp(c,ld,sizeof(ld)-1)){c+=sizeof(ld)-1;continue;}
+  if((error=append_job(&c)))return error;
+ }
  for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}
  strlcat(policy,policy_tail,sizeof(policy));
  const char *directory="/private/var/db/com.apple.xpc.launchd";

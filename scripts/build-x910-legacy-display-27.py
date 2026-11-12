@@ -592,6 +592,12 @@ adsp_objects.append(board_dir / 'X910Bluetooth.o')
 # rot1: FastRPC to the audio DSP (x910-fastrpc=1 channel only, =2 SMMU bypass + sensors domain attach), toward auto-rotation.
 compile_cpp(ROOT / 'kits/x910/X910FastRpc.cpp', board_dir / 'X910FastRpc.o')
 adsp_objects.append(board_dir / 'X910FastRpc.o')
+# iris1: the video core (x910-iris=1..3: power, firmware through PAS, HFI system init), stage 1 of hardware video decode.
+compile_cpp(ROOT / 'kits/x910/X910Iris.cpp', board_dir / 'X910Iris.o')
+# iris2: its IOService and user client classes register late (x910-iris=4), as X910Battery's.
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_X910Iris.cpp',
+     board_dir / 'X910Iris.o', board_dir / 'X910Iris.late.o'])
+adsp_objects.append(board_dir / 'X910Iris.late.o')
 # clk1: the measured core clock (x910-cpu-clock=1).
 compile_cpp(ROOT / 'kits/x910/X910CpuClockProbe.cpp', board_dir / 'X910CpuClockProbe.o')
 adsp_objects.append(board_dir / 'X910CpuClockProbe.o')

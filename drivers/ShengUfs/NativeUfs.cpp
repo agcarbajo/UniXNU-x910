@@ -366,6 +366,16 @@ extern "C" char native_ufs_dpu_streams[8][48] = {};
 extern "C" uint8_t *native_ufs_extra_va;
 extern "C" volatile uint32_t native_ufs_extra_uncached;
 extern "C" volatile uint32_t native_ufs_extra_iova, native_ufs_extra_bytes;
+// X910 iris1 (night 2026-11-11): the video core's DMA window (x910-iris=1), as the WiFi window: streams 0x1940 and 0x1947 on a
+// context bank of their own, native_ufs_iris_bytes of one contiguous buffer seen at native_ufs_iris_iova.
+extern "C" uint8_t *native_ufs_iris_va;
+extern "C" volatile uint32_t native_ufs_iris_iova, native_ufs_iris_bytes, native_ufs_iris_stream[4];
+extern "C" volatile uintptr_t native_ufs_iris_cb;
+// iris2: the same memory through the kernel's ordinary cached mapping (for reading decoded pictures after a cache invalidate), the
+// descriptor (for mapping part of it into a client task) and the offset of the window inside the descriptor.
+extern "C" uint8_t *native_ufs_iris_cva;
+extern "C" IOBufferMemoryDescriptor *native_ufs_iris_md;
+extern "C" volatile uint32_t native_ufs_iris_md_offset;
 extern "C" volatile uint32_t native_ufs_extra_atos[8];
 extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
 extern "C" volatile uint32_t native_ufs_dpu_state;
@@ -1270,6 +1280,121 @@ static bool hostBringUp (const char **why)
     }
     native_ufs_extra_stream = 0x80000000U | extraReport[0];
   }
+  // X910 iris1 (x910-iris=1 or more): the video core (Iris, video-codec@aa00000) addresses 32 bits below 0xe0000000 through streams
+  // 0x1940 and 0x1947 (sm8550.dtsi iommus), and Linux keeps its IOVA under 0x25800000 for the secure pools. Both streams get a
+  // pass-through match first (as every stream here) and then a bank of their own with a stage 1 table: 2 MiB blocks from
+  // kIrisIova onto one contiguous buffer, set up at the same moment and by the same code path as the WiFi window (the stream
+  // match registers are not safe to touch later from another thread). The firmware image itself lives in the PAS carveout
+  // (0x9bb00000), not here. X910Iris.cpp uses the window for the HFI queues and, later, the bitstream and picture buffers.
+  uint32_t iris = 4;   // use28: on by default, as X910Iris.cpp
+  if (!PE_parse_boot_argn ("x910-iris", &iris, sizeof (iris))) iris = 4;
+  if (iris >= 1) {
+    static OSSharedPtr<IOMemoryMap> irisMap, irisMap2;
+    uint32_t irisReport[3] = { 0, 0, 0 }, irisReport2[3] = { 0, 0, 0 };
+    // smmuBypassStream panics on a plan it cannot carry out (right for the boot disk, wrong for an optional device): the plan of
+    // each stream is looked at first, and the window is left out when either fails ([3] = 0xdead0000 | stream index).
+    bool irisPlanned = true;
+    {
+      OSSharedPtr<IOMemoryMap> planMap;
+      const uintptr_t planSmmu = mapPhys (0x15000000ULL, 0xd0000, planMap);
+      const uint16_t streams[2] = { 0x1940, 0x1947 };
+      for (unsigned i = 0; i < 2 && irisPlanned; ++i) {
+        if (!planSmmu || planUfsSmmu (streams[i], 0x9bb00000ULL, 0x700000ULL, [planSmmu](unsigned offset) { return read32 (planSmmu, offset); }).error) {
+          irisPlanned = false;
+          native_ufs_iris_stream[3] = 0xdead0000U | i;
+        }
+      }
+    }
+    if (irisPlanned) {
+      smmuBypassStream (0x1940, irisMap, irisReport, 0x9bb00000ULL, 0x700000ULL);
+      // The second stream is planned again now that the first holds a bank.
+      if (planUfsSmmu (0x1947, 0x9bb00000ULL, 0x700000ULL, [](unsigned offset) { return read32 (irisMap->getVirtualAddress (), offset); }).error) {
+        irisPlanned = false;
+        native_ufs_iris_stream[3] = 0xdead0002U;
+      } else {
+        smmuBypassStream (0x1947, irisMap2, irisReport2, 0x9bb00000ULL, 0x700000ULL);
+      }
+      native_ufs_iris_stream[0] = 0x80000000U | irisReport[0];
+      native_ufs_iris_stream[1] = 0x80000000U | irisReport2[0];
+    }
+    // x910-iris-mb: the window in MiB (default 256, 64 to 256: the level 2 table entries from 0x30000000 up to 0x40000000). One
+    // 1080p decode session needs about 100 MiB (reference, work and picture buffers), a 4K one about 260.
+    constexpr uint32_t kIrisIova = 0x30000000U, kIrisBlock = 2U << 20;
+    uint32_t irisMb = 256;
+    if (!PE_parse_boot_argn ("x910-iris-mb", &irisMb, sizeof (irisMb)) || irisMb < 64 || irisMb > 256) irisMb = 256;
+    // One contiguous run; half the size is tried when the first request cannot be met (down to 64 MiB).
+    uint32_t kIrisBlocks = irisMb / 2;
+    IOBufferMemoryDescriptor *irisBuffer = nullptr;
+    for (; irisPlanned && !irisBuffer && kIrisBlocks >= 32; kIrisBlocks = irisBuffer ? kIrisBlocks : kIrisBlocks / 2)
+      irisBuffer = IOBufferMemoryDescriptor::inTaskWithOptions (
+        kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+        static_cast<IOOptionBits> (kIOMemoryMapperNone), (kIrisBlocks + 1) * kIrisBlock, kIrisBlock);
+    IOBufferMemoryDescriptor *irisTables = IOBufferMemoryDescriptor::inTaskWithOptions (
+      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, 4096);
+    unsigned irisBank = 0xffffffffU;
+    if (irisMap && irisPlanned) {
+      const uintptr_t base = irisMap->getVirtualAddress ();
+      const uint32_t idr0 = read32 (base, 0x20), idr1 = read32 (base, 0x24);
+      const unsigned banks = idr1 & 255, groups = (idr0 & 255) < 128 ? (idr0 & 255) : 128;
+      const unsigned pagesBefore = 1U << (((idr1 >> 28) & 7) + 1);
+      // The highest bank below the top (the shared pass-through bank) that translates nothing and that no valid match points at.
+      for (unsigned candidate = banks - 1; candidate-- > 0 && irisBank == 0xffffffffU;) {
+        bool used = (read32 (base + (pagesBefore + candidate) * 4096, 0x0) & 1) != 0;
+        for (unsigned g = 0; g < groups && !used; g++)
+          if ((read32 (base, 0x800 + 4 * g) & 0x80000000U) && (read32 (base, 0xc00 + 4 * g) & 255) == candidate) used = true;
+        if (!used) irisBank = candidate;
+      }
+    }
+    native_ufs_iris_stream[2] = irisBank;
+    if (irisBuffer && irisTables && irisMap && irisPlanned && irisBank != 0xffffffffU && irisBank != (report[0] >> 16)) {
+      uint8_t *bva = static_cast<uint8_t *> (irisBuffer->getBytesNoCopy ());
+      uint64_t bpa = irisBuffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+      const uint64_t shift = (kIrisBlock - (bpa & (kIrisBlock - 1))) & (kIrisBlock - 1);
+      bva += shift; bpa += shift;
+      bzero (irisBuffer->getBytesNoCopy (), (kIrisBlocks + 1) * kIrisBlock);
+      uint64_t *l1 = static_cast<uint64_t *> (irisTables->getBytesNoCopy ());
+      uint64_t *l2 = l1 + 512;
+      bzero (l1, 8192);
+      const uint64_t tablesPa = irisTables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+      l1[kIrisIova >> 30] = (tablesPa + 4096) | 3;
+      for (uint32_t i = 0; i < kIrisBlocks; ++i)   // block, non-global, AF, inner shareable, read/write for unprivileged requesters, attribute 0
+        l2[((kIrisIova >> 21) & 511) + i] = (bpa + i * kIrisBlock) | (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1;
+      for (uint32_t off = 0; off < 8192; off += 64) __asm__ volatile ("dc civac, %0" :: "r" (reinterpret_cast<uint8_t *> (l1) + off) : "memory");
+      __asm__ volatile ("dsb sy" ::: "memory");
+      const uintptr_t smmuBase = irisMap->getVirtualAddress ();
+      const unsigned pages = 1U << (((read32 (smmuBase, 0x24) >> 28) & 7) + 1);
+      write32 (smmuBase, 0x1800 + 4 * irisBank, 1);
+      write32 (smmuBase, 0x1000 + 4 * irisBank, 0x10000);
+      write32 (smmuBase, 0xc00 + 4 * (irisReport[0] & 0xffff), irisBank);
+      write32 (smmuBase, 0xc00 + 4 * (irisReport2[0] & 0xffff), irisBank);
+      __asm__ volatile ("dsb sy" ::: "memory");
+      const uintptr_t cb = smmuBase + (pages + irisBank) * 4096;
+      write32 (cb, 0x0, 0);
+      write32 (cb, 0x20, static_cast<uint32_t> (tablesPa)); write32 (cb, 0x24, static_cast<uint32_t> (tablesPa >> 32));
+      write32 (cb, 0x10, 5);                              // TCR2: 48-bit output
+      write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, 4 KiB granule, no TTBR1
+      write32 (cb, 0x38, 0xff);                           // MAIR attribute 0: write-back
+      write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);     // TLB invalidate all, sync
+      __asm__ volatile ("dsb sy" ::: "memory");
+      write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE
+      __asm__ volatile ("dsb sy; isb" ::: "memory");
+      native_ufs_iris_stream[0] = 0x80000000U | (irisReport[0] & 0xffff) | (irisBank << 16);
+      native_ufs_iris_stream[1] = 0x80000000U | (irisReport2[0] & 0xffff) | (irisBank << 16);
+      // The CPU's view: uncached, so the firmware and the host see each other's queue writes at once.
+      for (uint64_t off = 0; off < (kIrisBlocks + 1) * static_cast<uint64_t> (kIrisBlock); off += 64)
+        __asm__ volatile ("dc civac, %0" :: "r" (static_cast<uint8_t *> (irisBuffer->getBytesNoCopy ()) + off) : "memory");
+      __asm__ volatile ("dsb sy" ::: "memory");
+      IOMemoryMap *wc = irisBuffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+      native_ufs_iris_va = wc ? reinterpret_cast<uint8_t *> (wc->getVirtualAddress ()) + (bva - static_cast<uint8_t *> (irisBuffer->getBytesNoCopy ())) : bva;
+      native_ufs_iris_bytes = kIrisBlocks * kIrisBlock;
+      native_ufs_iris_cva = bva;
+      native_ufs_iris_md = irisBuffer;
+      native_ufs_iris_md_offset = static_cast<uint32_t> (shift);
+      native_ufs_iris_iova = kIrisIova;
+      native_ufs_iris_cb = cb;
+    }
+  }
   // The display's streams (sheng-dpu=2 or more, or sheng-dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
   // <&apps_smmu 0x1c00 0x2>`), the first step of letting the display fetch the compositor's pages. Nothing is written.
   uint32_t dpu = 0, scanout = 0;
@@ -1579,6 +1704,14 @@ extern "C" volatile uint32_t native_ufs_extra_stream = 0;
 extern "C" uint8_t *native_ufs_extra_va = nullptr;
 extern "C" volatile uint32_t native_ufs_extra_uncached = 0;
 extern "C" volatile uint32_t native_ufs_extra_iova = 0, native_ufs_extra_bytes = 0;
+// X910 iris1: [0] slot | bank << 16 of stream 0x1940 (bit 31 set once planned), [1] the same for 0x1947, [2] the bank chosen
+// (0xffffffff: none free), [3] pages translated wrongly or faulting in the self check.
+extern "C" uint8_t *native_ufs_iris_va = nullptr;
+extern "C" volatile uint32_t native_ufs_iris_iova = 0, native_ufs_iris_bytes = 0, native_ufs_iris_stream[4] = {0, 0, 0, 0};
+extern "C" volatile uintptr_t native_ufs_iris_cb = 0;
+extern "C" uint8_t *native_ufs_iris_cva = nullptr;
+extern "C" IOBufferMemoryDescriptor *native_ufs_iris_md = nullptr;
+extern "C" volatile uint32_t native_ufs_iris_md_offset = 0;
 extern "C" volatile uint32_t native_ufs_extra_atos[8] = { 0, 0, 0, 0 };
 // The display streams' state as the boot loader left it (sheng-dpu=2): [0] bit 31 read, stream-match groups | valid ones << 8 | context banks << 16;
 // [1] sCR0, [2] IDR0, [3] IDR1; for 0x1c00 at [4] and 0x1c02 at [13]: group | bank << 16 (all ones: no match), SMR, S2CR, CBAR, CBA2R, SCTLR,

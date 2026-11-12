@@ -21,3 +21,13 @@ zzzzzzzzzzzzzzzz-x910-vmm-user.patch
 zzzzzzzzzzzzzzzzz-x910-rt-quantum.patch
 zzzzzzzzzzzzzzzzzz-x910-el0-nojop.patch
 zzzzzzzzzzzzzzzzzzz-x910-union-readdir-eof.patch
+zzzzzzzzzzzzzzzzzzzz-x910-apps4.patch
+zzzzzzzzzzzzzzzzzzzzz-x910-sigp-assert.patch
+# ram3: a memory window over 8 GiB gets a 4 GiB compressor pool (kernel map VA next to the 24 GiB zone map).
+zzzzzzzzzzzzzzzzzzzzzz-x910-compressor-cap.patch
+# x3: the X3 is the preferred core of the P pset (x910-cpu-prefer, default 0x80).
+zzzzzzzzzzzzzzzzzzzzzzz-x910-x3-prefer.patch
+# lskeep: the LaunchServices database survives a boot when the helper marked it whole (ls-keep) and no app file changed.
+zzzzzzzzzzzzzzzzzzzzzzzz-x910-ls-keep.patch
+# iris2: the addon's videodecoders/ over /System/Library/VideoDecoders (H8.videodecoder, the plug-in over the Iris decode service).
+zzzzzzzzzzzzzzzzzzzzzzzzz-x910-videodecoders-union.patch

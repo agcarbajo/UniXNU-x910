@@ -12,7 +12,7 @@ panel backlight service instead of running VMBLControl for a VM host; AMFI (kern
  
  /* Translate hypercall error code to syscall error code */
  static int
-@@ -147,6 +149,28 @@
+@@ -147,6 +149,32 @@
  #endif
  
  	vmm_present = !!vmm_present;
@@ -33,7 +33,11 @@ panel backlight service instead of running VMBLControl for a VM host; AMFI (kern
 +			(void) PE_parse_boot_argn("x910-vmm-user", &mode, sizeof(mode));
 +			x910_vmm_user = mode;
 +		}
-+		if (x910_vmm_user == 1 || (x910_vmm_user == 2 && strncmp(proc_best_name(req->p), "backboardd", sizeof("backboardd")) == 0)) {
++		const char *x910_name = proc_best_name(req->p);
++		/* X910 fp3: FairPlay's daemons too; told "virtual", fairplayd.A2 exits at once (the paravirtual AvpFairPlay path?). */
++		bool x910_real = !strcmp(x910_name, "backboardd") || !strcmp(x910_name, "fairplayd.A2") || !strcmp(x910_name, "adid") ||
++		    !strcmp(x910_name, "fairplaydeviceidentityd");
++		if (x910_vmm_user == 1 || (x910_vmm_user == 2 && x910_real)) {
 +			vmm_present = 0;
 +		}
 +	}

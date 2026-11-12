@@ -1,0 +1,22 @@
+X910 sigp1 (r65): a secondary core can take sheng_sigp_recover() (another core's xcall clears its SIGPdisabled, believing the self-IPI lost)
+before processor_cpu_reinit enables its interrupts; the boot assertion that SIGPdisabled is still set then stopped that core in the
+panic screen (q1, boot without the entry probe's colour bars, whose painting had delayed every core's start). The recovered state is
+accepted there: the pending signal's IPI is taken when interrupts are enabled, as the self-IPI is.
+
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -943,7 +943,13 @@
+ 	if (enabled) {
+ 		assert((getCpuDatap()->cpu_signal & SIGPdisabled) == 0);
+ 	} else {
+-		assert3u(getCpuDatap()->cpu_signal, ==, SIGPdisabled);
++		/* x910 sigp1: sheng_sigp_recover() clears SIGPdisabled of a core in InitState|StartedState when another core's xcall finds it
++		 * still set (a lost self-IPI). A secondary core is in that state from cpu_start until processor_cpu_reinit enables its
++		 * interrupts, so an xcall in that window recovers it early: SIGPdisabled is gone and the signal is pending (r64 q1 boot:
++		 * "0x8 == 0x80000000" here, one core stopped in the panic screen). The IPI that carries the signal is taken once interrupts
++		 * are enabled just below, as the self-IPI would have been, so a recovered state is accepted. */
++		__assert_only uint32_t signals = getCpuDatap()->cpu_signal;
++		assert(signals == SIGPdisabled || (signals & SIGPdisabled) == 0);
+ 	}
+ }
+ 

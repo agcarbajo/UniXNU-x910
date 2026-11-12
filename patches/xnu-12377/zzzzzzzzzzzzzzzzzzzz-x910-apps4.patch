@@ -1,0 +1,186 @@
+X910 apps4 (r64): x910-apps=4 merges the two Geometry Dash menu entries. With x910-apps=1 the owner's apps were a second union view
+over owner-staged-apps' view on /Applications and the staged system apps' widgets lost their containing app in LaunchServices; without
+that union Geometry Dash could not be launched. x910-apps=4 mounts one union view over /Applications from Data's /private/var/ngpu/apps4,
+which holds a copy of the OS volume's staged system apps (made once before launchd, through the vnode the Data mount covers, with the
+sheng-staged-apps copier; marker /private/var/db/.x910-apps4) and a copy of the addon's Geometry Dash (copied again when its executable
+or Info.plist changes size). owner-staged-apps is ignored under x910-apps=4. Nothing of Apple's is changed: the copies keep their
+CDHashes, which the static trust cache already holds.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8740,6 +8740,15 @@
+ 		    "/System/Library/CoreServices/SpringBoard.app/Info.plist", "/System/Library/CoreServices/GeometryJump.app/Info.plist",
+ 		    &native_gpu_addon6_stage, &native_gpu_addon6_status);
+ 		printf("x910: owner apps CoreServices mount stage %d status %d\n", native_gpu_addon6_stage, native_gpu_addon6_status);
++	} else if (owner_apps == 4) {
++		/* apps4 (r64): the only union view over /Applications, from Data's ngpu/apps4 (the staged system apps and Geometry Dash,
++		 * copied there by native_x910_apps4_copy and native_x910_apps4_gd; owner-staged-apps is skipped). Stage 5: the staged
++		 * copy shows through. */
++		static const char apps4_source[] = "/private/var/ngpu/apps4", apps4_point[] = "/Applications";
++		native_gpu_addon_mount(p, scratch, 0x600, apps4_source, sizeof(apps4_source), apps4_point, sizeof(apps4_point),
++		    "/Applications/Preferences.app/Info.plist", "/Applications/Weather.app/Info.plist", &native_gpu_addon6_stage,
++		    &native_gpu_addon6_status);
++		printf("x910: apps4 union mount stage %d status %d\n", native_gpu_addon6_stage, native_gpu_addon6_status);
+ 	} else if (owner_apps == 1) {
+ 		static const char apps_source[] = "/private/var/ngpu/apps", apps_point[] = "/Applications";
+ 		native_gpu_addon_mount(p, scratch, 0x600, apps_source, sizeof(apps_source), apps_point, sizeof(apps_point),
+@@ -9073,6 +9082,140 @@
+ 	vnode_put(vp);
+ }
+ 
++/* X910 apps4 (r64): with x910-apps=1 a second union view (the owner's apps) lay over owner-staged-apps' view on /Applications and the
++ * staged apps' widgets lost their containing app; without it Geometry Dash could not be launched. x910-apps=4 gives /Applications a
++ * single union view again, from Data's /private/var/ngpu/apps4, which holds a copy of the OS volume's staged system apps (made once,
++ * through the vnode the Data mount covers, as sheng-staged-apps does; marker /private/var/db/.x910-apps4) and of the addon's Geometry
++ * Dash (copied again whenever the size of its executable or Info.plist changes). owner-staged-apps is ignored under x910-apps=4. The
++ * copies keep their CDHashes, so the static trust cache still covers the staged apps.
++ * Boot log: stage 1 copying, 2 copied, 3 copied before, -1 no source, -2 copy failed; gd 1 copied, 2 unchanged, negative errno. */
++volatile int native_x910_apps4_stage = 0, native_x910_apps4_gd = 0;
++static uint32_t
++native_x910_apps_mode(void)
++{
++	uint32_t mode = 0;
++	(void)PE_parse_boot_argn("x910-apps", &mode, sizeof(mode));
++	return mode;
++}
++/* Copies the tree below SOURCE into the Data directory DEST (made if missing). */
++static int
++native_x910_apps4_tree(proc_t p, user_addr_t scratch, vnode_t source, const char *dest, vfs_context_t ctx)
++{
++	const uint32_t chunk = 1024 * 1024;
++	uint8_t *buffer = kalloc_data(chunk, Z_WAITOK);
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	int error = (buffer && path) ? 0 : ENOMEM;
++	if (!error) {
++		strlcpy(path, dest, MAXPATHLEN);
++		error = native_staged_apps_mkdir(p, scratch, path);
++	}
++	if (!error) {
++		int failed = native_staged_apps_failed;
++		native_staged_apps_walk(p, scratch, source, path, MAXPATHLEN, buffer, chunk, ctx);
++		if (native_staged_apps_failed != failed) {
++			error = native_staged_apps_error ? native_staged_apps_error : EIO;
++		}
++	}
++	if (buffer) {
++		kfree_data(buffer, chunk);
++	}
++	if (path) {
++		kfree_data(path, MAXPATHLEN);
++	}
++	return error;
++}
++static void
++native_x910_apps4_copy(proc_t p, user_addr_t scratch, mount_t data_mount)
++{
++	if (native_x910_apps_mode() != 4) {
++		return;
++	}
++	static const char marker[] = "/private/var/db/.x910-apps4";
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP, covered = data_mount->mnt_vnodecovered;
++	if (!vnode_lookup(marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++		vnode_put(vp);
++		native_x910_apps4_stage = 3;
++		printf("x910: apps4 staged copy made before\n");
++		return;
++	}
++	int error = covered ? vnode_getwithref(covered) : ENOENT;
++	if (!error) {
++		error = vnode_lookupat("staged_system_apps", VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &vp, ctx, covered);
++		vnode_put(covered);
++	}
++	if (!error && vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		error = ENOTDIR;
++	}
++	if (error) {
++		native_x910_apps4_stage = -1;
++		printf("x910: apps4 no staged source error %d\n", error);
++		return;
++	}
++	native_x910_apps4_stage = 1;
++	error = native_x910_apps4_tree(p, scratch, vp, "/private/var/ngpu/apps4", ctx);
++	vnode_put(vp);
++	if (!error) {
++		vnode_t mark = NULLVP;
++		error = vnode_open(marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &mark, ctx);
++		if (!error) {
++			error = vnode_close(mark, FWRITE, ctx);
++		}
++	}
++	native_x910_apps4_stage = error ? -2 : 2;
++	printf("x910: apps4 staged copy stage %d error %d dirs %d files %d MiB %d failed %d\n", native_x910_apps4_stage, error,
++	    native_staged_apps_dirs, native_staged_apps_files, native_staged_apps_mib, native_staged_apps_failed);
++}
++static off_t
++native_x910_apps4_size(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	off_t size = -1;
++	if (!vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		if (!vnode_getattr(vp, &va, ctx) && VATTR_IS_SUPPORTED(&va, va_data_size)) {
++			size = (off_t)va.va_data_size;
++		}
++		vnode_put(vp);
++	}
++	return size;
++}
++/* After the addon is installed: Geometry Dash into apps4 when it is missing there or the addon brought another build. */
++static void
++native_x910_apps4_gd_sync(proc_t p, user_addr_t scratch)
++{
++	if (native_x910_apps_mode() != 4) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_current();
++	off_t exe = native_x910_apps4_size("/private/var/ngpu/apps/GeometryJump.app/GeometryJump", ctx);
++	off_t plist = native_x910_apps4_size("/private/var/ngpu/apps/GeometryJump.app/Info.plist", ctx);
++	int error = 0;
++	if (exe < 0) {
++		error = ENOENT;
++	} else if (exe == native_x910_apps4_size("/private/var/ngpu/apps4/GeometryJump.app/GeometryJump", ctx) &&
++	    plist == native_x910_apps4_size("/private/var/ngpu/apps4/GeometryJump.app/Info.plist", ctx)) {
++		native_x910_apps4_gd = 2;
++	} else {
++		vnode_t source = NULLVP;
++		error = vnode_lookup("/private/var/ngpu/apps/GeometryJump.app", VNODE_LOOKUP_NOFOLLOW, &source, ctx);
++		if (!error) {
++			error = native_x910_apps4_tree(p, scratch, source, "/private/var/ngpu/apps4/GeometryJump.app", ctx);
++			vnode_put(source);
++		}
++		if (!error) {
++			native_x910_apps4_gd = 1;
++		}
++	}
++	if (error) {
++		native_x910_apps4_gd = -error;
++	}
++	printf("x910: apps4 geometry dash %d files %d failed %d\n", native_x910_apps4_gd, native_staged_apps_files, native_staged_apps_failed);
++}
++
+ /* The deletable system apps (Weather, Calendar, Notes, Maps, ...) ship in the OS volume's /private/var/staged_system_apps: a restore copies
+  * that directory into the Data volume, and the first boot's data migration (SystemAppMigrator) installs the apps from there. An owner
+  * Data seed marks the migration done (it takes over 20 minutes here), so with boot-arg owner-staged-apps=1 the sealed directory itself is
+@@ -9085,7 +9228,7 @@
+ native_staged_apps_union(proc_t p, user_addr_t scratch)
+ {
+ 	uint32_t enabled = 0;
+-	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
++	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1 || native_x910_apps_mode() == 4) {
+ 		return;
+ 	}
+ 	static const char source[] = "/private/var/staged_system_apps", point[] = "/Applications";
+@@ -9153,7 +9296,9 @@
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	if (!error) native_x910_apps4_copy(p, scratch, data_mount);
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
++	if (!error) native_x910_apps4_gd_sync(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
+ 	if (data_root) vnode_put(data_root);

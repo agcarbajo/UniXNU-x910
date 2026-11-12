@@ -1,0 +1,29 @@
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -822,8 +822,17 @@
+ 	}
+ 
+ 	vm_compressor_swap_init_swap_file_limit();
++	/*
++	 * X910 (4 KiB pages, no ARM_LARGE_MEMORY): a memory window over 8 GiB leaves the kernel map too little VA for a compressor
++	 * pool as large as memory next to the 24 GiB zone map (ram2, 12 GiB: kmem_range_init found no hole for kmem_ptr_range_0).
++	 * Such a window gets a 4 GiB pool unless vm_compression_limit names another size.
++	 */
++	bool x910_pool_cap = false;
+ 	if (vm_compression_limit) {
+ 		compressor_pool_size = ptoa_64(vm_compression_limit);
++	} else if (max_mem > (8ULL << 30)) {
++		compressor_pool_size = 4ULL << 30;
++		x910_pool_cap = true;
+ 	}
+ 
+ 	compressor_pool_max_size = C_SEG_MAX_LIMIT;
+@@ -862,7 +871,7 @@
+ 		compressor_pool_max_size = max_mem;
+ 	}
+ 
+-	if (vm_compression_limit == 0) {
++	if (vm_compression_limit == 0 && !x910_pool_cap) {
+ 		compressor_pool_size = max_mem;
+ 	}
+ 

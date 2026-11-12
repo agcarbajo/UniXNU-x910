@@ -804,8 +804,15 @@ constexpr unsigned kWcdResetPin = 108;
 void micStage(int s) {native_mic_stats[0] = s;}
 void micFail(int s) {native_mic_stats[0] = -s;}
 
+// r77: active TCS 2 is shared by micRail and x910_rpmh_ldo_on (the sensors' rails), one request at a time.
+volatile int gTcs2Busy;
+void tcs2Take() {while (__atomic_exchange_n(&gTcs2Busy, 1, __ATOMIC_ACQUIRE)) IOSleep(1);}
+void tcs2Give() {__atomic_store_n(&gTcs2Busy, 0, __ATOMIC_RELEASE);}
+
 // The codec's 1.8 V rail (vreg_l15b_1p8) through active TCS 2 of the apps RSC (0: the WiFi bring-up, 1: the DSP's proxy votes).
 bool micRail() {
+    tcs2Take();
+    struct Give {~Give() {tcs2Give();}} give;
     // A copy of the command database, held only while the rail is voted (a static copy would sit in the kernel's __DATA).
     constexpr size_t kDbSize = 0x20000;
     struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kDbSize);}} copy;
@@ -832,6 +839,35 @@ bool micRail() {
     send(res.address + 4, 1);
     native_mic_stats[2] = 3;
     return true;
+}
+
+// r77: an LDO (by its command-db name, e.g. ldob1) voted on in high power mode at mv through active TCS 2, as micRail does ldob15.
+extern "C" int x910_rpmh_ldo_on(const char *name, uint32_t mv) {
+    tcs2Take();
+    struct Give {~Give() {tcs2Give();}} give;
+    constexpr size_t kDbSize = 0x20000;
+    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kDbSize);}} copy;
+    uint8_t *const db = copy.bytes;
+    if (!db) return -1;
+    Region dbw, rsc;
+    if (!mapRegion(0x81c60000ULL, kDbSize, dbw)) return -2;
+    for (size_t i = 0; i < kDbSize; i += 4) {const uint32_t w = rd32(dbw.va, (uint32_t)i); memcpy(db + i, &w, 4);}
+    QcomRpmhResource res;
+    if (qcom_cmd_db_find(db, kDbSize, name, &res)) return -3;
+    if (!mapRegion(0x17a20000ULL, 0x10000, rsc)) return -4;
+    const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
+    auto send = [&](uint32_t address, uint32_t value) {
+        QcomRpmhWrite writes[16];
+        const unsigned n = qcom_rpmh_active_request(&layout, 2, &address, &value, 1, writes, 16);
+        for (unsigned i = 0; i < n; ++i) wr32(rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+        IOSleep(2);
+        const unsigned m = qcom_rpmh_finish(&layout, 2, writes, 16);
+        for (unsigned i = 0; i < m; ++i) wr32(rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+    };
+    send(res.address + 8, 7);       // high power mode
+    send(res.address, mv);
+    send(res.address + 4, 1);
+    return 0;
 }
 
 // The PRM commands go out from the PRM's own port, as its client sends them (i504: from our port the first vote was refused with status 1).

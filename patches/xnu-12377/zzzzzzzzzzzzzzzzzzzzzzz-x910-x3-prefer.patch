@@ -1,0 +1,78 @@
+X910 x3 (night 2026-11-11): prefer the Cortex-X3 inside the P pset. perf60a: the render server thread spends 6-9 ms of CPU per
+heavy frame and lands on whichever P core has the lowest number (the A715s); the edge scheduler already honours per-pset
+preferred/migration CPU masks (CLPC core rotation), which nothing sets on this board. Needs armcpu-edge=1 (ArmCpu calls
+ml_cpu_init_completed only then). x910_x3_stats counts choose_processor outcomes (IODeviceTree:/chosen x910-x3).
+
+--- a/osfmk/kern/sched_clutch.c	2026-11-11 04:32:20
++++ b/osfmk/kern/sched_clutch.c	2026-11-11 04:32:20
+@@ -6388,6 +6388,32 @@
+ 			os_atomic_or(&sched_edge_p_core_map, pset->cpu_bitmask, relaxed);
+ 		} else {
+ 			os_atomic_or(&sched_edge_non_p_core_map, pset->cpu_bitmask, relaxed);
++		}
++	}
++	/*
++	 * X910 x3: the P pset holds two A715, two A710 and the X3 (cpu 7, 3.36 GHz), and choose_processor takes the lowest numbered
++	 * idle core, so the fastest core ran last. The perfcontrol rotation masks, which no performance controller sets here, make
++	 * the cores of x910-cpu-prefer (default 0x80) the first idle choice of their pset and let a thread leave another core of
++	 * the pset for an idle preferred one (wakeup hint, quantum expiry).
++	 */
++	{
++		extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++		/* [0] P pset id + 1, [1] its CPUs, [2] the preferred ones, [3] pset types (a byte each); choose_processor: [4] preferred idle
++		 * core taken, [5] idle hint kept, [6] idle hint left for a preferred core, [7] another idle core, [8] no idle core. */
++		extern volatile uint64_t x910_x3_stats[9];
++		uint32_t x910_prefer = 0x80;
++		PE_parse_boot_argn("x910-cpu-prefer", &x910_prefer, sizeof(x910_prefer));
++		for (int pset_id = 0; pset_id < sched_num_psets; pset_id++) {
++			processor_set_t pset = pset_for_id(pset_id);
++			cpumap_t fast = pset->cpu_bitmask & (cpumap_t)x910_prefer;
++			if (pset->pset_type == PSET_AMP_P && fast != 0 && fast != pset->cpu_bitmask) {
++				pset->perfcontrol_cpu_preferred_bitmask = fast;
++				pset->perfcontrol_cpu_migration_bitmask = pset->cpu_bitmask & ~fast;
++				x910_x3_stats[0] = (uint64_t)pset_id + 1;
++				x910_x3_stats[1] = pset->cpu_bitmask;
++				x910_x3_stats[2] = fast;
++			}
++			x910_x3_stats[3] |= (uint64_t)pset->pset_type << (8 * pset_id);
+ 		}
+ 	}
+ 	/* Build policy table for setting edge weight tunables based on pset types */
+--- a/osfmk/kern/sched_prim.c	2026-11-11 04:32:20
++++ b/osfmk/kern/sched_prim.c	2026-11-11 04:32:20
+@@ -5097,6 +5097,8 @@
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++/* X910 x3: see sched_edge_cpu_init_completed. Racy counters, diagnostics only. */
++volatile uint64_t x910_x3_stats[9];
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5144,8 +5146,10 @@
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++						x910_x3_stats[5]++;
+ 						return processor;
+ 					}
++					x910_x3_stats[6]++;
+ 				}
+ 				processor = PROCESSOR_NULL;
+ 				break;
+@@ -5226,6 +5230,7 @@
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			pset->cpu_preferred_last_chosen = cpuid;
++			x910_x3_stats[4]++;
+ 			return processor;
+ 		}
+ 
+@@ -5251,6 +5256,7 @@
+ 		cpuid = lsb_first(idle_map);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
++			x910_x3_stats[7]++;
+ 			return processor;
+ 		}
+ 

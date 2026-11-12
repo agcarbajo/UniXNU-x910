@@ -1,0 +1,79 @@
+X910 lskeep (night 2026-11-11): keep the LaunchServices database across boots when it is known whole.
+The bring-up patch drops it at every boot so the staged system apps register; the rebuild loads the system for minutes
+after every boot. The helper creates /private/var/ngpu/ls-keep-<x910-apps>-<owner-staged-apps> once the database is whole and
+saved; the kernel then skips the drop unless an app file of the addon changed or x910-ls-drop=1.
+
+--- a/bsd/kern/kern_exec.c	2026-11-11 03:40:58
++++ b/bsd/kern/kern_exec.c	2026-11-11 06:36:57
+@@ -8283,6 +8283,10 @@
+ volatile int native_gpu_addon_same = 0;
+ volatile int native_gpu_addon_failed = 0;
+ volatile int native_gpu_addon_error = 0;
++/* X910 lskeep: files under apps/ (the owner apps LaunchServices registers) written at this boot, i.e. new or changed. */
++volatile int native_gpu_addon_apps_written = 0;
++/* X910 lskeep: why the store was kept or not: calls << 24 | marker open errno << 8 | marker matched << 1 | kept. */
++volatile int native_ls_keep_debug = 0;
+ static int
+ native_gpu_addon_equal(vnode_t vp, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
+ {
+@@ -8459,6 +8463,9 @@
+ 			native_gpu_addon_error = error;
+ 		} else {
+ 			native_gpu_addon_written++;
++			if (!strncmp(name, "apps/", 5)) {
++				native_gpu_addon_apps_written++;
++			}
+ 		}
+ 		at += (packed + 7) & ~7ULL;
+ 	}
+@@ -8616,6 +8623,50 @@
+ 	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
+ 		                              "/private/var/containers/Data/System"};
+ 	static const char prefix[] = "com.apple.LaunchServices-";
++	/* X910 lskeep (night 2026-11-11): rebuilding the database at every boot costs minutes of load after each one (perf60a/perf62a:
++	 * 6 cores busy at 170 s; lsd, launchd at 90 %, iconservicesagent re-rendering every icon with 1700 GPU jobs, chronod reloading
++	 * every widget). The database is kept when the helper marked the previous boot's one whole and saved
++	 * (/private/var/ngpu/ls-keep holding this boot's app arguments), no app file of the addon changed, and x910-ls-drop is not 1.
++	 * The marker is spent here either way, so a boot that never reaches the helper's check drops the database at the next one.
++	 * Status -3: kept. */
++	{
++		/* perf69a: the marker opened but its text, read with vn_rdwr into a stack buffer, never compared equal; the arguments
++		 * are in its name now (ls-keep-<x910-apps>-<owner-staged-apps>) and only its presence is looked up. */
++		static int decided;
++		native_ls_keep_debug += 1 << 24;
++		if (decided) {
++			return;
++		}
++		decided = 1;
++		uint32_t force = 0, apps = 0, staged = 0;
++		PE_parse_boot_argn("x910-ls-drop", &force, sizeof(force));
++		PE_parse_boot_argn("x910-apps", &apps, sizeof(apps));
++		PE_parse_boot_argn("owner-staged-apps", &staged, sizeof(staged));
++		char marker[64];
++		snprintf(marker, sizeof(marker), "/private/var/ngpu/ls-keep-%u-%u", apps, staged);
++		vnode_t marker_vp = NULLVP;
++		int keep = 0;
++		int marker_error = vnode_lookup(marker, 0, &marker_vp, vfs_context_current());
++		native_ls_keep_debug |= (marker_error & 0xff) << 8;
++		if (!marker_error) {
++			vnode_put(marker_vp);
++			keep = 1;
++			struct unlink_args spent = {.path = scratch + 0xc00};
++			int32_t result = 0;
++			if (!copyout(marker, spent.path, strlen(marker) + 1)) {
++				unlink(p, &spent, &result);
++			}
++		}
++		native_ls_keep_debug |= keep << 1;
++		if (keep && force != 1 && native_gpu_addon_files > 0 && native_gpu_addon_apps_written == 0 && native_gpu_addon_failed == 0) {
++			native_ls_keep_debug |= 1;
++			native_ls_store_status = -3;
++			printf("x910: LaunchServices database kept\n");
++			return;
++		}
++		printf("x910: LaunchServices database dropped (marker %d, app files written %d, failed %d)\n", keep, native_gpu_addon_apps_written,
++		    native_gpu_addon_failed);
++	}
+ 	vfs_context_t ctx = vfs_context_current();
+ 	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
+ 	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);

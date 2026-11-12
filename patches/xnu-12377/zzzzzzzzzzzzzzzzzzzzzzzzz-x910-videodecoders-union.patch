@@ -1,0 +1,29 @@
+X910 iris2: a union layer over /System/Library/VideoDecoders from the addon's videodecoders/ directory (Data: /private/var/ngpu/videodecoders),
+so VideoToolbox finds H8.videodecoder (the plug-in over the Iris decode service) at the unused slot of its fixed decoder list.
+
+--- a/bsd/kern/kern_exec.c	2026-11-11 12:44:25
++++ b/bsd/kern/kern_exec.c	2026-11-11 12:44:25
+@@ -8183,6 +8183,8 @@
+ volatile int native_gpu_addon4_stage = 0;
+ volatile int native_gpu_addon4_status = -1;
+ volatile int native_gpu_addon7_stage = 0;
++volatile int native_gpu_addon9_stage = 0;
++volatile int native_gpu_addon9_status = -1;
+ volatile int native_gpu_addon7_status = -1;
+ volatile int native_gpu_addon6_stage = 0;
+ volatile int native_gpu_addon6_status = -1;
+@@ -8821,6 +8823,14 @@
+ 	    "/System/Library/PrivateFrameworks/ProgressUI.framework/Info.plist", "/System/Library/PrivateFrameworks/ProgressUI.framework/x910-logo.txt",
+ 	    &native_gpu_addon7_stage, &native_gpu_addon7_status);
+ 	printf("x910: boot logo mount stage %d status %d\n", native_gpu_addon7_stage, native_gpu_addon7_status);
++	/* X910 iris2: VideoToolbox loads its decoders from a fixed list of files; the slot /System/Library/VideoDecoders/H8.videodecoder is
++	 * unused on this OS. The addon's videodecoders/ (Data: /private/var/ngpu/videodecoders) holds our H8.videodecoder (the plug-in over the
++	 * kernel's Iris decode service), as one union layer over that directory. Without the directory in the addon nothing is mounted. */
++	static const char vd_source[] = "/private/var/ngpu/videodecoders", vd_point[] = "/System/Library/VideoDecoders";
++	native_gpu_addon_mount(p, scratch, 0x600, vd_source, sizeof(vd_source), vd_point, sizeof(vd_point),
++	    "/System/Library/VideoDecoders/AV1SW.metallib", "/System/Library/VideoDecoders/H8.videodecoder",
++	    &native_gpu_addon9_stage, &native_gpu_addon9_status);
++	printf("x910: video decoders mount stage %d status %d\n", native_gpu_addon9_stage, native_gpu_addon9_status);
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

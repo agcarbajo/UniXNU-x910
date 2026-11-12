@@ -30,11 +30,19 @@
 // domain included: the render server also runs on the A510 cores (i566 profile: 23 % of backboardd's samples on cpus 0-2) and they
 // sat at 307 MHz. i565 held the P domains at the top during frames and counted a domain's busy share as the sum of its CPUs: d1 then
 // never left 2803 MHz (99 % busy), so both are gone; a touch still holds the P domains at the top.
+// X910 r88 (night 2026-11-11): while frames flow the P domains (1, 2) hold `x910-cpufreq-frame-pct-p=<n>` % of their highest level
+// (default 100), the E domain keeps sheng-cpufreq-frame-pct. perf60a: the render server's thread used 6-9 ms of CPU per frame in the
+// frames that took two refreshes (4 ms before the command buffer, 2.3 ms encoding it) while the governor, which sees a thread busy
+// half of each window, held its cluster near 60 %: a latency-bound thread, not a throughput-bound one. The governor's 10 s figures
+// are published on IODeviceTree:/chosen x910-cpufreq (17 ints: per domain changes, mean MHz, mean busy %, then boosts, frame floors,
+// frame windows, per domain busy windows, throttled windows, lowest throttled MHz... see publishStats).
 // Throttle count: in a window where a domain's busiest CPU was at least half busy, its domain state (the frequency the hardware
 // runs, which also drops while the whole cluster idles) under 80 % of the vote counts as a throttled window, with the lowest seen.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <sys/sysctl.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
@@ -53,6 +61,17 @@ volatile uint32_t native_cpufreq_throttle[9];
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 uint64_t sheng_cpu_idle_mach(int cpu);
+// X910 night11: touches injected by the test helper (it writes kern.x910_boost at each synthetic digitizer event, Home press and
+// app open): the helper's HID events never pass the kernel's digitizer driver, so its gestures ran without the touch boost a
+// finger gets and the rounds measured a slower tablet than the owner uses.
+volatile uint32_t x910_synthetic_touches;
+// X910 night11: GpuPowerProbe's moving average of the GPU's busy share (per mille); frames that barely load the GPU (a ticking
+// clock) keep sheng-cpufreq-frame-pct on the P domains too, heavier ones x910-cpufreq-frame-pct-p.
+extern volatile uint32_t native_gpu_load_permille __attribute__((weak_import));
+// X910 lskeep (kern_exec.c): LaunchServices store status at this boot (-3 kept) and the addon installer's counts.
+extern volatile int native_ls_store_status, native_gpu_addon_apps_written, native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_ls_keep_debug;
+// X910 x3 (patch x910-x3-prefer): the P pset's preferred-core masks and choose_processor's outcomes.
+extern volatile uint64_t x910_x3_stats[9];
 }
 
 namespace {
@@ -168,7 +187,21 @@ struct Levels {
 };
 Levels gLevels[3];
 uint32_t gFloorKHz;
-unsigned gBoostMs, gFrameMs, gFramePct;
+unsigned gBoostMs, gFrameMs, gFramePct, gFramePctP = 100;
+IORegistryEntry *gChosen;
+void publishStats() {
+    if (!gChosen) gChosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (!gChosen) return;
+    uint32_t v[21];
+    for (unsigned i = 0; i < 9; ++i) v[i] = native_cpufreq_gov[i];
+    v[9] = native_cpufreq_boosts; v[10] = native_cpufreq_frame[0]; v[11] = native_cpufreq_frame[1];
+    for (unsigned i = 0; i < 9; ++i) v[12 + i] = native_cpufreq_throttle[i];
+    if (OSData *d = OSData::withBytes(v, sizeof v)) {gChosen->setProperty("x910-cpufreq", d); d->release();}
+    int32_t ls[7] = {native_ls_store_status, native_gpu_addon_apps_written, native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_ls_keep_debug};
+    if (OSData *d = OSData::withBytes(ls, sizeof ls)) {gChosen->setProperty("x910-ls", d); d->release();}
+    uint64_t x[9]; for (unsigned i = 0; i < 9; ++i) x[i] = x910_x3_stats[i];
+    if (OSData *d = OSData::withBytes(x, sizeof x)) {gChosen->setProperty("x910-x3", d); d->release();}
+}
 
 void buildLevels(unsigned d) {
     Levels &l = gLevels[d];
@@ -207,7 +240,7 @@ void governorThread(void *, wait_result_t) {
     bool ready[3] = {};
     uint64_t boostAbs = 0, boostEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
-    uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
+    uint32_t touches = (&native_hid_input_events ? native_hid_input_events[6] : 0) + x910_synthetic_touches;
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
@@ -218,8 +251,8 @@ void governorThread(void *, wait_result_t) {
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
+        if (boostAbs && (&native_hid_input_events ? native_hid_input_events[6] : 0) + x910_synthetic_touches != touches) {
+            touches = (&native_hid_input_events ? native_hid_input_events[6] : 0) + x910_synthetic_touches;
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
             boostEnd = t + boostAbs;
         }
@@ -233,6 +266,7 @@ void governorThread(void *, wait_result_t) {
             }
         }
         const bool framing = t < frameEnd;
+        const bool heavy = !&native_gpu_load_permille || native_gpu_load_permille >= 100;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = t < boostEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
@@ -275,7 +309,7 @@ void governorThread(void *, wait_result_t) {
                 }
             }
             if (framing)
-                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
+                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * (d > 0 && heavy ? gFramePctP : gFramePct)) ++want;
             if (d > 0) {
                 quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
                 if (boost) want = l.count - 1;
@@ -301,10 +335,19 @@ void governorThread(void *, wait_result_t) {
                 changes[d] = 0; khzNs[d] = busyNs[d] = 0;
             }
             winNs = 0;
+            publishStats();
         }
     }
 }
 }
+
+static int boostSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    uint32_t v = x910_synthetic_touches;
+    if (req->newptr) x910_synthetic_touches = v + 1;
+    return SYSCTL_OUT(req, &v, sizeof v);
+}
+struct sysctl_oid gBoostOid = {&sysctl__kern_children, {nullptr}, OID_AUTO, static_cast<int>(CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
+    nullptr, 0, "x910_boost", boostSysctl, "S", "X910 synthetic touch (governor boost)", SYSCTL_OID_VERSION, 0};
 
 extern "C" void sheng_cpufreq_poll(void) {
     if (!gMode || !gLock) return;
@@ -332,6 +375,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("sheng-cpufreq-frame-pct", &framePct, sizeof(framePct));
     gFrameMs = frameMs;
     gFramePct = framePct > 100 ? 100 : framePct;
+    {unsigned pctP = 100; PE_parse_boot_argn("x910-cpufreq-frame-pct-p", &pctP, sizeof(pctP)); gFramePctP = pctP > 100 ? 100 : pctP;}
     gFloorKHz = minMHz * 1000;
     if (!mode || gLock) return;
     gLock = IOLockAlloc();
@@ -343,6 +387,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     gMode = mode;
     sheng_cpufreq_poll();
     if (mode >= 4) {
+        sysctl_register_oid(&gBoostOid);
         thread_t thread = nullptr;
         if (kernel_thread_start(governorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }

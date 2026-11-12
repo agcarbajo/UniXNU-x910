@@ -518,6 +518,7 @@ extern "C" void x910_cpu_clock_probe(void);
 extern "C" void x910_amp_probe(void);
 extern "C" void x910_bt_probe(void);
 extern "C" void x910_fastrpc_probe(void);
+extern "C" void x910_iris_probe(void);
 void native_legacy_display_late_probe(void) {
     native_keystore_probe();
     sheng_cpufreq_probe();
@@ -537,6 +538,7 @@ void native_legacy_display_late_probe(void) {
     x910_amp_probe();
     x910_bt_probe();   // bt1: WCN7850 Bluetooth UART probe (x910-bt)
     x910_fastrpc_probe();   // rot1: FastRPC sensors domain attach (x910-fastrpc)
+    x910_iris_probe();      // iris1: the video core (x910-iris)
     sheng_dpu_probe();
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;

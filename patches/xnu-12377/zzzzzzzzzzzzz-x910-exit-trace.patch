@@ -26,7 +26,7 @@ for the board log, so an app that exits by itself (no corpse, no .ips: Geometry 
 +	 * no .ips: Geometry Dash) shows its status and reason; the last four go to x910_exit_log for the board's [exit] row. */
 +	bool x910_exit_named = false;
 +	{
-+		char names[96] = "backboardd,chronod,liveactivitiesd";
++		char names[96] = "backboardd,chronod,liveactivitiesd,fairplayd.A2,adid";
 +		PE_parse_boot_argn("sheng-exc-name", names, sizeof(names));
 +		size_t length = strlen(p->p_name);
 +		for (const char *at = names; *at;) {
