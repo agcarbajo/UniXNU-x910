@@ -178,12 +178,36 @@ def main():
                 report["status"]="ROUND_TIMEOUT_UNVERIFIED"
                 # Don't kill an actively restoring round or change ESP concurrently.
                 report["round_process_still_running"]=proc.poll() is None
+        # No restoration while round.sh remains active: avoid two writers.
+        # Retry the project's existing approved restorer ONLY when TWRP and
+        # the original round has fully stopped, and only if a mismatch remains.
+        if (adb and report["round_started"] and proc and proc.poll() is not None
+                and base.adb_state(adb)=="recovery"
+                and not base.twrp_report(adb).get("esp_all_match")):
+            testdir=base.P/(a.label+"k")
+            original=base.P/"use28k"
+            if (testdir/"kernel.macho").is_file() and (
+               original/"APPROVED").is_file() and (
+               base.local_matches().get("kernel")):
+                try:
+                    recovery=subprocess.run(
+                        ["/bin/zsh",str(ROUNDS/"restore-use2.sh"),
+                         str(testdir),str(MENU)],
+                        cwd=str(ROOT),capture_output=True,timeout=200,
+                        check=False)
+                    report["recovery_retry_attempted"]=True
+                    report["recovery_retry_exit_zero"]=recovery.returncode==0
+                except (OSError,subprocess.TimeoutExpired):
+                    report["recovery_retry_attempted"]=True
+                    report["recovery_retry_exit_zero"]=False
         if adb and report["round_started"]:
             report["after"]=recovery_and_five_hashes(adb)
             report["recovered_to_twrp"]=report["after"]["recovery"]
             report["approved_five_esp_hashes_restored"]=report["after"]["esp_use28_verified"]
             if not report["recovered_to_twrp"] or not report["approved_five_esp_hashes_restored"]:
                 report["status"]="STOP_RECOVERY_OR_HASH_NOT_VERIFIED"
+            elif report.get("round_return_code") != 0:
+                report["status"]="ROUND_NONZERO_RESTORED_USE28"
         (a.out/"report.json").write_text(json.dumps(report,indent=2)+"\n")
         print("X910 Mach bootstrap diagnostic:",report["status"],
               "recovery:",report["recovered_to_twrp"],
