@@ -117,8 +117,69 @@ def classify(message):
     return "other"
 
 
+def _stamp(row):
+    value = row.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _distribution(samples):
+    if not samples:
+        return {"count": 0}
+    ordered = sorted(samples)
+    return {
+        "count": len(ordered),
+        "min": round(ordered[0], 3),
+        "median": round(ordered[len(ordered) // 2], 3),
+        "max": round(ordered[-1], 3),
+    }
+
+
+def timing_summary(events):
+    """Correlate label events by order, never claim proof of an actual crash."""
+    if not events:
+        return {"status": "NO_DECODED_TIMESTAMPS"}
+    events.sort(key=lambda pair: pair[0])
+    spawn_times = []
+    spawn_inactive_ms = []
+    observed_xpc_near_spawn = 0
+    last_spawn = None
+    for ts, role in events:
+        if role == "spawn":
+            spawn_times.append(ts)
+            last_spawn = ts
+        elif role in ("inactive", "exit"):
+            if last_spawn is not None and 0 <= ts - last_spawn <= 1.5:
+                spawn_inactive_ms.append((ts - last_spawn) * 1000)
+                last_spawn = None
+        elif role == "xpc" and last_spawn is not None:
+            if 0 <= ts - last_spawn <= 1:
+                observed_xpc_near_spawn += 1
+    cadence = [
+        spawn_times[i] - spawn_times[i - 1]
+        for i in range(1, len(spawn_times))
+        if 0 < spawn_times[i] - spawn_times[i - 1] < 300
+    ]
+    return {
+        "status": "CORRELATED_BY_LABEL_NOT_PID",
+        "spawn_to_inactive_ms": _distribution(spawn_inactive_ms),
+        "spawn_to_spawn_seconds": _distribution(cadence),
+        "xpc_mentions_within_1s_of_spawn": observed_xpc_near_spawn,
+        "caution": "Correlated events only by decoded service name and order, not PID; "
+                   "inactive is not necessarily a process exit or a failed request.",
+    }
+
+
 def analyze_events(path):
     counts = Counter()
+    events = []
     if not path.is_file() or path.is_symlink() or not (0 < path.stat().st_size <= MAX_JSONL):
         return {"status": "UNAVAILABLE"}
     for line in path.open("r", errors="replace"):
@@ -141,9 +202,13 @@ def analyze_events(path):
             sub = row.get("subsystem") or ""
             if sub in ("com.apple.xpc.launchd", "com.apple.launchd"):
                 counts["from_launchd"] += 1
+            stamp = _stamp(row)
+            if stamp is not None:
+                events.append((stamp, role))
     return {"status": "COMPLETE", "counts": dict(counts),
+            "timing": timing_summary(events),
             "no_exit_is_not_proof": True,
-            "timing_reconstruction": "not possible without matched precise timestamps/PIDs"}
+            "timing_reconstruction": "label-only correlation, not PID-matched process trace"}
 
 
 def main():

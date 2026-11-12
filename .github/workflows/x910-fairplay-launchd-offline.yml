@@ -24,6 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           /usr/bin/python3 -m py_compile scripts/x910_fairplay_launchd_offline.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_fairplay_timing_offline.py' -v
           mkdir -p "$RUNNER_TEMP/x910-fairplay-launchd"
           /usr/bin/python3 scripts/x910_fairplay_launchd_offline.py --out "$RUNNER_TEMP/x910-fairplay-launchd"
       - uses: actions/upload-artifact@v4
@@ -67,6 +68,11 @@ jobs:
                 ', MachServices='+p.mach_service_count+', sockets='+p.has_sockets);
               lines.push('Log state: '+r.logs.status);
               lines.push('Event counts: '+JSON.stringify(r.logs.counts||{}));
+              const t=r.logs?.timing||{};
+              lines.push('Timing match class: '+t.status);
+              lines.push('Spawn->inactive latency ms: '+JSON.stringify(t.spawn_to_inactive_ms||{}));
+              lines.push('Spawn cadence seconds: '+JSON.stringify(t.spawn_to_spawn_seconds||{}));
+              lines.push('Label-only correlation, not PID proof or proof of failure');
               lines.push('Tablet contacted: false; no Apple binaries or account credentials touched');
             } catch(e) { lines.push('Report unavailable; see job logs'); }
             await github.rest.issues.createComment({
