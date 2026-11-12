@@ -1,0 +1,73 @@
+name: X910 - offline FairPlay launchd contract
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: fairplay-launchd-offline'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 9
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect original launchd contract and already-approved logs without tablet access
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_fairplay_launchd_offline.py
+          mkdir -p "$RUNNER_TEMP/x910-fairplay-launchd"
+          /usr/bin/python3 scripts/x910_fairplay_launchd_offline.py --out "$RUNNER_TEMP/x910-fairplay-launchd"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-fairplay-launchd-report
+          path: ${{ runner.temp }}/x910-fairplay-launchd/
+          retention-days: 3
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: fairplay-launchd-offline'
+    needs: [diagnostic]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-fairplay-launchd-report
+          path: result
+      - uses: actions/github-script@v7
+        env:
+          RESULT: ${{ needs.diagnostic.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['X910 FairPlay launchd contract (offline)', 'Job: '+process.env.RESULT,
+              'Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId];
+            try {
+              const r=JSON.parse(fs.readFileSync('result/report.json','utf8'));
+              lines.push('Original plists located: '+r.launchd_plists.length);
+              for (const p of r.launchd_plists) lines.push(
+                'Label: '+p.label+', RunAtLoad='+p.run_at_load+', KeepAlive='+p.keep_alive+
+                ', MachServices='+p.mach_service_count+', sockets='+p.has_sockets);
+              lines.push('Log state: '+r.logs.status);
+              lines.push('Event counts: '+JSON.stringify(r.logs.counts||{}));
+              lines.push('Tablet contacted: false; no Apple binaries or account credentials touched');
+            } catch(e) { lines.push('Report unavailable; see job logs'); }
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
