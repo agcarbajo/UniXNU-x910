@@ -151,6 +151,35 @@ def process(out):
     return report
 
 
+
+def persist_transition(data, location=None):
+    """Publish only new meaningful states; avoid 96 identical comments/day."""
+    where = location or offline.PRIVATE_BASE
+    if where.is_symlink():
+        return False
+    where.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = where / ".uuidtext-quarterhour-last-status.json"
+    if path.is_symlink():
+        return False
+    status = data.get("status")
+    normalized = "DECODE_COMPLETE" if status in ("DECODE_COMPLETE", "ALREADY_DECODED") else status
+    # Only non-sensitive categorization and process counts influence state.
+    state = {
+        "status": normalized,
+        "verified_uuidtext_files": data.get("verified_uuidtext_files", 0),
+        "interesting_process_counts": data.get("interesting_process_counts", {}),
+    }
+    if path.is_file():
+        try:
+            if json.loads(path.read_text()) == state:
+                return False
+        except (OSError, ValueError):
+            pass
+    path.write_text(json.dumps(state, sort_keys=True) + "\n")
+    path.chmod(0o600)
+    return True
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", type=Path, required=True)
@@ -164,6 +193,11 @@ def main():
     except Exception as error:
         data = {"status": "ERROR_" + type(error).__name__,
                 "changed": False, "tablet_contacted": False}
+    # Notify only when the verified offline state actually changes.
+    try:
+        data["changed"] = persist_transition(data)
+    except OSError:
+        data["changed"] = False
     # Stable, non-secret numeric summary. Prevent noisy quarterly comments.
     (a.out / "report.json").write_text(json.dumps(data, indent=2) + "\n")
     print("X910 UUIDText quarter-hour offline:", data["status"], flush=True)
