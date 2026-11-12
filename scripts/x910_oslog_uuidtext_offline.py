@@ -39,7 +39,7 @@ def verify_metadata(directory):
     import re
     files = []
     seen = set()
-    for inventory_name in ("uuidtext-inventory.json", "string-deps-inventory.json", "dsc-inventory.json"):
+    for inventory_name in ("uuidtext-inventory.json", "string-deps-inventory.json", "dsc-inventory.json", "reused-uuidtext-inventory.json"):
         inventory_path = directory / inventory_name
         if not inventory_path.is_file() or inventory_path.is_symlink():
             continue
@@ -78,6 +78,91 @@ def verify_metadata(directory):
     ]})
 
 
+def approved_archive(directory):
+    """Both archives must originate from the same fixed, approved use28 probe."""
+    if directory.is_symlink():
+        return False
+    report_file = directory / "inventory.json"
+    if not report_file.is_file() or report_file.is_symlink():
+        return False
+    try:
+        data = json.loads(report_file.read_text())
+    except (ValueError, OSError):
+        return False
+    gate = data.get("preflight")
+    return (
+        isinstance(gate, dict)
+        and gate.get("ok") is True
+        and gate.get("approved") is True
+        and gate.get("local_hashes_match") is True
+        and gate.get("esp_hashes_match") is True
+        and data.get("status") == "selective_copy_complete"
+        and data.get("recovery_verified") is True
+        and data.get("boot_attempted") is True
+    )
+
+
+def reuse_verified_metadata(directory):
+    """Hardlink UUIDText and DSC from the most recent validated use28 corpus.
+
+    No network, device, account material, or Apple code modification. Exact
+    filenames and SHA256 are checked against the source inventory, not taken
+    from issue text or a guessed library UUID. 189MB DSC is hardlinked on the
+    same Mac filesystem, never recopied or uploaded to GitHub.
+    """
+    if not approved_archive(directory):
+        return 0
+    root = directory / "uuidtext"
+    if root.is_symlink():
+        return 0
+    root.mkdir(mode=0o700, exist_ok=True)
+    if (directory / "reused-uuidtext-inventory.json").exists():
+        return 0
+    for source in sorted(directory.parent.glob("observe-*"), reverse=True):
+        if source == directory or not approved_archive(source):
+            continue
+        files, _ = verify_metadata(source)
+        if not files:
+            continue
+        copies = []
+        for prefix, name, original in files[:MAX_FILES]:
+            sub = root / prefix
+            if sub.is_symlink() or original.is_symlink():
+                raise RuntimeError("Refusing symlinked UUIDText prefix")
+            sub.mkdir(mode=0o700, exist_ok=True)
+            destination = sub / name
+            if destination.is_symlink():
+                raise RuntimeError("Refusing symlinked reused UUIDText")
+            if destination.exists():
+                if (not destination.is_file() or
+                    destination.stat().st_size != original.stat().st_size or
+                    offline.digest(destination) != offline.digest(original)):
+                    raise RuntimeError("Previously staged metadata mismatch")
+            else:
+                os.link(original, destination)
+            copies.append({
+                "folder": prefix, "file": name,
+                "bytes": original.stat().st_size,
+                "sha256": offline.digest(destination),
+            })
+        if not copies:
+            continue
+        manifest = directory / "reused-uuidtext-inventory.json"
+        pending = directory / ".reused-uuidtext-inventory.pending"
+        if pending.exists() or pending.is_symlink() or manifest.is_symlink():
+            raise RuntimeError("Untrusted metadata manifest path")
+        try:
+            with pending.open("x") as file:
+                os.chmod(pending, 0o600)
+                json.dump({"schema": 1, "copies": copies}, file, indent=2)
+                file.write("\n")
+            pending.replace(manifest)
+        finally:
+            pending.unlink(missing_ok=True)
+        return len(copies)
+    return 0
+
+
 def safe_link_metadata(archive, files):
     root = archive / "uuidtext"
     if root.is_symlink():
@@ -111,6 +196,9 @@ def process(out):
     directory, manifest = item
     report["source_path"] = str(directory)
     files, sig = verify_metadata(directory)
+    if not files:
+        report["reused_verified_metadata_files"] = reuse_verified_metadata(directory)
+        files, sig = verify_metadata(directory)
     report["verified_uuidtext_files"] = sum(1 for prefix, _, _ in files if prefix != "dsc")
     report["verified_dsc_files"] = sum(1 for prefix, _, _ in files if prefix == "dsc")
     if not files:
