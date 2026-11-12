@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from x910_oslog_uuid_priority import scan, uuid_clean
+from x910_oslog_uuid_priority import scan, uuid_clean, select_source
 
 
 class UUIDPriorityTests(unittest.TestCase):
@@ -33,6 +33,20 @@ class UUIDPriorityTests(unittest.TestCase):
             self.assertEqual(result["process_name_counts"]["amsaccountsd"], 1)
             self.assertNotIn("DO_NOT_EXPORT", json.dumps(result))
             self.assertNotIn("sensitive boot id", json.dumps(result))
+
+    def test_prefers_latest_verified_decode_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertIsNone(select_source(root))
+            initial = root / "parsed-events-private.jsonl"
+            latest = root / "parsed-events-uuidtext-private.jsonl"
+            initial.write_text("{}\n")
+            self.assertEqual(select_source(root), initial)
+            latest.write_text("{}\n")
+            self.assertEqual(select_source(root), latest)
+            latest.unlink()
+            latest.symlink_to(initial)
+            self.assertEqual(select_source(root), initial)
 
     def test_uuid_validation(self):
         self.assertIsNone(uuid_clean("../some/uuid"))
