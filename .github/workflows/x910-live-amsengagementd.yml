@@ -1,0 +1,114 @@
+name: X910 - live original amsengagementd launchd audit
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  announce:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: live-amsengagementd'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: 'X910 amsengagementd live audit: [run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ').'
+            });
+
+  live_audit:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: live-amsengagementd'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 17
+    concurrency:
+      group: x910-safe-device-v2
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify file and launchd parser guardrails
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_amsengagementd_live.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_amsengagementd_live.py' -v
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_amsengagementd_audit.py' -v
+      - name: Inspect approved iPadOS launchd presence, return to TWRP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-live-amsengagement"
+          /usr/bin/python3 scripts/x910_amsengagementd_live.py \
+            --out "$RUNNER_TEMP/x910-live-amsengagement"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-live-amsengagementd
+          path: ${{ runner.temp }}/x910-live-amsengagement/
+          retention-days: 3
+          if-no-files-found: warn
+
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: live-amsengagementd'
+    needs: [live_audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-live-amsengagementd
+          path: result
+      - uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.live_audit.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const lines = [
+              '## X910 native amsengagementd / XPC audit',
+              '- Job: ' + process.env.JOB,
+              '- [Run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ')'
+            ];
+            try {
+              const d = JSON.parse(fs.readFileSync('result/report.json','utf8'));
+              lines.push('- Status: ' + d.status);
+              for (const [folder, result] of Object.entries(d.directories || {})) {
+                lines.push('- ' + folder + ': ' +
+                  (result.amsengagement_entries||[]).map(x=>x.filename).join(', '));
+              }
+              lines.push('- Plists downloaded: ' + Object.values(d.plists || {}).filter(x=>x.downloaded).length);
+              lines.push('- Exact XPC declaration: ' + Object.values(d.plists || {}).some(x=>x.launchd?.exact_xpc_service_declared));
+              for (const [checkpoint, p] of Object.entries(d.snapshots || {})) {
+                lines.push('- ' + checkpoint + ': amsengagementd query=' +
+                  JSON.stringify(p.amsengagementd || {}));
+              }
+              lines.push('- TWRP returned: ' + d.recovery_verified);
+              lines.push('- No system binaries or partitions modified');
+            } catch (_) {
+              lines.push('- Report unavailable; inspect job');
+            }
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: lines.join('\n')
+            });
