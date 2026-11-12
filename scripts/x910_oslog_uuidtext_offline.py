@@ -271,9 +271,17 @@ def persist_transition(data, location=None):
         return False
     status = data.get("status")
     normalized = "DECODE_COMPLETE" if status in ("DECODE_COMPLETE", "ALREADY_DECODED") else status
-    # Only non-sensitive categorization and process counts influence state.
+    # Each verified OSLog archive has its own events, even when the number
+    # of UUIDText files, DSC files and resolved process names is unchanged.
+    # Without the source identity a *new successful decode* is suppressed
+    # and the AMS triage step never runs (observed in run #43287472707).
+    import re
+    archive = Path(str(data.get("source_path", ""))).name
+    archive_id = archive if re.fullmatch(
+        r"observe-[0-9]{8}T[0-9]{6}Z", archive) else ""
     state = {
         "status": normalized,
+        "source_archive": archive_id,
         "verified_uuidtext_files": data.get("verified_uuidtext_files", 0),
         "verified_dsc_files": data.get("verified_dsc_files", 0),
         "interesting_process_counts": data.get("interesting_process_counts", {}),
