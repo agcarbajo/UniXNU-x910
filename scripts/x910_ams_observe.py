@@ -42,12 +42,41 @@ def sanitized_oslog(response):
     by_kind = Counter()
     by_code = Counter()
     counts = None
+    stream_error = None
+    entry_header_samples = []
+    summary_fields = {
+        "events": "seen_by_stream", "lines": "decoded_lines",
+        "imagepath": "imagepath", "proc_name": "proc_name_fallback",
+        "unresolved_pid": "unresolved_pid", "unknown_sampled": "unknown_sampled",
+        "unknown_suppressed": "unknown_suppressed",
+        "name_mismatch": "name_mismatch", "filtered": "filtered",
+        "bad_entry": "bad_entry", "bad_offset": "bad_offset",
+        "bad_header": "bad_header", "bad_timestamp": "bad_timestamp",
+        "decode_error": "decode_error",
+    }
     lines = 0
     for line in response.splitlines():
         if " log event=" not in line:
-            m = re.search(r"\boslog\s+\d+ s\s+.*?: events (\d+) lines (\d+)", line)
-            if m:
-                counts = {"seen_by_stream": int(m.group(1)), "decoded_lines": int(m.group(2))}
+            if "oslog: symbols missing" in line:
+                stream_error = "symbols_missing"
+            elif "oslog: no stream" in line:
+                stream_error = "no_stream"
+            # Parse the helper's existing final report verbatim into numeric
+            # counters; never retain or export raw line contents.
+            if re.search(r"\boslog\s+\d+ s\s+", line) and " events " in line:
+                count_values = {}
+                for key, renamed in summary_fields.items():
+                    match = re.search(r"(?<![A-Za-z0-9_])" + key + r"\s+(\d+)(?!\d)", line)
+                    if match:
+                        count_values[renamed] = int(match.group(1))
+                if "seen_by_stream" in count_values and "decoded_lines" in count_values:
+                    counts = count_values
+            # The installed helper prints at most two diagnostic entry
+            # headers. Capture only type and the non-secret path offset.
+            m = re.search(r"oslog entry type ([0-9a-fA-F]+) pid \d+ path@(\d+)", line)
+            if m and len(entry_header_samples) < 2:
+                entry_header_samples.append({"type_hex": m.group(1),
+                                             "path_offset": int(m.group(2))})
             continue
         # Keep only events whose process labels match our fixed whitelist.
         proc = re.search(r"\bprocess=([A-Za-z0-9._-]+)\[\d+\]", line)
@@ -65,7 +94,9 @@ def sanitized_oslog(response):
             if re.search(r"(?<!\d)" + re.escape(code) + r"(?!\d)", body):
                 by_code[code] += 1
     return {
-        "query_ok": True,
+        "query_ok": stream_error is None,
+        "stream_error": stream_error,
+        "entry_header_samples": entry_header_samples,
         "filtered_event_lines": lines,
         "process_event_counts": dict(by_process),
         "category_counts": dict(by_kind),
