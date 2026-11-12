@@ -90,7 +90,9 @@ jobs:
               lines.push('- Status: ' + r.status);
               lines.push('- Events in capture window: ' + r.in_capture_window);
               lines.push('- Apple service related: ' + r.target_service_entries);
-              lines.push('- Errors / error-like: ' + r.target_error_entries);
+              lines.push('- Real decoded Apple service events: ' + r.decoded_service_entries);
+              lines.push('- Parser missing-string placeholders: ' + r.decoder_gap_entries);
+              lines.push('- Errors / error-like (not parser gaps): ' + r.target_error_entries);
               lines.push('- Groups: ' + JSON.stringify(r.kind_error_counts || {}));
               lines.push('- Error domains: ' + JSON.stringify(r.error_domain_mentions || {}));
               lines.push('- Top Apple subsystems: ' + JSON.stringify(Object.fromEntries(Object.entries(r.service_subsystem_counts || {}).slice(0, 12))));
