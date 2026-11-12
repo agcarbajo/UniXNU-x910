@@ -1,0 +1,119 @@
+name: X910 Apple services - sanitized AMS network lifecycle
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  announce:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: ams-telemetry'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      issues: write
+    steps:
+      - name: Publish run ID
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: 'AMS signed-out network telemetry: [run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ').'
+            });
+
+  diagnostic:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: ams-telemetry'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 18
+    concurrency:
+      group: x910-safe-device-v2
+      cancel-in-progress: false
+    steps:
+      - name: Checkout reviewed code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate strict redaction parser
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_ams_observe.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_ams_observe.py' -v
+      - name: Observe original AMS logs, return to TWRP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-ams-diagnostic"
+          /usr/bin/python3 scripts/x910_ams_observe.py --out "$RUNNER_TEMP/x910-ams-diagnostic"
+      - name: Upload bounded redacted summary and OBS photographs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x910-ams-observation
+          path: ${{ runner.temp }}/x910-ams-diagnostic/
+          if-no-files-found: warn
+          retention-days: 2
+
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: ams-telemetry'
+    needs: [diagnostic]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Download sanitized status
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-ams-observation
+          path: observation
+      - name: Comment outcome
+        uses: actions/github-script@v7
+        env:
+          RESULT: ${{ needs.diagnostic.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const lines = [
+              '## AMS/App Store/Music observability',
+              '- Job: ' + process.env.RESULT,
+              '- [Run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ')'
+            ];
+            try {
+              const data = JSON.parse(fs.readFileSync('observation/report.json', 'utf8'));
+              lines.push('- Status: ' + data.status);
+              lines.push('- Approved boot: ' + Boolean(data.boot_attempted));
+              lines.push('- TWRP restored: ' + (data.recovery_verified ?? 'not confirmed'));
+              lines.push('- Clock synchronized: ' + (data.checks?.clock_valid_before_apps ?? 'not observed'));
+              for (const app of ['appstore', 'music']) {
+                const s = data.checks?.[app];
+                lines.push('- ' + app + ': open=' + (s?.open_command_ok ?? 'not tested') +
+                  ', decoded logs=' + (s?.oslog?.filtered_event_lines ?? 'not tested') +
+                  ', stream=' + (s?.oslog?.stream_counters?.seen_by_stream ?? 'unknown'));
+                if (s?.oslog?.category_counts) lines.push(
+                  '- ' + app + ' categories: ' + JSON.stringify(s.oslog.category_counts));
+              }
+              lines.push('- Screenshots: ' + Object.entries(data.photos || {}).filter(x=>x[1]).map(x=>x[0]).join(', '));
+              lines.push('- Raw Apple logs, URLs, credentials exported: no');
+            } catch (_) {
+              lines.push('- Report unavailable: check run logs/artifact');
+            }
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: lines.join('\n')
+            });
