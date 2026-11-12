@@ -1,0 +1,48 @@
+name: X910 read-only bridge
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      contains(fromJSON('["x910-safe: mac","x910-safe: camera","x910-safe: tablet"]'), github.event.issue.title)
+    runs-on: [self-hosted, macOS, x910-safe]
+    timeout-minutes: 4
+    concurrency:
+      group: x910-safe-device
+      cancel-in-progress: false
+    env:
+      ISSUE_TITLE: ${{ github.event.issue.title }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Check out reviewed bridge code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run fixed read-only probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-bridge-report"
+          case "$ISSUE_TITLE" in
+            "x910-safe: mac") MODE=mac ;;
+            "x910-safe: camera") MODE=camera ;;
+            "x910-safe: tablet") MODE=tablet ;;
+            *) exit 2 ;;
+          esac
+          /usr/bin/python3 scripts/x910_bridge_probe.py \
+            --mode "$MODE" --output "$RUNNER_TEMP/x910-bridge-report"
+      - name: Upload sanitized report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x910-bridge-report
+          path: ${{ runner.temp }}/x910-bridge-report/
+          if-no-files-found: warn
+          retention-days: 3
