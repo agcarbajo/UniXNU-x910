@@ -1,0 +1,78 @@
+name: X910 - inspect approved addon packer offline
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: addon-recipe-audit'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 8
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test no-secret local inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_addon_recipe_audit.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_addon_recipe_audit.py' -v
+      - name: Inspect own packer's TrustCache support
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-addon-recipe"
+          /usr/bin/python3 scripts/x910_addon_recipe_audit.py --out "$RUNNER_TEMP/x910-addon-recipe"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-addon-recipe-metadata
+          path: ${{ runner.temp }}/x910-addon-recipe/
+          retention-days: 3
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: addon-recipe-audit'
+    needs: [inspect]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-addon-recipe-metadata
+          path: report
+      - uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.inspect.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## Approved X910 addon packer audit',
+              'Job: '+process.env.JOB,
+              'Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId];
+            try{
+              const d=JSON.parse(fs.readFileSync('report/report.json','utf8'));
+              lines.push('Packer parsed: '+d.packer?.parse);
+              lines.push('TrustCache references: '+d.packer?.trustcache_line_count);
+              lines.push('CDHash references: '+d.packer?.cdhash_line_count);
+              lines.push('Functions: '+JSON.stringify(d.packer?.relevant_functions||[]));
+              lines.push('Approved addon metadata shape: '+JSON.stringify(d.approved_addon_metadata||{}));
+              lines.push('No raw source, private identifiers, helper binary or tablet content exported');
+            }catch(e){lines.push('Missing report; inspect job/artifact');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
