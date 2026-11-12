@@ -85,7 +85,7 @@ def scan_source(name, root):
             break
         dirs[:] = [d for d in dirs if d not in {
             ".git", "node_modules", ".build", "__pycache__", "DerivedData",
-            "Caches", "Library", "Users", "private", ".venv"
+            "Caches", "Users", "private", ".venv"
         }]
         for filename in files:
             if filename not in TARGET_BASENAMES:
