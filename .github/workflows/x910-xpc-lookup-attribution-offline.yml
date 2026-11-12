@@ -1,0 +1,83 @@
+name: X910 - offline XPC failed-lookup attribution
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  analyze:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: xpc-lookup-attribution'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 12
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit-test read-only XPC classification
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_xpc_lookup_attribution_offline.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_xpc_lookup_attribution_offline.py' -v
+      - name: Analyze existing approved private X910 OSLog
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-xpc-lookup"
+          /usr/bin/python3 scripts/x910_xpc_lookup_attribution_offline.py --out "$RUNNER_TEMP/x910-xpc-lookup"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-xpc-lookup-summary
+          path: ${{ runner.temp }}/x910-xpc-lookup/
+          retention-days: 3
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: xpc-lookup-attribution'
+    needs: [analyze]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-xpc-lookup-summary
+          path: result
+      - uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.analyze.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## XPC error-3 attribution — offline',
+              '- Job: '+process.env.JOB,
+              '- [Run #'+context.runId+'](https://github.com/'+context.repo.owner+
+                '/'+context.repo.repo+'/actions/runs/'+context.runId+')'];
+            try {
+              const d=JSON.parse(fs.readFileSync('result/report.json','utf8'));
+              lines.push('- Status: '+d.status);
+              lines.push('- Decoded lookup failure/code 3 events: '+(d.counts?.lookup_failed_code3||0));
+              lines.push('- Service name patterns: '+JSON.stringify(
+                Object.fromEntries(Object.entries(d.counts||{}).filter(([k])=>k.startsWith('service.')))));
+              lines.push('- Process patterns: '+JSON.stringify(
+                Object.fromEntries(Object.entries(d.counts||{}).filter(([k])=>k.startsWith('process.')))));
+              lines.push('- Source subsystems: '+JSON.stringify(
+                Object.fromEntries(Object.entries(d.counts||{}).filter(([k])=>k.startsWith('subsystem.')))));
+              lines.push('- Temporal rates: '+JSON.stringify(d.temporal||{}));
+              lines.push('- No raw OSLog, identifiers, tablet contact, license changes or Apple login');
+            }catch(e){lines.push('- Summary unavailable. Inspect job and artifact.');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
