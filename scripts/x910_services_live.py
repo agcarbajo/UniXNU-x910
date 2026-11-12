@@ -164,12 +164,13 @@ def main():
     import argparse
     p = argparse.ArgumentParser()
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--mode", choices=("storefront", "settings_fairplay"), default="storefront")
     args = p.parse_args()
     global OUT
     OUT = args.out
     OUT.mkdir(parents=True, exist_ok=True)
     report = {
-        "schema": 1, "mode": "apple_services_signed_out_use28",
+        "schema": 2, "mode": args.mode,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "photos": {}, "boot_attempted": False, "tablet_partitions_written": False,
         "login_attempted": False, "actions": [],
@@ -231,16 +232,46 @@ def main():
             report.setdefault("processes", {})[term] = (
                 {"command_ok": True, **brief_alive(out, term)} if ok else {"command_ok": False})
         ok, _, _ = remote_call("homebutton", host=host)
-        # Access only public unsigned storefronts. No Apple credentials or DRM data.
-        for bundle, slug in (("com.apple.AppStore", "appstore"),
-                             ("com.apple.Music", "music")):
+        # No sign-in, no credentials, no FairPlay internals or DRM workarounds.
+        if args.mode == "settings_fairplay":
+            probes = {
+                "fairplay_iokit_service": "ioclass com_apple_driver_FairPlayIOKit",
+                "fairplay_launchd_job": "jobs fairplay",
+                "keystore_smoke": "kctest read",
+            }
+            for key, command in probes.items():
+                probe_ok, _, output = remote_call(command, host=host, timeout=28)
+                report.setdefault("service_probes", {})[key] = {
+                    "command_ok": probe_ok,
+                    "fairplay_mentioned": "fairplay" in (output or "").lower(),
+                    "disabled_mentioned": "disabled" in (output or "").lower(),
+                    "error_mentioned": any(e in (output or "").lower() for e in ("error", "failed")),
+                }
+            sequence = (
+                ("com.apple.Preferences", "settings_account"),
+                ("com.apple.AppStore", "appstore"),
+                ("com.apple.Music", "music"),
+            )
+        else:
+            sequence = (
+                ("com.apple.AppStore", "appstore"),
+                ("com.apple.Music", "music"),
+            )
+        for bundle, slug in sequence:
             ok, _, _ = remote_call("open-fbs " + bundle, host=host, timeout=30)
             report["apps_" + slug] = {"open_command_ok": ok}
-            time.sleep(26 if slug == "appstore" else 32)
+            time.sleep(18 if slug == "settings_account" else
+                       (26 if slug == "appstore" else 32))
             photo(slug + "-landing", report)
-            ok, _, _ = remote_call("alive " + ("Music" if slug == "music" else "AppStore"),
-                                    host=host)
+            name = ("Preferences" if slug == "settings_account" else
+                    ("Music" if slug == "music" else "AppStore"))
+            ok, _, _ = remote_call("alive " + name, host=host)
             report["apps_" + slug]["alive_query_ok"] = ok
+            if args.mode == "settings_fairplay" and slug in ("music", "appstore"):
+                ok2, _, resp = remote_call("alive fairplayd.A2", host=host, timeout=20)
+                report["apps_" + slug]["fairplay_query_ok"] = ok2
+                report["apps_" + slug]["fairplay_absent_when_queried"] = (
+                    brief_alive(resp, "fairplayd.A2")["mentions_none"] if ok2 else None)
             remote_call("homebutton", host=host)
             time.sleep(4)
         ok, _, out = remote_call("https https://bag.itunes.apple.com/bag.xml", host=host, timeout=32)
