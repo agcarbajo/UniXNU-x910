@@ -11,7 +11,7 @@ jobs:
     if: >-
       github.event.sender.id == 76574534 &&
       github.event.issue.user.id == 76574534 &&
-      contains(fromJSON('["x910-services: signed-out-use28","x910-services: settings-fairplay","x910-services: settings-login-ui"]'), github.event.issue.title)
+      contains(fromJSON('["x910-services: signed-out-use28","x910-services: settings-fairplay","x910-services: settings-login-ui","x910-services: stack-observe"]'), github.event.issue.title)
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -30,7 +30,7 @@ jobs:
     if: >-
       github.event.sender.id == 76574534 &&
       github.event.issue.user.id == 76574534 &&
-      contains(fromJSON('["x910-services: signed-out-use28","x910-services: settings-fairplay","x910-services: settings-login-ui"]'), github.event.issue.title)
+      contains(fromJSON('["x910-services: signed-out-use28","x910-services: settings-fairplay","x910-services: settings-login-ui","x910-services: stack-observe"]'), github.event.issue.title)
     runs-on: [self-hosted, macOS, X64]
     timeout-minutes: 17
     concurrency:
@@ -47,7 +47,10 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/x910-apple-services"
           /usr/bin/python3 -m py_compile scripts/x910_services_live.py
-          if [[ "${{ github.event.issue.title }}" == "x910-services: settings-login-ui" ]]; then
+          if [[ "${{ github.event.issue.title }}" == "x910-services: stack-observe" ]]; then
+            /usr/bin/python3 -m py_compile scripts/x910_services_stack.py
+            /usr/bin/python3 scripts/x910_services_stack.py --out "$RUNNER_TEMP/x910-apple-services"
+          elif [[ "${{ github.event.issue.title }}" == "x910-services: settings-login-ui" ]]; then
             /usr/bin/python3 scripts/x910_services_live.py \
               --mode settings_login_ui --out "$RUNNER_TEMP/x910-apple-services"
           elif [[ "${{ github.event.issue.title }}" == "x910-services: settings-fairplay" ]]; then
@@ -71,7 +74,7 @@ jobs:
       always() &&
       github.event.sender.id == 76574534 &&
       github.event.issue.user.id == 76574534 &&
-      contains(fromJSON('["x910-services: signed-out-use28","x910-services: settings-fairplay","x910-services: settings-login-ui"]'), github.event.issue.title)
+      contains(fromJSON('["x910-services: signed-out-use28","x910-services: settings-fairplay","x910-services: settings-login-ui","x910-services: stack-observe"]'), github.event.issue.title)
     needs: [baseline]
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -99,7 +102,15 @@ jobs:
             ];
             try {
               const data = JSON.parse(fs.readFileSync('report/report.json', 'utf8'));
-              lines.push('- Paso final: ' + (data.actions?.at(-1) || 'desconocido'));
+              lines.push('- Paso final: ' + (data.status || data.actions?.at(-1) || 'desconocido'));
+              if (data.experiment) {
+                lines.push('- Arranque: ' + Boolean(data.boot_attempted));
+                lines.push('- Retorno a TWRP: ' + Boolean(data.recovery_verified));
+                for (const name of ['early','after_clock_settle']) {
+                  const s = data.checks?.[name];
+                  if (s) lines.push('- ' + name + ': FairPlayIOKit=' + s.services?.fairplay_iokit?.service_count + ', fairplayd ejecutando=' + s.processes?.['fairplayd.A2']?.running + ', llavero test=' + s.services?.fixed_test_keychain?.all_read_success);
+                }
+              }
               lines.push('- Arranque intentado: ' + Boolean(data.boot_attempted));
               lines.push('- Particiones modificadas: ' + Boolean(data.tablet_partitions_written));
               lines.push('- Settings open: ' + (data.apps_settings_account?.open_command_ok ?? 'no probado'));
