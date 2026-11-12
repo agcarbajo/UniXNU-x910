@@ -1,0 +1,80 @@
+name: X910 - offline FairPlay dependency-neighborhood audit
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  analyze:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: fairplay-neighborhood-offline'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 10
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test bounded launchd/XPC event correlation
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_fairplay_proximity_offline.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_fairplay_proximity_offline.py' -v
+      - name: Analyze existing Mac-private approved UUIDText OSLog
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-fairplay-neighborhood"
+          /usr/bin/python3 scripts/x910_fairplay_proximity_offline.py --out "$RUNNER_TEMP/x910-fairplay-neighborhood"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-fairplay-neighborhood-counts
+          path: ${{ runner.temp }}/x910-fairplay-neighborhood/
+          if-no-files-found: warn
+          retention-days: 3
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: fairplay-neighborhood-offline'
+    needs: [analyze]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-fairplay-neighborhood-counts
+          path: report
+      - uses: actions/github-script@v7
+        env:
+          STATUS: ${{ needs.analyze.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## FairPlay launchd neighborhood (offline)',
+              '- Job: '+process.env.STATUS,
+              '- [Run #'+context.runId+'](https://github.com/'+context.repo.owner+
+                '/'+context.repo.repo+'/actions/runs/'+context.runId+')'];
+            try {
+              const r=JSON.parse(fs.readFileSync('report/report.json','utf8'));
+              lines.push('- Status: '+r.status+', source: '+(r.source_archive||'none'));
+              lines.push('- Rows: '+JSON.stringify(r.rows||{}));
+              lines.push('- Launch anchor status: '+r.temporal?.status);
+              lines.push('- Unique launch windows: '+r.temporal?.launch_anchors_after_200ms_dedup);
+              lines.push('- Neighbors by category: '+JSON.stringify(r.temporal?.neighbor_kind_counts||{}));
+              lines.push('- Temporal proximity only; not PID-matched or causation');
+              lines.push('- No tablet access, Apple login, DRM change or raw log export');
+            } catch(e) { lines.push('- No validated report; inspect job/artifact'); }
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number:context.issue.number, body:lines.join('\n')});
