@@ -30,14 +30,14 @@ and is used day to day; see [Hardware compatibility](#hardware-compatibility) fo
 | Video decoding | 🟡 | Iris H.264 decoding supports Safari YouTube 1080p60; 4K, HEVC, VP9 and AV1 are not yet supported |
 | Apple services | 🟡 | Software keychain and anisette work; App Store and Music are blocked by fairplayd |
 | Power and volume buttons | ✅ | Physical button controls work |
-| USB host | ❓ | Not yet validated on iPadOS |
-| USB-C DisplayPort | ❓ | External video not yet validated on iPadOS |
-| microSD | ❓ | Card access not yet validated on iPadOS |
-| Fingerprint reader | ❓ | Not yet validated on iPadOS |
-| Keyboard cover | ❓ | Not yet validated on iPadOS |
-| Microphones | ❓ | Not yet validated on iPadOS |
-| Suspend / resume | ❓ | Not yet validated on iPadOS |
-| Ambient light sensor | ❓ | Automatic brightness not yet validated on iPadOS |
+| USB host | ❌ | Not yet validated on iPadOS; assumed unavailable |
+| USB-C DisplayPort | ❌ | External video not yet validated on iPadOS; assumed unavailable |
+| microSD | ❌ | Card access not yet validated on iPadOS; assumed unavailable |
+| Fingerprint reader | ❌ | Not yet validated on iPadOS; assumed unavailable |
+| Keyboard cover | ❌ | Not yet validated on iPadOS; assumed unavailable |
+| Microphones | ❌ | Not yet validated on iPadOS; assumed unavailable |
+| Suspend / resume | ❌ | Not yet validated on iPadOS; assumed unavailable |
+| Ambient light sensor | ❌ | Automatic brightness not yet validated on iPadOS; assumed unavailable |
 | Bluetooth | ❌ | Not yet working |
 | Cameras | ❌ | Not yet working |
 | S Pen | ❌ | Not yet working |
@@ -45,7 +45,7 @@ and is used day to day; see [Hardware compatibility](#hardware-compatibility) fo
 | 16 GiB RAM window | ❌ | Not yet available |
 
 ✅ working on the physical tablet · 🟡 experimental or partially validated ·
-❌ unavailable · ❓ not tested
+❌ unavailable or assumed unavailable pending testing
 
 These results describe the development SM-X910 and individual test builds;
 see the [subsystem notes](docs/notes/) and [latest handoff](rounds/HANDOFF-20261111.md)
