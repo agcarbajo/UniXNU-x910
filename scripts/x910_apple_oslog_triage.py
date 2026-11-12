@@ -39,6 +39,18 @@ XPC_RE = re.compile(r"\bxpc\b|mach-lookup|bootstrap.*service|lookup.*service", r
 STORE_RE = re.compile(r"\bappstored\b|\bAppStore\b|\bStoreKit\b|\bstorefront\b|\biTunes\b", re.I)
 MUSIC_RE = re.compile(r"\bMusic\b|\bmusicd\b|\bmedialibraryd\b|\bAppleMusic\b", re.I)
 
+DECODER_FAILURE_RE = re.compile(
+    r"^(?:Unknown shared string message|"
+    r"Failed to get string message from (?:alternative )?UUIDText file:|"
+    r"<Missing message data>|<decode: missing data>)", re.I)
+
+
+def is_decoder_gap(row):
+    """Parser reconstruction failure; not an Apple runtime service error."""
+    msg = row.get("message")
+    return isinstance(msg, str) and bool(DECODER_FAILURE_RE.match(msg.strip()))
+
+
 ERROR_DOMAINS = [
     "NSURLErrorDomain", "AMSErrorDomain", "AKAuthenticationError",
     "NSCocoaErrorDomain", "NSPOSIXErrorDomain",
@@ -75,7 +87,8 @@ def classify(row):
     if not kinds:
         kinds.append("other_apple_service")
     log_type = str(row.get("log_type", ""))
-    is_error = (log_type in ("Error", "Fault") or bool(FAIL_RE.search(msg)))
+    is_error = (not is_decoder_gap(row) and
+                (log_type in ("Error", "Fault") or bool(FAIL_RE.search(msg))))
     return tuple(kinds), is_error
 
 
@@ -105,6 +118,7 @@ def scan(path, inv):
     report = {
         "total_entries": 0, "in_capture_window": 0,
         "target_service_entries": 0, "target_error_entries": 0,
+        "decoder_gap_entries": 0, "decoded_service_entries": 0,
         "kind_event_counts": {}, "kind_error_counts": {},
         "service_subsystem_counts": {}, "logtype_counts": {},
         "error_domain_mentions": {}, "examples": {},
@@ -134,6 +148,10 @@ def scan(path, inv):
         if not kinds:
             continue
         report["target_service_entries"] += 1
+        if is_decoder_gap(row):
+            report["decoder_gap_entries"] += 1
+        else:
+            report["decoded_service_entries"] += 1
         report["target_error_entries"] += int(bad)
         proc = row.get("process")
         if isinstance(proc, str) and proc.strip():

@@ -29,6 +29,30 @@ class AppleOSLogTriageTests(unittest.TestCase):
         row={"subsystem":"com.apple.commcenter","message":"failed lookup service, error 3","log_type":"Error"}
         self.assertEqual(classify(row), ((),False))
 
+    def test_parser_placeholder_is_not_apple_service_failure(self):
+        from x910_apple_oslog_triage import is_decoder_gap
+        rows = [
+            {"subsystem": "com.apple.AppleMediaServices",
+             "message": "Unknown shared string message", "log_type": "Error"},
+            {"subsystem": "com.apple.StoreKit",
+             "message": "Failed to get string message from UUIDText file: 93ABCDEF",
+             "log_type": "Fault"},
+        ]
+        for row in rows:
+            self.assertTrue(is_decoder_gap(row))
+            kinds, failed = classify(row)
+            self.assertTrue(kinds)
+            self.assertFalse(failed)
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "log.jsonl"
+            stamp = "2026-11-12T17:01:00Z"
+            path.write_text("\n".join(json.dumps({"timestamp": stamp, **row})
+                                      for row in rows) + "\n")
+            result = scan(path, {"created_utc":"2026-11-12T17:05:00Z"})
+            self.assertEqual(result["decoder_gap_entries"], 2)
+            self.assertEqual(result["decoded_service_entries"], 0)
+            self.assertEqual(result["target_error_entries"], 0)
+
     def test_read_only_streaming_counts(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t)/"data.jsonl"

@@ -114,7 +114,9 @@ jobs:
               try {
                 const a = JSON.parse(fs.readFileSync('report/ams/report.json','utf8'));
                 lines.push('- AMS/App Store/Music events: ' + a.target_service_entries);
-                lines.push('- Error-like events: ' + a.target_error_entries);
+                lines.push('- Parser placeholders: ' + (a.decoder_gap_entries ?? 0));
+                lines.push('- Decoded Apple service events: ' + (a.decoded_service_entries ?? 0));
+                lines.push('- Error-like events (excluding decoder gaps): ' + a.target_error_entries);
                 lines.push('- Kinds: ' + JSON.stringify(a.kind_error_counts || {}));
                 lines.push('- Log decoder gaps may remain; do not interpret them as service failures');
               } catch (_) {
