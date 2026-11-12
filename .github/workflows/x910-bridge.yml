@@ -36,7 +36,7 @@ jobs:
     runs-on: [self-hosted, macOS, X64]
     timeout-minutes: 4
     concurrency:
-      group: x910-safe-device
+      group: x910-safe-device-v2
       cancel-in-progress: false
     env:
       ISSUE_TITLE: ${{ github.event.issue.title }}
