@@ -94,3 +94,45 @@ a strong lead, not yet a uniquely proven cause of the white storefront.
 The next targeted test [Issue #22](https://github.com/agcarbajo/UniXNU-x910/issues/22)
 only opens the native account sign-in panel by tapping the visible banner.
 No login or 2FA is automated.
+
+
+## Native Apple Account sign-in choice — reached, 2026-11-12
+
+**Milestone achieved:** [Issue #22](https://github.com/agcarbajo/UniXNU-x910/issues/22),
+[Actions run #43244604247](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43244604247).
+
+The unchanged, approved use28 (r106) passed five ESP/local hashes and
+booted. Authenticated helper opened native Settings, waited for the boot-time
+clock to settle, sent one HID tap to the visible Apple Account sign-in banner
+at normalised coordinates (0.18, 0.17), and the OBS camera recorded **the
+original Apple Account sign-in method selector**, with two options:
+
+- **"Usa otro dispositivo Apple"**
+- **"Inicia sesión manualmente"** (email or phone and password).
+
+The same modal persisted in snapshots 20 and 43 seconds after the tap. This
+proves the native sign-in interface is accessible; it **does not** demonstrate
+that actual Apple ID authentication succeeds, that credentials can be
+securely stored, that App Store shows its public catalog, or that FairPlay
+DRM licenses are issued.
+
+No sign-in, account input, 2FA, code or private Apple data was used. No
+partition or kernel files were changed. At the end the tablet **returned
+to TWRP**, verified by ADB. See the short-lived *private* Actions artifact
+"x910-apple-services-baseline" for the screenshots.
+
+**Stop point for user interaction / credentials**: the active use28 uses
+a software-only AppleKeyStore configuration, while the 2026-11-10
+Apple-services experiment documents a wrap key derivable from public ADT
+material; it does not provide Secure Enclave-grade credential protection.
+Do not instruct the owner to enter their real Apple ID/password/2FA without
+reviewing the operational and account-security risks. A screenshot of a
+sign-in modal is **not** a proof that authentication or FairPlay works.
+The current run is complete and the device is in recovery; a later
+manual login would require booting an approved configuration first.
+
+Next safe engineering work can focus on authenticated-but-redacted
+launchd/IOKit status, the boot-time 1970 clock discontinuity, trustworthy
+AMS network/OSLog diagnostics, and hardening the key storage/identity,
+without modifying Apple DRM internals, forging licenses or relaxing
+Apple code signature validation.
