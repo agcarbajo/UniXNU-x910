@@ -13,9 +13,11 @@ class BootGateTests(unittest.TestCase):
             path=Path(folder)/"menu.toml"
             path.write_text('id = "ipados27-test"\nargs = "x910-wdt-ping=720"\n')
             self.assertTrue(menu_is_test_safeguarded(path))
+            path.write_text('id = "ipados27-test"\nargs = "x910-wdt-ping=720 sheng-disable-watchdogd=1"\n')
+            self.assertTrue(menu_is_test_safeguarded(path))
             path.write_text('id = "ipados27-test"\nargs = "x910-wdt-ping=14400"\n')
             self.assertFalse(menu_is_test_safeguarded(path))
-            path.write_text('id = "ipados27-test"\nargs = "x910-wdt-ping=720 disable watchdog"\n')
+            path.write_text('id = "ipados27-test"\nargs = "x910-wdt-ping=720 x910-wdt-disable=1"\n')
             self.assertFalse(menu_is_test_safeguarded(path))
 
 
