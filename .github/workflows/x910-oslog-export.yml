@@ -1,0 +1,114 @@
+name: X910 - selective persistent OSLog export to private Mac
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  announce:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: oslog-export'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      issues: write
+    steps:
+      - name: Announce run
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: 'X910 OSLog selective export: [run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ').'
+            });
+
+  collect:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: oslog-export'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 18
+    concurrency:
+      group: x910-safe-device-v2
+      cancel-in-progress: false
+    steps:
+      - name: Checkout pinned bridge
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate inventory parser offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_oslog_selective_export.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_oslog_selective_export.py' -v
+      - name: Collect limited original tracev3 to owner-private Mac storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-oslog-inventory"
+          /usr/bin/python3 scripts/x910_oslog_selective_export.py --out "$RUNNER_TEMP/x910-oslog-inventory"
+      - name: Upload inventory and screenshot only, not raw logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x910-oslog-inventory
+          path: ${{ runner.temp }}/x910-oslog-inventory/
+          if-no-files-found: warn
+          retention-days: 2
+
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: oslog-export'
+    needs: [collect]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Download inventory
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-oslog-inventory
+          path: inventory
+      - name: Post non-secret summary
+        uses: actions/github-script@v7
+        env:
+          RESULT: ${{ needs.collect.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const lines = [
+              '## Original OSLog / tracev3 selected export',
+              '- Job: ' + process.env.RESULT,
+              '- [Run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ')'
+            ];
+            try {
+              const d = JSON.parse(fs.readFileSync('inventory/report.json', 'utf8'));
+              lines.push('- Status: ' + d.status);
+              lines.push('- Booted approved use28: ' + Boolean(d.boot_attempted));
+              lines.push('- TWRP verified: ' + Boolean(d.recovery_verified));
+              lines.push('- tracev3 files copied to private Mac: ' + (d.copies || []).length);
+              lines.push('- bytes copied: ' + (d.total_copied_bytes || 0));
+              lines.push('- timesync files copied: ' + (d.timesync_copies || []).length);
+              lines.push('- Mac directory: ' + (d.mac_private_dir || 'not created'));
+              lines.push('- Raw tracev3 uploaded to GitHub: no');
+            } catch (_) {
+              lines.push('- No inventory JSON (see Actions log)');
+            }
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: lines.join('\n')
+            });
