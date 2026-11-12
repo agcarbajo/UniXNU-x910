@@ -124,11 +124,13 @@ jobs:
               lines.push('- Particiones modificadas: ' + Boolean(data.tablet_partitions_written));
               lines.push('- Settings open: ' + (data.apps_settings_account?.open_command_ok ?? 'no probado'));
               if ('apple_account_banner_tap_command_ok' in data) lines.push('- Cuenta Apple banner tap: ' + data.apple_account_banner_tap_command_ok);
-              lines.push('- Music open: ' + (data.apps_music?.open_command_ok ?? 'no probado'));
-              lines.push('- App Store open: ' + (data.apps_appstore?.open_command_ok ?? 'no probado'));
+              if (data.mode !== 'music_lifecycle') {
+                lines.push('- Music open: ' + (data.apps_music?.open_command_ok ?? 'no probado'));
+                lines.push('- App Store open: ' + (data.apps_appstore?.open_command_ok ?? 'no probado'));
+              }
               if (data.service_probes) lines.push('- FairPlayIOKit query: ' + (data.service_probes.fairplay_iokit_service?.command_ok ?? false));
               if (data.apps_music) lines.push('- fairplayd ausente tras Music: ' + (data.apps_music.fairplay_absent_when_queried ?? 'no medido'));
-              lines.push('- Regreso TWRP: ' + (data.return_to_recovery ?? 'sin verificar'));
+              lines.push('- Regreso TWRP: ' + (data.recovery_verified ?? data.return_to_recovery ?? 'sin verificar'));
               lines.push('- Capturas: ' + Object.entries(data.photos || {}).filter(x => x[1]).map(x => x[0]).join(', '));
             } catch (_) {
               lines.push('- JSON no disponible: revisar artifacts');

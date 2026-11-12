@@ -162,3 +162,33 @@ Apple code signature validation.
 
 These observations do not establish successful FairPlay licensing,
 Apple Account login, or a usable Music/App Store storefront.
+
+## Music launch stability — 2026-11-12
+
+[Issue #28](https://github.com/agcarbajo/UniXNU-x910/issues/28),
+[Actions run #43257072148](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43257072148).
+
+The unchanged, hash-matched, approved use28 was booted after verifying TWRP,
+battery and host free space. After clock synchronization, the helper used both
+original launch paths: FrontBoard (open-fbs) and LaunchServices (open-app).
+
+- Both launch commands were accepted.
+- The **Music process was running at 8 seconds and 30 seconds** after each
+  opening. The earlier Home Screen photograph did not establish a crash.
+- OBS photographs show the **original Music sidebar, playback controls,
+  Search, Inicio, Radio and Biblioteca**. The content panel is still empty
+  or shows a persistent **Cargando...** spinner at 30 seconds. Thus the
+  actual catalog remains nonfunctional.
+- amsaccountsd and medialibraryd were alive at the four checkpoints.
+  musicd was not running at those checkpoints (may be demand-launched).
+- fairplayd.A2 was not running at any sample; discrete checks do not
+  conclusively show it never starts or the reason it exits.
+- The helper was never asked for credentials, licenses or sensitive
+  identities; no iPadOS/ESP/Data partition writes were made.
+- **Return to TWRP was verified** after the test.
+
+Next technically useful phase: investigate the registered launchd job and
+the legitimate AMS request lifecycle (after clock synchronization), using
+redacted status and timestamped logs, without patching Apple DRM binaries,
+forging licenses, or assuming the software-only Keychain is secure for
+real Apple Account credentials.
