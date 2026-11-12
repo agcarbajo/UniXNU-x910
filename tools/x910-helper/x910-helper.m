@@ -32,7 +32,6 @@
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <mach/mach.h>
-#include <servers/bootstrap.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
 extern int reboot(int);   /* fast1: <sys/reboot.h> is not in the iOS SDK */
@@ -1987,7 +1986,16 @@ static void machLookup(NSString *name) {
         return;
     }
     mach_port_t endpoint = MACH_PORT_NULL;
-    kr = bootstrap_look_up(bootstrap, name.UTF8String, &endpoint);
+    // iPhoneOS SDK does not ship <servers/bootstrap.h>; resolve the
+    // public bootstrap runtime symbol without adding private SDK headers.
+    typedef kern_return_t (*BootstrapLookupFn)(mach_port_t, const char *, mach_port_t *);
+    BootstrapLookupFn lookup = (BootstrapLookupFn)dlsym(RTLD_DEFAULT, "bootstrap_look_up");
+    if (!lookup) {
+        report(@"machlookup %@: bootstrap symbol unavailable", name);
+        mach_port_deallocate(mach_task_self(), bootstrap);
+        return;
+    }
+    kr = lookup(bootstrap, name.UTF8String, &endpoint);
     const int found = (kr == KERN_SUCCESS && MACH_PORT_VALID(endpoint));
     report(@"machlookup %@: kr 0x%x present=%d", name, kr, found);
     if (MACH_PORT_VALID(endpoint))
