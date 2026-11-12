@@ -44,6 +44,7 @@ jobs:
           set -euo pipefail
           /usr/bin/python3 -m py_compile scripts/x910_fairplay_launchd_offline.py scripts/x910_fairplay_launchd_live.py
           /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_fairplay_launchd_live.py' -v
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_launchctl_status.py' -v
       - name: Read original launchd contract on approved use28, return to TWRP
         shell: bash
         run: |
@@ -103,6 +104,18 @@ jobs:
                 }
               }
               lines.push('- Readable plists: '+Object.values(r.plists||{}).filter(v=>v.readable).length);
+              for (const phase of ['launchctl_before','launchctl_after_appstore','launchctl_after_music']) {
+                const jobs=r[phase]||{};
+                for (const [label,v] of Object.entries(jobs)) {
+                  lines.push('- '+phase+'/'+label+': query='+v.query_ok+
+                    ', state='+(v.state||'unknown')+
+                    ', runs='+(v.runs??'unavailable')+
+                    ', exit='+(v.last_exit_code??'unavailable')+
+                    ', access_denied='+v.access_denied+
+                    ', job_not_found='+v.job_not_found+
+                    ', known Mach names='+JSON.stringify(v.known_fairplay_mach_names||[]));
+                }
+              }
               lines.push('- FrontBoard App Store opened: '+r.opened_appstore+
                 ', Music opened: '+r.opened_music);
               lines.push('- Raw launchd files, credentials, Apple identifiers exported: no');
