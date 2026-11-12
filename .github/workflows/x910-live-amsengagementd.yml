@@ -104,6 +104,8 @@ jobs:
                 lines.push('- ' + checkpoint + ': amsengagementd query=' +
                   JSON.stringify(p.amsengagementd || {}));
               }
+              lines.push('- FrontBoard App Store opened: ' + (d.open_appstore_frontboard ?? 'not recorded'));
+              lines.push('- FrontBoard Music opened: ' + (d.open_music_frontboard ?? 'not recorded'));
               lines.push('- TWRP returned: ' + d.recovery_verified);
               lines.push('- No system binaries or partitions modified');
             } catch (_) {

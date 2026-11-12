@@ -166,13 +166,21 @@ def main():
         for path in PLISTS:
             out["plists"][path] = remote_plist(host, path, args.out)
         out["snapshots"]["before_apps"] = process_query(host)
-        base.remote_call("open-app com.apple.AppStore", host=host, timeout=30)
-        time.sleep(20)
+        # open-app only invokes LaunchServices and did not bring either app
+        # onscreen in run #43282956277 (lock screen / Home photos).
+        # Use the previously validated FrontBoard launch path.
+        base.remote_call("homebutton", host=host, timeout=22)
+        opened_store, _, _ = base.remote_call(
+            "open-fbs com.apple.AppStore", host=host, timeout=35)
+        out["open_appstore_frontboard"] = opened_store
+        time.sleep(30)
         base.photo("store-ams-check", out)
         out["snapshots"]["after_appstore"] = process_query(host)
         base.remote_call("homebutton", host=host, timeout=22)
-        base.remote_call("open-app com.apple.Music", host=host, timeout=30)
-        time.sleep(20)
+        opened_music, _, _ = base.remote_call(
+            "open-fbs com.apple.Music", host=host, timeout=35)
+        out["open_music_frontboard"] = opened_music
+        time.sleep(34)
         base.photo("music-ams-check", out)
         out["snapshots"]["after_music"] = process_query(host)
         stage("LIVE_AUDIT_COMPLETE")
