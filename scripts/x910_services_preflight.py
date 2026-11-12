@@ -85,8 +85,14 @@ def recovery_details(adb):
 test -b /dev/block/sda36
 P=/tmp/x910-github-preflight
 mkdir -p "$P"
+# Do not stack mounts. A prior version exited while cwd was inside "$P",
+# making its trap's umount return EBUSY and leaving sda36 mounted RO.
+if grep -q " $P " /proc/mounts; then
+  echo "X910_PREEXISTING_RO_MOUNT" >&2
+  exit 94
+fi
 mount -t vfat -o ro /dev/block/sda36 "$P"
-trap 'umount "$P" >/dev/null 2>&1 || true' EXIT
+trap 'cd /; umount "$P" >/dev/null 2>&1 || true' EXIT
 cd "$P"
 for p in EFI/UniXNU/unixnu.toml EFI/UniXNU/X910/kernel-ipados27.macho EFI/UniXNU/X910/kernel-ipados27.macho.adt EFI/UniXNU/X910/kernel-ipados27.macho.gpuaddon EFI/UniXNU/X910/kernel-ipados27.macho.trustcache; do
   if test -f "$p"; then
@@ -96,6 +102,11 @@ for p in EFI/UniXNU/unixnu.toml EFI/UniXNU/X910/kernel-ipados27.macho EFI/UniXNU
     printf '%s MISSING\\n' "$p"
   fi
 done
+# Explicitly leave the filesystem before unmounting. A cwd inside this
+# mountpoint previously kept it busy even after the shell exited.
+cd /
+umount "$P"
+trap - EXIT
 """
     r = run_adb(adb, "shell", "sh", "-c", script, timeout=100)
     if r is None:
