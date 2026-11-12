@@ -46,6 +46,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_services_preflight.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_preflight_ro_unmount.py' -v
           mkdir -p "$RUNNER_TEMP/x910-services"
           /usr/bin/python3 scripts/x910_services_preflight.py --out "$RUNNER_TEMP/x910-services"
       - name: Upload limited diagnostic evidence
