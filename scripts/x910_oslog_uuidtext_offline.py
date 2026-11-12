@@ -16,7 +16,7 @@ import subprocess
 
 import x910_oslog_offline as offline
 
-MAX_FILE_BYTES = 128 * 1024 * 1024
+MAX_FILE_BYTES = 225 * 1024 * 1024
 MAX_FILES = 100
 
 
@@ -39,7 +39,7 @@ def verify_metadata(directory):
     import re
     files = []
     seen = set()
-    for inventory_name in ("uuidtext-inventory.json", "string-deps-inventory.json"):
+    for inventory_name in ("uuidtext-inventory.json", "string-deps-inventory.json", "dsc-inventory.json"):
         inventory_path = directory / inventory_name
         if not inventory_path.is_file() or inventory_path.is_symlink():
             continue
