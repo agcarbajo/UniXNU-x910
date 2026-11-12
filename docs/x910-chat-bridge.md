@@ -8,8 +8,8 @@ This branch is **read-only**. It never executes any `rounds/`, `flash_*`,
 In this private repository, open **Settings → Actions → Runners → New self-hosted runner**.
 Follow GitHub's instructions for the Mac architecture. Register under a
 dedicated unprivileged macOS account, preferably without access to signing
-keys, personal accounts or write access to the worktrees. Add label
-`x910-safe`; run interactively for the first test with `./run.sh`.
+keys, personal accounts or write access to the worktrees. The initial Intel Mac runner is registered with the labels
+`self-hosted`, `macOS`, `X64`; run interactively for the first test with `./run.sh`.
 Do not post registration tokens or runner credentials to ChatGPT or issues.
 Do not enable workflows from external PRs on this runner.
 
@@ -20,6 +20,14 @@ The workflow is triggered only by a newly opened issue from GitHub account
 - `x910-safe: camera` — uses the **existing** OBS helper at
   `/Users/agcar/Documents/PS4 Camera/.venv/bin/python` with
   `obs_shot.py`; uploads a single camera image as a private Actions artifact.
+- `x910-safe: adb` — explicitly authorized owner-triggered read-only ADB
+  discovery. Finds existing ADB on the Mac even if outside the runner PATH;
+  if absent, downloads official Google macOS Platform Tools over HTTPS into
+  `~/x910-work/ipados/tools/platform-tools` (without sudo or global PATH
+  changes), verifies `adb version`, and performs only `adb devices -l`.
+  Device serial numbers and raw output are not published. ADB reports devices
+  when TWRP/Android exposes ADB; an iPadOS boot may correctly report zero.
+  Google download may be unavailable if the host has no network access.
 - `x910-safe: tablet` — only checks ADB device states, redacts serials,
   and requires local gate file
   `~/.config/x910-bridge/tablet-available`. Owner must first confirm the

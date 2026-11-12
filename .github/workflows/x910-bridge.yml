@@ -12,7 +12,7 @@ jobs:
     if: >-
       github.event.sender.id == 76574534 &&
       github.event.issue.user.id == 76574534 &&
-      contains(fromJSON('["x910-safe: mac","x910-safe: camera","x910-safe: tablet"]'), github.event.issue.title)
+      contains(fromJSON('["x910-safe: mac","x910-safe: camera","x910-safe: tablet","x910-safe: adb"]'), github.event.issue.title)
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -32,9 +32,9 @@ jobs:
     if: >-
       github.event.sender.id == 76574534 &&
       github.event.issue.user.id == 76574534 &&
-      contains(fromJSON('["x910-safe: mac","x910-safe: camera","x910-safe: tablet"]'), github.event.issue.title)
+      contains(fromJSON('["x910-safe: mac","x910-safe: camera","x910-safe: tablet","x910-safe: adb"]'), github.event.issue.title)
     runs-on: [self-hosted, macOS, X64]
-    timeout-minutes: 4
+    timeout-minutes: 7
     concurrency:
       group: x910-safe-device-v2
       cancel-in-progress: false
@@ -55,10 +55,16 @@ jobs:
             "x910-safe: mac") MODE=mac ;;
             "x910-safe: camera") MODE=camera ;;
             "x910-safe: tablet") MODE=tablet ;;
+            "x910-safe: adb") MODE=adb ;;
             *) exit 2 ;;
           esac
-          /usr/bin/python3 scripts/x910_bridge_probe.py \
-            --mode "$MODE" --output "$RUNNER_TEMP/x910-bridge-report"
+          if [[ "$MODE" == "adb" ]]; then
+            /usr/bin/python3 scripts/x910_adb_probe.py \
+              --output "$RUNNER_TEMP/x910-bridge-report"
+          else
+            /usr/bin/python3 scripts/x910_bridge_probe.py \
+              --mode "$MODE" --output "$RUNNER_TEMP/x910-bridge-report"
+          fi
       - name: Upload sanitized report
         if: always()
         uses: actions/upload-artifact@v4
@@ -112,6 +118,13 @@ jobs:
                 lines.push(`- Contacto con tablet: ${r.device_contacted === true ? 'sí' : 'no'}`);
                 if (r.camera) lines.push(`- Foto OBS: ${r.camera.image_saved === true ? 'capturada' : 'no capturada'}`);
                 if (r.tablet) lines.push('- Estado ADB: ver artifact privado (seriales ocultos)');
+                if (r.mode === 'adb') {
+                  lines.push(`- ADB: ${r.adb_version || 'no disponible'}`);
+                  lines.push(`- Instalación: ${r.adb_install || 'no confirmada'}`);
+                  lines.push(`- Dispositivos: ${r.adb?.device_count ?? 'desconocido'}`);
+                  if (r.adb?.device_states) lines.push(`- Estados: ${r.adb.device_states.join(', ') || 'ninguno'}`);
+                  if (r.error) lines.push(`- Error: ${r.error}`);
+                }
               } catch (_) {
                 lines.push('- Informe JSON no interpretable; comprobar artifact');
               }
