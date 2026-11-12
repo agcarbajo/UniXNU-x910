@@ -85,6 +85,10 @@ def run(args):
     stdout = args.out / "native-raw-private.tmp"
     stderr = args.out / "native-stderr-private.tmp"
     try:
+        stdout.touch(mode=0o600, exist_ok=True)
+        stderr.touch(mode=0o600, exist_ok=True)
+        stdout.chmod(0o600)
+        stderr.chmod(0o600)
         with stdout.open("wb") as out, stderr.open("wb") as err:
             p = subprocess.run(
                 [str(logfile), "show", "--archive", str(archive), "--style", "compact",
@@ -114,7 +118,8 @@ def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     args=ap.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    args.out.chmod(0o700)
     report=run(args)
     (args.out / "report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n")
