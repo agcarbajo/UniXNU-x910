@@ -106,6 +106,20 @@ def scan(path, inventory):
     }
 
 
+MAX_JSONL = 2 * 1024 * 1024 * 1024
+
+
+def select_source(directory):
+    """Prefer the approved UUIDText-decoded archive, fallback to original."""
+    for filename in ("parsed-events-uuidtext-private.jsonl",
+                     "parsed-events-private.jsonl"):
+        path = directory / filename
+        if (path.is_file() and not path.is_symlink()
+                and 0 < path.stat().st_size <= MAX_JSONL):
+            return path
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
@@ -115,9 +129,10 @@ def main():
     found = best_inventory()
     if found:
         directory, inv = found
-        path = directory / "parsed-events-private.jsonl"
-        if path.is_file() and path.stat().st_size > 0 and not path.is_symlink():
+        path = select_source(directory)
+        if path is not None:
             result = scan(path, inv)
+            result["source_basename"] = path.name
             result["status"] = "COMPLETE"
     (args.out / "report.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n")
