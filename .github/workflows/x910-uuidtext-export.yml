@@ -1,0 +1,101 @@
+name: X910 - targeted UUIDText capture
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  announce:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: uuidtext-export'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: 'UUIDText targeted capture: [run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ').'
+            });
+  capture:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: uuidtext-export'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 18
+    concurrency:
+      group: x910-safe-device-v2
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check path whitelist and SHA tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_oslog_uuidtext_export.py
+          /usr/bin/python3 -m py_compile scripts/x910_oslog_uuidtext_offline.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_uuidtext_pipeline.py' -v
+      - name: Copy bounded UUIDText using approved use28
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-uuidtext-capture"
+          /usr/bin/python3 scripts/x910_oslog_uuidtext_export.py --out "$RUNNER_TEMP/x910-uuidtext-capture"
+      - name: Upload metadata summary only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x910-uuidtext-export-summary
+          path: ${{ runner.temp }}/x910-uuidtext-capture/
+          retention-days: 3
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: uuidtext-export'
+    needs: [capture]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-uuidtext-export-summary
+          path: summary
+      - uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.capture.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const lines = [
+              '## UUIDText targeted capture',
+              '- Job: ' + process.env.JOB,
+              '- [Run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ')'
+            ];
+            try {
+              const r = JSON.parse(fs.readFileSync('summary/report.json','utf8'));
+              lines.push('- Status: ' + r.status);
+              lines.push('- Selected: ' + r.candidate_count);
+              lines.push('- Copied or reused: ' + (r.copies || []).length);
+              lines.push('- Missing/unreadable: ' + (r.missing || []).length);
+              lines.push('- Returned to TWRP: ' + r.recovery_verified);
+            } catch(_) {
+              lines.push('- No summary: inspect job logs');
+            }
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: lines.join('\n')
+            });

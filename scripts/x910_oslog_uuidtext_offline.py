@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Idempotent offline UUIDText coverage and Apple OSLog decoding on local Mac.
+
+Designed for a 15-minute GitHub Actions schedule. NEVER contacts the tablet
+or Apple services; raw logs and UUID files stay in a private Mac directory.
+Only new/verifiable metadata triggers a parser run; otherwise exits quickly.
+"""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import x910_oslog_offline as offline
+
+MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_FILES = 40
+
+
+def fingerprint(inventory):
+    parts = []
+    for f in inventory.get("copies", []):
+        path = f.get("folder"), f.get("file"), f.get("sha256")
+        if all(isinstance(x, str) for x in path):
+            parts.append("/".join(path))
+    return hashlib.sha256("\n".join(sorted(parts)).encode()).hexdigest()
+
+
+def verify_metadata(directory):
+    inventory_path = directory / "uuidtext-inventory.json"
+    if not inventory_path.is_file() or inventory_path.is_symlink():
+        return [], None
+    try:
+        inv = json.loads(inventory_path.read_text())
+    except (OSError, ValueError):
+        return [], None
+    files = []
+    for row in inv.get("copies", [])[:MAX_FILES]:
+        parent, name, expected = row.get("folder"), row.get("file"), row.get("sha256")
+        if not (isinstance(parent, str) and isinstance(name, str) and
+                isinstance(expected, str) and len(expected) == 64 and
+                (parent == "dsc" or
+                 (len(parent) == 2 and all(c in "0123456789ABCDEF" for c in parent))) and
+                all(c in "0123456789ABCDEF" for c in name) and
+                len(name) in (30, 32)):
+            continue
+        candidate = directory / "uuidtext" / parent / name
+        if (not candidate.is_file() or candidate.is_symlink() or
+            candidate.stat().st_size > MAX_FILE_BYTES or
+            offline.digest(candidate) != expected):
+            continue
+        files.append((parent, name, candidate))
+    return files, fingerprint({"copies": [
+        {"folder": parent, "file": name, "sha256": offline.digest(p)}
+        for parent, name, p in files
+    ]})
+
+
+def safe_link_metadata(archive, files):
+    root = archive / "uuidtext"
+    if root.is_symlink():
+        raise RuntimeError("Refusing symlinked uuidtext directory")
+    root.mkdir(exist_ok=True, mode=0o700)
+    included = 0
+    for parent, name, file in files:
+        sub = root / parent
+        if sub.is_symlink():
+            raise RuntimeError("Refusing symlinked UUIDText prefix")
+        sub.mkdir(exist_ok=True, mode=0o700)
+        dst = sub / name
+        if dst.is_symlink():
+            raise RuntimeError("Refusing symlinked UUIDText file")
+        if not dst.exists():
+            os.link(file, dst)
+        elif dst.stat().st_size != file.stat().st_size or offline.digest(dst) != offline.digest(file):
+            raise RuntimeError("Existing metadata changed; cannot overwrite silently")
+        included += 1
+    return included
+
+
+def process(out):
+    report = {"schema": 1, "status": "starting", "changed": False,
+              "created_utc": datetime.now(timezone.utc).isoformat(),
+              "tablet_contacted": False, "raw_logs_uploaded": False}
+    item = offline.best_inventory()
+    if not item:
+        report["status"] = "WAITING_TRACE_ARCHIVE"
+        return report
+    directory, manifest = item
+    report["source_path"] = str(directory)
+    files, sig = verify_metadata(directory)
+    report["verified_uuidtext_files"] = len(files)
+    if not files:
+        report["status"] = "WAITING_UUIDTEXT"
+        return report
+    previous = directory / "uuidtext-decoded-progress.json"
+    if previous.exists() and not previous.is_symlink():
+        try:
+            old = json.loads(previous.read_text())
+            if (old.get("fingerprint") == sig and
+                old.get("status") == "DECODE_COMPLETE"):
+                report.update({
+                    "status": "ALREADY_DECODED",
+                    "interesting_process_counts": old.get("interesting_process_counts", {}),
+                    "events_dated_today": old.get("events_dated_today", 0),
+                })
+                return report
+        except (ValueError, OSError):
+            pass
+    parser = offline.corrected_parser()
+    if parser is None:
+        report["status"] = "NO_APPROVED_PARSER"
+        return report
+    if shutil.disk_usage(str(directory)).free < 8_000_000_000:
+        report["status"] = "LOW_DISK"
+        return report
+    archive, included = offline.make_archive(directory, manifest)
+    report["trace_files"] = len(included)
+    report["uuidtext_linked"] = safe_link_metadata(archive, files)
+    if not included:
+        report["status"] = "NO_VERIFIED_TRACES"
+        return report
+    private = directory / "parsed-events-uuidtext-private.jsonl"
+    errors = directory / "uuidtext-reparse-stderr-private.txt"
+    with private.open("wb") as stdout, errors.open("wb") as stderr:
+        p = subprocess.run([str(parser), "--mode", "log-archive",
+                            "--input", str(archive), "--format", "jsonl"],
+                           stdout=stdout, stderr=stderr, check=False,
+                           timeout=240)
+    report["parser_exit"] = p.returncode
+    report["jsonl_bytes"] = private.stat().st_size
+    if report["jsonl_bytes"] > offline.MAX_JSONL_SIZE:
+        report["status"] = "TOO_MUCH_OUTPUT"
+        return report
+    summary = offline.summary_of_jsonl(private)
+    report["interesting_process_counts"] = summary["interesting_process_counts"]
+    report["events_dated_today"] = summary["counts"].get("date_2026_11_12", 0)
+    report["status"] = "DECODE_COMPLETE" if p.returncode == 0 else "DECODE_EXIT_ERROR"
+    report["changed"] = report["status"] == "DECODE_COMPLETE"
+    if report["changed"]:
+        progress = {
+            "fingerprint": sig, "status": report["status"],
+            "interesting_process_counts": report["interesting_process_counts"],
+            "events_dated_today": report["events_dated_today"],
+        }
+        previous.write_text(json.dumps(progress, indent=2) + "\n")
+        previous.chmod(0o600)
+    return report
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--out", type=Path, required=True)
+    a = p.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    try:
+        data = process(a.out)
+    except subprocess.TimeoutExpired:
+        data = {"status": "PARSER_TIMEOUT", "changed": False,
+                "tablet_contacted": False}
+    except Exception as error:
+        data = {"status": "ERROR_" + type(error).__name__,
+                "changed": False, "tablet_contacted": False}
+    # Stable, non-secret numeric summary. Prevent noisy quarterly comments.
+    (a.out / "report.json").write_text(json.dumps(data, indent=2) + "\n")
+    print("X910 UUIDText quarter-hour offline:", data["status"], flush=True)
+
+
+if __name__ == "__main__":
+    main()
