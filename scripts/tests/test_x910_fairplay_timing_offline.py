@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from x910_fairplay_launchd_offline import analyze_events, timing_summary
+from x910_fairplay_launchd_offline import analyze_events, timing_summary, _stamp
 
 
 class FairplayTimingTests(unittest.TestCase):
@@ -18,6 +18,12 @@ class FairplayTimingTests(unittest.TestCase):
         self.assertEqual(data["spawn_to_inactive_ms"]["count"], 2)
         self.assertEqual(data["spawn_to_spawn_seconds"]["median"], 10)
         self.assertEqual(data["status"], "CORRELATED_BY_LABEL_NOT_PID")
+
+    def test_fallback_time_aliases_and_numeric_epochs(self):
+        self.assertEqual(_stamp({"time":"2026-11-12 19:01:00.041 UTC"}),
+                         _stamp({"datetime":"2026-11-12T19:01:00.041Z"}))
+        self.assertEqual(_stamp({"timestamp":1794510060.041}), 1794510060.041)
+        self.assertIsNone(_stamp({"timestamp":"unknown"}))
 
     def test_missing_timestamps_never_implies_success(self):
         with tempfile.TemporaryDirectory() as d:
