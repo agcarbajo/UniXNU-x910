@@ -88,6 +88,60 @@ def read_contract(host, path, output):
         tmp.unlink(missing_ok=True)
 
 
+LAUNCHCTL_LABELS = ("com.apple.fairplayd.A2", "com.apple.amsengagementd")
+FAIRPLAY_MACH_NAMES = ("com.apple.fairplayd", "com.apple.fairplayd.xpc",
+                       "com.apple.fairplayd.versioned", "com.apple.unfreed")
+
+
+def parse_launchctl_status(txt):
+    """Only static status fields; raw launchctl output is never exported."""
+    txt = txt if isinstance(txt, str) else ""
+    out = {"has_output":bool(txt.strip()),
+           "access_denied":bool(re.search(r"not permitted|permission denied",txt,re.I)),
+           "job_not_found":bool(re.search(r"could not find service|service not found",txt,re.I))}
+    for key,pattern in (
+        ("state",r"(?m)^\s*state\s*=\s*([a-zA-Z_-]{1,32})"),
+        ("runs",r"(?m)^\s*runs\s*=\s*(\d{1,10})\s*$"),
+        ("last_exit_code",r"(?m)^\s*last exit code\s*=\s*(-?\d{1,10})\s*$"),
+    ):
+        match=re.search(pattern,txt)
+        if match:
+            out[key]=match.group(1).lower() if key=="state" else int(match.group(1))
+    out["known_fairplay_mach_names"]=[
+        n for n in FAIRPLAY_MACH_NAMES if re.search(
+            r"(?<![A-Za-z0-9._-])"+re.escape(n)+r"(?![A-Za-z0-9._-])",txt)]
+    return out
+
+
+def launchctl_probe(host,phase,label,outdir):
+    assert phase in ("before","store","music") and label in LAUNCHCTL_LABELS
+    short="a" if label==LAUNCHCTL_LABELS[0] else "b"
+    remote="/private/var/mobile/Library/Logs/x910-lc-"+phase+"-"+short+".txt"
+    local=outdir/("private-lc-"+phase+"-"+short+".tmp")
+    try:
+        ok,_,_=base.remote_call(
+            "runbg "+remote+" /bin/launchctl print system/"+label,
+            host=host,timeout=25)
+        if not ok:
+            return {"query_ok":False}
+        time.sleep(3)
+        proc=subprocess.run(
+            ["/usr/bin/python3",str(base.REMOTE),"--host",host,
+             "--out",str(local),"cat "+remote],
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+            timeout=30,check=False)
+        if proc.returncode!=0 or not local.is_file() or local.is_symlink():
+            return {"query_ok":False}
+        if not 0<local.stat().st_size<=128*1024:
+            return {"query_ok":False,"output_bounded":False}
+        return {"query_ok":True,**parse_launchctl_status(local.read_text(errors="replace"))}
+    except (OSError,subprocess.TimeoutExpired):
+        return {"query_ok":False}
+    finally:
+        local.unlink(missing_ok=True)
+        base.remote_call("runbg /dev/null /bin/rm -f "+remote,host=host,timeout=16)
+
+
 def collect(host, report, label):
     report["snapshots"][label] = stack.processes(
         host, ["fairplayd.A2", "amsengagementd", "appstored",
@@ -162,17 +216,23 @@ def main():
         for path in sorted(paths)[:MAX_FILES]:
             report["plists"][path] = read_contract(host, path, args.out)
         collect(host, report, "before_apps")
+        report["launchctl_before"] = {
+            x: launchctl_probe(host,"before",x,args.out) for x in LAUNCHCTL_LABELS}
         base.remote_call("homebutton", host=host, timeout=25)
         ok, _, _ = base.remote_call("open-fbs com.apple.AppStore", host=host, timeout=38)
         report["opened_appstore"] = ok
         time.sleep(27)
         collect(host, report, "after_appstore")
+        report["launchctl_after_appstore"] = {
+            x: launchctl_probe(host,"store",x,args.out) for x in LAUNCHCTL_LABELS}
         base.photo("appstore", report)
         base.remote_call("homebutton", host=host, timeout=25)
         ok, _, _ = base.remote_call("open-fbs com.apple.Music", host=host, timeout=38)
         report["opened_music"] = ok
         time.sleep(31)
         collect(host, report, "after_music")
+        report["launchctl_after_music"] = {
+            x: launchctl_probe(host,"music",x,args.out) for x in LAUNCHCTL_LABELS}
         base.photo("music", report)
         stage("COMPLETE")
     except Exception as exc:
