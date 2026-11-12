@@ -5,6 +5,8 @@ Never runs or modifies Apple binaries, license material, system configuration,
 the tablet, or accounts. Bounded local inspection and sanitized summary only.
 """
 import argparse
+import os
+import time
 from collections import Counter
 from datetime import datetime, timezone
 import json
@@ -68,22 +70,34 @@ def parse_contract(raw):
 
 
 def inspect_local_plists():
+    """Search only local extracted OS trees, bounded by time/directory count."""
     found = []
+    targets = {Path(p).name for p in RELATIVE_PLISTS}
     for root in ROOTS:
-        if not root.exists() or root.is_symlink():
+        if not root.is_dir() or root.is_symlink():
             continue
-        for relative in RELATIVE_PLISTS:
-            # Exact paths only, no unbounded filesystem recursion.
-            for prefix in ("", "root", "System", "mnt1"):
-                path = root / prefix / relative
+        beginning = time.monotonic()
+        visited = 0
+        for folder, dirs, files in os.walk(root, topdown=True, followlinks=False):
+            visited += 1
+            if visited > 12000 or time.monotonic() - beginning > 75:
+                break
+            dirs[:] = [d for d in dirs if d not in {
+                ".git", "node_modules", "Caches", "Users", "__pycache__",
+                ".venv", "DerivedData", "logs", "ams-oslog-archives",
+            }]
+            for name in set(files) & targets:
+                path = Path(folder) / name
                 if path.is_symlink() or not path.is_file():
                     continue
                 if not (0 < path.stat().st_size <= MAX_PLIST):
                     continue
-                result = parse_contract(path.read_bytes())
-                result["source"] = root.name
-                result["candidate"] = path.name
-                found.append(result)
+                contract = parse_contract(path.read_bytes())
+                contract["source"] = root.name
+                contract["candidate"] = name
+                found.append(contract)
+                if len(found) >= 24:
+                    return found
     return found
 
 
