@@ -26,7 +26,9 @@ def safe_process_name(value):
     if not isinstance(value, str) or not value:
         return None
     name = value.rsplit("/", 1)[-1]
-    return name if re.fullmatch(r"[A-Za-z_.-]{2,40}", name) else None
+    approved = {"Music", "AppStore", "amsaccountsd", "appstored", "itunesstored",
+                "akd", "fairplayd.A2", "securityd", "launchd", "medialibraryd"}
+    return name if name in approved else "other_or_unresolved"
 
 
 def scan(path, inventory):
