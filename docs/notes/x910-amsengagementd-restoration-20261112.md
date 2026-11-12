@@ -40,3 +40,19 @@ The next read-only boot, [Issue #73](https://github.com/agcarbajo/UniXNU-x910/is
 - Recovery to TWRP without extra writes.
 
 The original, unmodified AppleKeyStore software-key warning remains: do **not** enter a real Apple Account password until the security risk of a publicly derivable wrapping key has been addressed. FairPlayIOKit registration and valid test Keychain reads are not evidence of FairPlay DRM/licensing correctness.
+
+
+## Native post-fix storefront and FairPlay observations — 2026-11-12
+
+**Restoring Apple's original amsengagementd removes an XPC registration blocker, but does NOT load the public storefronts.**
+
+- [#43282956277](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43282956277): after boot the genuine amsengagementd runs at three checkpoints and is no longer launchd-disabled; TWRP verified. Photos were Lock Screen/Home because LaunchServices open-app was not foregrounding apps; fixed with FrontBoard in [PR #76](https://github.com/agcarbajo/UniXNU-x910/pull/76).
+- [#43284459314](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43284459314): actual FrontBoard OBS photographs show **App Store still entirely white** and **Music sidebar visible with an empty catalog**. Same observed UI as pre-repair #43240883430. Return to TWRP verified.
+- [#43286249903](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43286249903): 8 new tracev3 files (~21.4 MB) and timesync downloaded read-only to a private Mac archive, return to TWRP verified. FrontBoard log trigger fixed in [PR #77](https://github.com/agcarbajo/UniXNU-x910/pull/77).
+- [PR #79](https://github.com/agcarbajo/UniXNU-x910/pull/79) validates and reuses original SHA256-verified UUIDText + real DSC from the same approved use28; [PR #81](https://github.com/agcarbajo/UniXNU-x910/pull/81) corrects progress tracking across different OSLog archives.
+- [#43288000047](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43288000047): 822 Apple-related log events, 405 decoded and 417 decoder placeholders, 0 categorized runtime errors. The previous corpus had 752 related, 370 decoded, 382 placeholders, 2 error-like (one undecoded backtrace). The missing com.apple.xpc.amsengagementd XPC lookup was **not repeated in this sample**; absence is not proof of full AMS functionality.
+- [#43288764701](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43288764701): 740 service-related events, 366 decoded, 374 placeholders. No reliable AMSBagNetworkTask start/finish lines recovered, so request completion cannot be inferred. Native launchd events show fairplayd.A2 **spawns then cleanly exits with code 0 after 41 ms**, becomes inactive. Some medialibraryd SIGKILL/shutdown events also occur, with no proven causal role.
+
+### Remaining actions
+
+Investigate original launchd/IOKit and public AppleMediaServices request lifecycle using non-invasive supported diagnostics or improved offline unified-log decoding; never patch DRM internals, forge licenses/device attestation or weaken signing. Do not use real Apple ID credentials until the software-only Keychain risk is resolved. Every new live round requires approved use28 hashes, exclusive TWRP, battery/backup/rollback gate and verified return. Hourly ChatGPT continuation and the 15-minute offline GitHub workflow stay enabled.
