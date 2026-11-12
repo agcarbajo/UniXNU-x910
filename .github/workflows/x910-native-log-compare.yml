@@ -1,0 +1,77 @@
+name: X910 - native macOS OSLog compare offline
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: native-log-compare'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 7
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit-test native reader and redacted aggregation
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_native_log_compare.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p test_x910_native_log_compare.py -v
+      - name: Read approved archived traces with native Apple decoder, no tablet
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-native-log-compare"
+          /usr/bin/python3 scripts/x910_native_log_compare.py --out "$RUNNER_TEMP/x910-native-log-compare"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-native-log-compare
+          path: ${{ runner.temp }}/x910-native-log-compare/
+          if-no-files-found: warn
+          retention-days: 3
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: native-log-compare'
+    needs: [diagnose]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-native-log-compare
+          path: result
+      - uses: actions/github-script@v7
+        env:
+          JOB_RESULT: ${{ needs.diagnose.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['X910 original macOS log show comparison (offline)',
+              '- Job: '+process.env.JOB_RESULT,
+              '- Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId];
+            try{
+              const d=JSON.parse(fs.readFileSync('result/report.json', 'utf8'));
+              lines.push('- Status: '+d.status+', exit='+d.exit_code);
+              lines.push('- Source archive: '+d.source_archive);
+              lines.push('- Category counts: '+JSON.stringify(d.counts||{}));
+              lines.push('- Output bytes processed: '+(d.stdout_bytes||0));
+              lines.push('- Raw logs, account data, device commands exported: no');
+            }catch(e){lines.push('- Report unavailable; inspect job logs');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
