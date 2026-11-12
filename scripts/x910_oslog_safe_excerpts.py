@@ -38,7 +38,7 @@ def scrub(message):
     text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[IP]", text)
     text = re.sub(r"\b(?:[A-Fa-f0-9]{20,}|[A-Za-z0-9+/]{45,}={0,2})\b", "[LONG_VALUE]", text)
     text = re.sub(r"\b\d{6,}\b", "[NUMBER]", text)
-    text = re.sub(r"""(["'])[^\1]{8,}?\1""", "[QUOTED_VALUE]", text)
+    text = re.sub(r"""(["']).{8,}?\1""", "[QUOTED_VALUE]", text)
     return text[:MAX_MESSAGE]
 
 
