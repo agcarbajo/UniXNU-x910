@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from x910_apple_oslog_triage import classify, scan, redacted_excerpt
+
+
+class AppleOSLogTriageTests(unittest.TestCase):
+    def test_targeted_ams_error(self):
+        row={
+            "timestamp":"2026-11-12T16:59:12Z",
+            "subsystem":"com.apple.AppleMediaServices",
+            "message":"AMSBagNetworkTask failed: NSURLErrorDomain -1200 request to https://example.invalid/path?token=PRIVATE_VALUE",
+            "log_type":"Error",
+        }
+        kinds,bad=classify(row)
+        self.assertTrue(bad)
+        self.assertIn("bag",kinds)
+        self.assertIn("network",kinds)
+        sample=redacted_excerpt(row,kinds,bad)
+        self.assertNotIn("PRIVATE_VALUE",json.dumps(sample))
+        self.assertIn("[url]",sample["message_redacted"])
+
+    def test_unrelated_system_failure_excluded(self):
+        row={"subsystem":"com.apple.commcenter","message":"failed lookup service, error 3","log_type":"Error"}
+        self.assertEqual(classify(row), ((),False))
+
+    def test_read_only_streaming_counts(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t)/"data.jsonl"
+            p.write_text("\n".join(map(json.dumps,[
+                {"timestamp":"2026-11-12T17:01:01Z","subsystem":"com.apple.StoreKit","message":"storefront failed","log_type":"Error"},
+                {"timestamp":"2026-11-12T17:01:02Z","subsystem":"com.apple.xpc","message":"error missing other xpc","log_type":"Error"},
+                {"timestamp":"2026-11-12T17:01:03Z","subsystem":"com.apple.AppleMediaServices","message":"AMSBagNetworkTask completed","log_type":"Default"},
+                {"timestamp":"2026-11-13T17:01:03Z","subsystem":"com.apple.Music","message":"Music failed","log_type":"Error"}
+            ]))+"\n")
+            result=scan(p,{"created_utc":"2026-11-12T17:00:00Z"})
+        self.assertEqual(result["target_service_entries"],2)
+        self.assertEqual(result["target_error_entries"],1)
+        self.assertEqual(result["kind_event_counts"]["bag"],1)
+        self.assertFalse(result["raw_messages_exported"])
+
+if __name__=="__main__":
+    unittest.main()
