@@ -1,0 +1,146 @@
+name: X910 - verify AMS storefront after approved launchd repair (one-shot)
+on:
+  workflow_run:
+    workflows:
+      - X910 - re-enable original Apple amsengagementd only when verified disabled
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    if: >-
+      github.event.workflow_run.id == 43281763734 &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'issues' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.actor.id == 76574534 &&
+      github.event.workflow_run.repository.full_name == 'agcarbajo/UniXNU-x910'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      approved: ${{ steps.verify.outputs.approved }}
+    steps:
+      - name: Read finished repair artifact from its exact trusted run
+        uses: actions/download-artifact@v4
+        with:
+          name: x910-amsengagementd-enable-report
+          path: repair
+          run-id: 43281763734
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Gate on exact backed-up, postverified, recovered operation
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          status=json.loads(Path("repair/report.json").read_text())
+          approved=(
+              status.get("status") == "ENABLED_PENDING_NEXT_BOOT"
+              and status.get("backup_verified") is True
+              and status.get("native_service_present") is True
+              and status.get("launchd_before") == "disabled"
+              and status.get("launchd_after") == "not_in_disabled_list"
+              and status.get("launchd_entry_modified") is True
+              and status.get("recovery_verified") is True
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("approved="+("true" if approved else "false")+"\n")
+          print("Approved for a one-time signed-out live test:", approved)
+          PY
+
+  smoke_test:
+    needs: [gate]
+    if: needs.gate.outputs.approved == 'true'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 17
+    concurrency:
+      group: x910-safe-device-v2
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check test parser (must pass before any boot)
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_amsengagementd_live.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests \
+            -p 'test_x910_amsengagementd_live.py' -v
+      - name: Boot previously approved use28 and observe both native apps
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-amsengagementd-postfix"
+          /usr/bin/python3 scripts/x910_amsengagementd_live.py \
+            --out "$RUNNER_TEMP/x910-amsengagementd-postfix"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-amsengagementd-postfix
+          path: ${{ runner.temp }}/x910-amsengagementd-postfix/
+          if-no-files-found: warn
+          retention-days: 3
+
+  notify:
+    if: >-
+      always() &&
+      github.event.workflow_run.id == 43281763734 &&
+      needs.gate.result != 'skipped'
+    needs: [gate, smoke_test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        if: needs.smoke_test.result == 'success'
+        continue-on-error: true
+        with:
+          name: x910-amsengagementd-postfix
+          path: post
+      - uses: actions/github-script@v7
+        env:
+          GATE_RESULT: ${{ needs.gate.outputs.approved }}
+          SMOKE_RESULT: ${{ needs.smoke_test.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const lines = [
+              '## Automated Apple Music / App Store follow-up after original launchd repair',
+              '- Gate passed: ' + process.env.GATE_RESULT,
+              '- Signed-out smoke test: ' + process.env.SMOKE_RESULT,
+              '- [Workflow run #' + context.runId + '](https://github.com/' +
+                context.repo.owner + '/' + context.repo.repo +
+                '/actions/runs/' + context.runId + ')'
+            ];
+            try {
+              const report=JSON.parse(fs.readFileSync('post/report.json','utf8'));
+              lines.push('- Status: ' + report.status);
+              lines.push('- amsengagementd disabled flag: ' +
+                (report.amsengagementd_launchd_disabled?.state ?? 'unknown'));
+              lines.push('- Before App Store: ' +
+                JSON.stringify(report.snapshots?.before_apps?.amsengagementd || {}));
+              lines.push('- After App Store: ' +
+                JSON.stringify(report.snapshots?.after_appstore?.amsengagementd || {}));
+              lines.push('- After Music: ' +
+                JSON.stringify(report.snapshots?.after_music?.amsengagementd || {}));
+              lines.push('- Photographs: ' +
+                Object.entries(report.photos || {})
+                  .filter(([key,value])=>value).map(([key])=>key).join(', '));
+              lines.push('- TWRP recovery verified: ' + report.recovery_verified);
+              lines.push('- Screenshots require visual review before claiming catalog works');
+            } catch (_) {
+              lines.push('- Detailed report unavailable, inspect Actions logs');
+            }
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: 72, body: lines.join('\n')
+            });
