@@ -52,6 +52,19 @@ def preflight():
         "safe_adt_candidate_present":bool(adt),
         "host_free_gb":round(shutil.disk_usage(HOME).free/1e9,1),
     }
+    data["test_menu_path_present"]=menu.is_file() and not menu.is_symlink()
+    if data["test_menu_path_present"] and menu.stat().st_size<64*1024:
+        menu_text=menu.read_text(errors="replace")
+        data["test_menu_ipados27_test_id_present"]="ipados27-test" in menu_text
+        data["test_menu_watchdog_values"]=sorted({
+            int(n) for n in re.findall(r"x910-wdt-ping\\s*=\\s*(\\d{1,5})",menu_text)
+        })[:8]
+        data["test_menu_watchdog_disabled_phrase"]=bool(re.search(
+            r"(?i)disable.*watchdog",menu_text))
+    else:
+        data["test_menu_ipados27_test_id_present"]=False
+        data["test_menu_watchdog_values"]=[]
+        data["test_menu_watchdog_disabled_phrase"]=False
     data["status"]="READY_OFFLINE_ONLY" if (
         all(data[k] for k in (
             "approved_marker","approved_local_hashes",

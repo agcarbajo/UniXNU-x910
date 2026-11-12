@@ -69,6 +69,10 @@ jobs:
                 'candidate_trustcache_verified','watchdog_720_test_menu',
                 'round_sh_present','restorer_present','safe_adt_candidate_present'])
                 lines.push(k+': '+r[k]);
+              lines.push('Test menu present: '+r.test_menu_path_present);
+              lines.push('ipados27-test ID present: '+r.test_menu_ipados27_test_id_present);
+              lines.push('Watchdog numeric values: '+JSON.stringify(r.test_menu_watchdog_values));
+              lines.push('Watchdog disabled phrase: '+r.test_menu_watchdog_disabled_phrase);
               lines.push('Safe ADT synthetic identity still requires separate verification.');
               lines.push('No device contact, no ESP write, not a boot authorization by itself.');
             }catch(e){lines.push('No report; inspect runner logs');}
