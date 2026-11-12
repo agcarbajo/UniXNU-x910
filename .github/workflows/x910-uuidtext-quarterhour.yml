@@ -7,6 +7,26 @@ on:
 permissions:
   contents: read
 jobs:
+  announce_manual:
+    if: >-
+      github.event_name == 'issues' &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-control: 15min-check'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    timeout-minutes: 2
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: 'Comprobación de 15 minutos iniciada: [run #' +
+                context.runId + '](https://github.com/' + context.repo.owner +
+                '/' + context.repo.repo + '/actions/runs/' + context.runId + ').'
+            });
   offline:
     if: >-
       github.event_name == 'schedule' ||
