@@ -107,6 +107,9 @@ jobs:
                   ', stream=' + (s?.oslog?.stream_counters?.seen_by_stream ?? 'unknown'));
                 if (s?.oslog?.category_counts) lines.push(
                   '- ' + app + ' categories: ' + JSON.stringify(s.oslog.category_counts));
+                if (s?.oslog?.stream_counters) lines.push(
+                  '- ' + app + ' decode stats: ' +
+                  JSON.stringify(s.oslog.stream_counters));
               }
               lines.push('- Screenshots: ' + Object.entries(data.photos || {}).filter(x=>x[1]).map(x=>x[0]).join(', '));
               lines.push('- Raw Apple logs, URLs, credentials exported: no');

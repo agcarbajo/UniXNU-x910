@@ -39,10 +39,34 @@ class ParseOnly(unittest.TestCase):
         for secret in ("PRIVATE_SECRET", "PERSONAL_EMAIL", "example.invalid", "PRIVATE_UNRELATED"):
             self.assertNotIn(secret, output)
 
+    def test_full_stream_counters_no_sensitive_output(self):
+        source = (
+            "X910HELPER 1791000001.0 oslog entry type 480 pid 721 path@28 0xSECRET\n"
+            "X910HELPER 1791000002.0 oslog 18 s Music,amsaccountsd flags 180: "
+            "events 28833 lines 0 imagepath 0 proc_name 123 "
+            "unresolved_pid 200 unknown_sampled 14 unknown_suppressed 186 "
+            "name_mismatch 50 filtered 28300 bad_entry 20 bad_offset 12 "
+            "bad_header 33 bad_timestamp 21 decode_error 7\n"
+        )
+        result = sanitized_oslog(source)
+        counters = result["stream_counters"]
+        self.assertEqual(counters["seen_by_stream"], 28833)
+        self.assertEqual(counters["decoded_lines"], 0)
+        self.assertEqual(counters["filtered"], 28300)
+        self.assertEqual(counters["bad_timestamp"], 21)
+        self.assertEqual(counters["unresolved_pid"], 200)
+        self.assertEqual(counters["decode_error"], 7)
+        self.assertEqual(result["entry_header_samples"],
+                         [{"type_hex": "480", "path_offset": 28}])
+        self.assertNotIn("SECRET", json.dumps(result))
+        self.assertTrue(result["query_ok"])
+
     def test_empty_and_failure_without_raw_text(self):
         self.assertFalse(sanitized_oslog("")["query_ok"])
         out = sanitized_oslog("X910HELPER 1791000000.0 oslog: no stream (flags 180)")
         self.assertIsNone(out["stream_counters"])
+        self.assertFalse(out["query_ok"])
+        self.assertEqual(out["stream_error"], "no_stream")
         self.assertEqual(out["filtered_event_lines"], 0)
         self.assertNotIn("X910HELPER", json.dumps(out))
 
