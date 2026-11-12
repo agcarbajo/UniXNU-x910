@@ -48,7 +48,12 @@ DECODER_FAILURE_RE = re.compile(
 def is_decoder_gap(row):
     """Parser reconstruction failure; not an Apple runtime service error."""
     msg = row.get("message")
-    return isinstance(msg, str) and bool(DECODER_FAILURE_RE.match(msg.strip()))
+    if not isinstance(msg, str):
+        return False
+    stripped = msg.strip()
+    return (bool(DECODER_FAILURE_RE.match(stripped)) or
+            (stripped.startswith("Backtrace:") and
+             "Failed to get string message from UUIDText file:" in stripped))
 
 
 ERROR_DOMAINS = [
