@@ -218,6 +218,11 @@ def main():
         print("X910 Mach bootstrap diagnostic:",report["status"],
               "recovery:",report["recovered_to_twrp"],
               "use28:",report["approved_five_esp_hashes_restored"],flush=True)
+        if (report["status"]!="PROBES_COLLECTED" or
+            not report["recovered_to_twrp"] or
+            not report["approved_five_esp_hashes_restored"] or
+            report.get("round_return_code")!=0):
+            raise SystemExit(4)
 
 
 if __name__=="__main__":
