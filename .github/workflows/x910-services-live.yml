@@ -46,6 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/x910-apple-services"
+          /usr/bin/python3 -m py_compile scripts/x910_services_live.py
           /usr/bin/python3 scripts/x910_services_live.py --out "$RUNNER_TEMP/x910-apple-services"
       - name: Upload screenshots and redacted status
         if: always()
