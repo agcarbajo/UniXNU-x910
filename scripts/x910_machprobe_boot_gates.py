@@ -33,7 +33,8 @@ def menu_is_test_safeguarded(path):
 def preflight():
     menu_roots=(IPAD_ROOT/"config", HOME/"x910-work/ipados/config")
     menus=[directory/MENU_NAME for directory in menu_roots]
-    menu=next((p for p in menus if menu_is_test_safeguarded(p)),menus[0])
+    menu=next((p for p in menus if menu_is_test_safeguarded(p)),
+              next((p for p in menus if p.is_file() and not p.is_symlink()),menus[0]))
     adt_candidates=(
         P/"bl13id/kernel.macho.adt",
         HOME/"x910-build/27/x910-payload-bl13id/kernel.macho.adt",
