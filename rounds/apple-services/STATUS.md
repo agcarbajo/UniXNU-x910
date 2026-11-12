@@ -1,5 +1,9 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Latest 2026-11-12 update — approved use28/r106
+
+See [native fairplayd.A2 launchd contract](../../docs/notes/x910-fairplay-launchd-contract-20261112.md). Signed-out, approved live run [#43294615917](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43294615917) verified original `com.apple.fairplayd.A2.plist`: **KeepAlive=true**, no explicit RunAtLoad, **EnableTransactions=false**, **EnablePressuredExit=false**, four MachServices; disabled label absent; FairPlayIOKit has one registered service. TWRP recovery verified. Offline run [#43296276779](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43296276779) paired 38/39 service-name spawn/inactive events (median **27.644 ms**, not PID-matched) from old native logs. Restart loop is consistent with KeepAlive, but underlying reason for clean short-lived process remains unproven. App Store and Music catalog **not fixed**. No account credentials entered. Historical r82–r85 entries below are not claims about current use28 binaries.
+
 Progress report. Started 2026-11-10 ~18:00. Living document: newest results at the top of each section.
 
 ## 0. Ground rules applied here
