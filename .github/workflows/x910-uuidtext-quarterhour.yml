@@ -35,7 +35,7 @@ jobs:
        github.event.issue.user.id == 76574534 &&
        github.event.issue.title == 'x910-control: 15min-check')
     runs-on: [self-hosted, macOS, X64]
-    timeout-minutes: 8
+    timeout-minutes: 13
     concurrency:
       group: x910-uuidtext-offline-quarterhour
       cancel-in-progress: false
@@ -64,12 +64,24 @@ jobs:
         run: |
           set -euo pipefail
           /usr/bin/python3 -c 'import json,os;from pathlib import Path;p=Path(os.environ["RUNNER_TEMP"])/"x910-quarterhour/report.json";d=json.loads(p.read_text());print("status="+d.get("status","unknown"));open(os.environ["GITHUB_OUTPUT"],"a").write("changed="+str(bool(d.get("changed"))).lower()+"\n")'
+      - name: Correlate Music / App Store errors after successful new decode
+        if: steps.progress.outputs.changed == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=$(/usr/bin/python3 -c 'import json,os;from pathlib import Path;p=Path(os.environ["RUNNER_TEMP"])/"x910-quarterhour/report.json";print(json.loads(p.read_text()).get("status",""))')
+          if [[ "$status" == "DECODE_COMPLETE" ]]; then
+            mkdir -p "$RUNNER_TEMP/x910-quarterhour/ams"
+            /usr/bin/python3 -m py_compile scripts/x910_apple_oslog_triage.py
+            /usr/bin/python3 scripts/x910_apple_oslog_triage.py --out "$RUNNER_TEMP/x910-quarterhour/ams"
+          fi
       - name: Save result on new progress
         if: steps.progress.outputs.changed == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: x910-uuidtext-progress
-          path: ${{ runner.temp }}/x910-quarterhour/report.json
+          path: ${{ runner.temp }}/x910-quarterhour/
           retention-days: 3
   notify:
     if: needs.offline.result == 'success' && needs.offline.outputs.changed == 'true'
@@ -94,9 +106,21 @@ jobs:
               '- [Run #' + context.runId + '](https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ')',
               '- Resultado: ' + d.status,
               '- UUIDText verificados: ' + (d.verified_uuidtext_files ?? 0),
+              '- DSC verificados: ' + (d.verified_dsc_files ?? 0),
               '- Procesos identificados: ' + JSON.stringify(d.interesting_process_counts || {}),
               '- Tablet contactada: no'
             ];
+            if (fs.existsSync('report/ams/report.json')) {
+              try {
+                const a = JSON.parse(fs.readFileSync('report/ams/report.json','utf8'));
+                lines.push('- AMS/App Store/Music events: ' + a.target_service_entries);
+                lines.push('- Error-like events: ' + a.target_error_entries);
+                lines.push('- Kinds: ' + JSON.stringify(a.kind_error_counts || {}));
+                lines.push('- Log decoder gaps may remain; do not interpret them as service failures');
+              } catch (_) {
+                lines.push('- Correlación AMS no disponible');
+              }
+            }
             await github.rest.issues.createComment({
               ...context.repo, issue_number: 42, body: lines.join('\n')
             });
