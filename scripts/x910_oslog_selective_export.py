@@ -172,10 +172,18 @@ def main():
         # Public signed-out storefront: trigger fresh AMS requests; no login.
         stage("observing_signed_out_apps")
         base.remote_call("homebutton", host=host)
-        base.remote_call("open-app com.apple.AppStore", host=host, timeout=35)
-        time.sleep(12)
-        base.remote_call("open-app com.apple.Music", host=host, timeout=35)
-        time.sleep(28)
+        # LaunchServices open-app can leave Home/lock screen visible on X910.
+        # FrontBoard was visually validated in native storefront baseline.
+        store_ok, _, _ = base.remote_call(
+            "open-fbs com.apple.AppStore", host=host, timeout=35)
+        report["storefront_open_frontboard_command_ok"] = store_ok
+        time.sleep(25)
+        base.photo("appstore-after-requests", report)
+        base.remote_call("homebutton", host=host)
+        music_ok, _, _ = base.remote_call(
+            "open-fbs com.apple.Music", host=host, timeout=35)
+        report["music_open_frontboard_command_ok"] = music_ok
+        time.sleep(32)
         base.photo("music-after-requests", report)
         # Files already persisted in iPadOS Data; never write to Data.
         stage("inventorying_persisted_logs")
