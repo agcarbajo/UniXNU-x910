@@ -32,6 +32,7 @@
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <mach/mach.h>
+#include <servers/bootstrap.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
 extern int reboot(int);   /* fast1: <sys/reboot.h> is not in the iOS SDK */
@@ -1960,6 +1961,40 @@ static void ioOpen(NSString *name, uint32_t type) {
     if (!kr) IOServiceClose(c);
     IOObjectRelease(s);
 }
+// One-shot lookup of original launchd MachServices; no XPC messages or DRM
+// requests are sent. May cause launchd demand activation as a side effect.
+// Fixed allowlist rejects user-supplied service names.
+static void machLookup(NSString *name) {
+    static NSArray<NSString *> *allowed = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        allowed = @[
+            @"com.apple.fairplayd",
+            @"com.apple.fairplayd.versioned",
+            @"com.apple.fairplayd.xpc",
+            @"com.apple.unfreed",
+            @"com.apple.xpc.amsengagementd"
+        ];
+    });
+    if (![allowed containsObject:name]) {
+        report(@"machlookup: disallowed service");
+        return;
+    }
+    mach_port_t bootstrap = MACH_PORT_NULL;
+    kern_return_t kr = task_get_bootstrap_port(mach_task_self(), &bootstrap);
+    if (kr != KERN_SUCCESS || !MACH_PORT_VALID(bootstrap)) {
+        report(@"machlookup %@: bootstrap-port kr 0x%x", name, kr);
+        return;
+    }
+    mach_port_t endpoint = MACH_PORT_NULL;
+    kr = bootstrap_look_up(bootstrap, name.UTF8String, &endpoint);
+    const int found = (kr == KERN_SUCCESS && MACH_PORT_VALID(endpoint));
+    report(@"machlookup %@: kr 0x%x present=%d", name, kr, found);
+    if (MACH_PORT_VALID(endpoint))
+        mach_port_deallocate(mach_task_self(), endpoint);
+    mach_port_deallocate(mach_task_self(), bootstrap);
+}
+
 // kctest write|read: one generic password per accessibility class with a fixed public value ("x910-kctest-<class>"), so a later boot can
 // check that the items persisted and still decrypt (software wrap key from the ADT identity, AppleKeyStoreState 5454637).
 static void kcTest(NSString *mode) {
@@ -3212,6 +3247,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"jobs"]) { listJobs(w.count > 1 ? w[1] : @"");
         } else if ([cmd isEqualToString:@"ioclass"] && w.count > 1) { ioClass(w[1]);
         } else if ([cmd isEqualToString:@"ioopen"] && w.count > 1) { ioOpen(w[1], w.count > 2 ? (uint32_t)[w[2] intValue] : 0);
+        } else if ([cmd isEqualToString:@"machlookup"] && w.count > 1) { machLookup(w[1]);
         } else if ([cmd isEqualToString:@"kctest"] && w.count > 1) { kcTest(w[1]);
         } else if ([cmd isEqualToString:@"mg"] && w.count > 1) { mgProbe([w subarrayWithRange:NSMakeRange(1, w.count - 1)]);
         } else if ([cmd isEqualToString:@"https"] && w.count > 1) { httpsProbe(w[1]);

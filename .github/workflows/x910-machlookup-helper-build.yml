@@ -1,0 +1,88 @@
+name: X910 - compile read-only Mach lookup helper (offline)
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compile:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: build-machlookup-helper'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 14
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify read-only Mach service allowlist
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_machlookup_source.py' -v
+      - name: Compile unsigned source and ad-hoc sign owned diagnostic helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          /bin/zsh tools/x910-helper/build.sh
+          /usr/bin/codesign -v --strict tools/x910-helper/x910-helper
+          /usr/bin/file tools/x910-helper/x910-helper
+          /usr/bin/shasum -a 256 tools/x910-helper/x910-helper
+          /usr/bin/python3 - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          p=Path('tools/x910-helper/x910-helper')
+          report={'status':'COMPILED','binary_bytes':p.stat().st_size,
+                  'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),
+                  'device_contacted':False,'installed_on_device':False,
+                  'apple_binaries_modified':False}
+          dest=Path('${{ runner.temp }}/x910-machlookup-build')
+          dest.mkdir(parents=True,exist_ok=True)
+          (dest/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-machlookup-helper-build
+          path: ${{ runner.temp }}/x910-machlookup-build/
+          retention-days: 3
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: build-machlookup-helper'
+    needs: [compile]
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-machlookup-helper-build
+          path: result
+      - uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.compile.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['X910 non-DRM Mach bootstrap probe build',
+              'Job: '+process.env.JOB,
+              'Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId];
+            try{
+              const r=JSON.parse(fs.readFileSync('result/report.json','utf8'));
+              lines.push('Status: '+r.status);
+              lines.push('Binary size: '+r.binary_bytes);
+              lines.push('SHA-256: '+r.sha256);
+              lines.push('Installed on device: '+r.installed_on_device);
+            }catch(e){lines.push('No compiled binary report; see job logs');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
