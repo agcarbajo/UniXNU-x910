@@ -97,6 +97,7 @@ jobs:
                 lines.push('- ' + folder + ': ' +
                   (result.amsengagement_entries||[]).map(x=>x.filename).join(', '));
               }
+              lines.push('- Persistent launchd disabled state: ' + (d.amsengagementd_launchd_disabled?.state ?? 'unavailable'));
               lines.push('- Plists downloaded: ' + Object.values(d.plists || {}).filter(x=>x.downloaded).length);
               lines.push('- Exact XPC declaration: ' + Object.values(d.plists || {}).some(x=>x.launchd?.exact_xpc_service_declared));
               for (const [checkpoint, p] of Object.entries(d.snapshots || {})) {
