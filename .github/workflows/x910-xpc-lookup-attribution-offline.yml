@@ -76,6 +76,8 @@ jobs:
                 Object.fromEntries(Object.entries(d.counts||{}).filter(([k])=>k.startsWith('process.')))));
               lines.push('- Source subsystems: '+JSON.stringify(
                 Object.fromEntries(Object.entries(d.counts||{}).filter(([k])=>k.startsWith('subsystem.')))));
+              lines.push('- Safe static Apple names in messages: '+JSON.stringify(d.safe_static_apple_names||{}));
+              lines.push('- Clock-text/numeric disagreements: '+(d.counts?.timestamp_numeric_text_disagree_over_60s||0));
               lines.push('- Temporal rates: '+JSON.stringify(d.temporal||{}));
               lines.push('- No raw OSLog, identifiers, tablet contact, license changes or Apple login');
             }catch(e){lines.push('- Summary unavailable. Inspect job and artifact.');}
