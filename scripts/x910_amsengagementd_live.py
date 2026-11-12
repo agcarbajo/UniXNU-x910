@@ -50,6 +50,21 @@ def discover_matching_entries(text, substring="amsengagement"):
     return entries[:12]
 
 
+def parse_launchd_disabled(raw):
+    """Interpret only the exact known launchd job label; no raw disabled.plist."""
+    if not isinstance(raw, str):
+        return "unavailable"
+    matches = re.findall(
+        r"\bcom\.apple\.amsengagementd=(YES|NO|true|false|1|0)\b",
+        raw, flags=re.I)
+    if len(matches) == 1:
+        return ("disabled" if matches[0].lower() in ("yes", "true", "1")
+                else "explicitly_enabled")
+    if re.search(r"\bjobs\s+amsengagementd:\s+\d+\s+entries,\s+0\s+match:",raw):
+        return "not_in_disabled_list"
+    return "unverified"
+
+
 def remote_plist(host, remote_path, out_folder):
     """Bounded download of only known Apple launchd plists into Mac temp."""
     base_name = remote_path.rsplit("/", 1)[-1]
@@ -136,6 +151,11 @@ def main():
                 break
             time.sleep(10)
         stage("read_only_live_file_audit")
+        ok, _, text = base.remote_call("jobs amsengagementd", host=host, timeout=25)
+        out["amsengagementd_launchd_disabled"] = {
+            "query_ok": ok,
+            "state": parse_launchd_disabled(text),
+        }
         for directory in DIRS:
             ok, _, text = base.remote_call("ls " + directory, host=host, timeout=60)
             out["directories"][directory] = {
