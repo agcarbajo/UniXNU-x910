@@ -50,7 +50,10 @@ def parse_trustcache(raw):
     item_size=22 if version in (1,2) else 20 if version==0 else None
     if item_size is None or 24+count*item_size!=len(raw):
         return {"status":"UNKNOWN_LAYOUT","version":version,"entries_count":count,
-                "file_bytes":len(raw)}
+                "file_bytes":len(raw),
+                "expected_bytes_20":24+count*20,
+                "expected_bytes_22":24+count*22,
+                "expected_bytes_24":24+count*24}
     hashes=[bytes(raw[24+i*item_size:24+i*item_size+20])
             for i in range(count)]
     return {"status":"COMPLETE","version":version,"entries_count":count,
@@ -86,7 +89,8 @@ def report(original,trust,new_helper):
     t=parse_trustcache(trust.read_bytes())
     out["trustcache_format"]=t["status"]
     if t["status"]!="COMPLETE":
-        out.update({k:t[k] for k in ("version","entries_count","file_bytes") if k in t})
+        out.update({k:t[k] for k in ("version","entries_count","file_bytes",
+            "expected_bytes_20","expected_bytes_22","expected_bytes_24") if k in t})
         out["status"]="CANNOT_PROVE_TRUSTCACHE_LAYOUT"
         return out
     out["version"]=t["version"]
