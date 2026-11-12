@@ -1,0 +1,90 @@
+name: X910 - restore only approved use28 boot menu after Mach probe
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  repair:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: recover-menu-only-postmach'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 13
+    concurrency:
+      group: x910-safe-device-v2
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and test guarded menu-only recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_menu_only_use28_restore.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_menu_only_use28_restore.py' -v
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_postmach_esp_sha_verify.py' -v
+      - name: Compare expected TEST menu, privately back up ESP menu, restore ONLY unixnu.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-menu-only-restore"
+          /usr/bin/python3 scripts/x910_menu_only_use28_restore.py \
+            --label "postmach-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --out "$RUNNER_TEMP/x910-menu-only-restore"
+      - name: Store ONLY redacted recovery verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x910-menu-only-restore-redacted
+          path: ${{ runner.temp }}/x910-menu-only-restore/
+          retention-days: 4
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: recover-menu-only-postmach'
+    needs: [repair]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-menu-only-restore-redacted
+          path: report
+      - uses: actions/github-script@v7
+        env:
+          JOB: ${{ needs.repair.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## X910 post-Mach menu-only recovery',
+              '- Job: '+process.env.JOB,
+              '- Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+
+                '/actions/runs/'+context.runId];
+            try {
+              const d=JSON.parse(fs.readFileSync('report/report.json','utf8'));
+              lines.push('- Status: '+d.status);
+              lines.push('- One recovery device: '+d.preflight?.one_recovery_device);
+              lines.push('- Original other 4 ESP hashes: '+d.preflight?.other_four_original);
+              lines.push('- Installed menu matches exact reviewed test: '+d.preflight?.test_menu_hash_matches_device);
+              lines.push('- Original approved use28 menu verified: '+d.approved_menu_file_verified);
+              lines.push('- Private backup on Mac SHA-verified: '+d.private_menu_backup_verified);
+              lines.push('- Menu-only write attempted: '+d.menu_write_attempted);
+              lines.push('- Menu updater returned 0: '+d.updater_exit_zero);
+              lines.push('- EXACT five original use28 ESP hashes recovered: '+d.all_five_use28_verified);
+              lines.push('- Post-check: '+JSON.stringify(d.post_verification?.esp||{}));
+              lines.push('- No kernel, trustcache, addon, ADT, root, GPT, Android, Ubuntu or credentials changed.');
+              if(!d.all_five_use28_verified)lines.push('STOP: preserve TWRP; no new device round.');
+            } catch(e){lines.push('- Report unavailable; STOP pending manual state verification.');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,
+              body:lines.join('\n')});
