@@ -56,6 +56,25 @@ class UUIDTextTests(unittest.TestCase):
                 "status": "ALREADY_DECODED", "verified_uuidtext_files": 3
             }, root))
 
+    def test_new_decoded_capture_changes_status_even_with_identical_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = "observe-20261112T170000Z"
+            new = "observe-20261112T190352Z"
+            state = {
+                "status": "DECODE_COMPLETE",
+                "source_path": str(root / old),
+                "verified_uuidtext_files": 29,
+                "verified_dsc_files": 1,
+                "interesting_process_counts": {},
+            }
+            self.assertTrue(persist_transition(state, root))
+            self.assertFalse(persist_transition(state, root))
+            state2 = dict(state, status="ALREADY_DECODED",
+                          source_path=str(root / new))
+            self.assertTrue(persist_transition(state2, root))
+            self.assertFalse(persist_transition(state2, root))
+
     def test_waits_offline_without_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("x910_oslog_uuidtext_offline.offline.best_inventory", return_value=None):
