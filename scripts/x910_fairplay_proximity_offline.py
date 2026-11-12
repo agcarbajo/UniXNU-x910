@@ -48,6 +48,41 @@ def process_label(row):
     return name if name in PROCESS_NAMES else "other"
 
 
+FAIL_LOOKUP = re.compile(r"failed lookup|mach-lookup.{0,50}denied|lookup.{0,50}failed", re.I)
+CONNECTION_LOST = re.compile(r"interrupted|invalidated|connection.{0,50}lost", re.I)
+CODE_THREE = re.compile(r"(?:error|code)\s*(?:=|:)?\s*3\b", re.I)
+ENDORSED_SUBSYSTEMS = {
+    "com.apple.xpc.launchd", "com.apple.launchd",
+    "com.apple.AppleMediaServices", "com.apple.StoreKit",
+}
+
+
+def xpc_specificity(message):
+    """Categorize explicit names and failure indicators; never emit raw text."""
+    if not XPC.search(message):
+        return None
+    lower = message.lower()
+    if "com.apple.fairplayd" in lower:
+        endpoint = "fairplay"
+    elif "com.apple.xpc.amsengagementd" in lower:
+        endpoint = "amsengagement"
+    elif "fairplayd.a2" in lower:
+        endpoint = "fairplay_process"
+    else:
+        endpoint = "other_or_unknown"
+    if FAIL_LOOKUP.search(message):
+        status = "lookup_failed_phrase"
+    elif CONNECTION_LOST.search(message):
+        status = "connection_lost_phrase"
+    elif BAD.search(message):
+        status = "generic_error_word"
+    else:
+        status = "no_error_words"
+    if CODE_THREE.search(message):
+        status += "_code3_mentioned"
+    return endpoint + "." + status
+
+
 def event_kind(message, source):
     if source == "fairplayd.A2":
         return "daemon_log"
@@ -88,9 +123,16 @@ def near_launch(spawns, candidates):
     for stamp in distinct:
         lo = bisect_left(event_times, stamp - 0.5)
         hi = bisect_right(event_times, stamp + 0.5)
-        for ts, kind, source in candidates[lo:hi]:
+        for item in candidates[lo:hi]:
+            ts, kind, source = item[:3]
+            xpc_detail = item[3] if len(item) > 3 else None
+            subsystem = item[4] if len(item) > 4 else "unresolved"
             offset = "before" if ts < stamp else "after"
             detailed[offset + "." + kind] += 1
+            if xpc_detail:
+                detailed[offset + ".xpc_detail." + xpc_detail] += 1
+            if subsystem != "unresolved":
+                detailed[offset + ".subsystem." + subsystem] += 1
             if source != "unresolved":
                 detailed[offset + ".source." + source] += 1
         if lo == hi:
@@ -150,8 +192,14 @@ def analyze(path):
                     spawn_times.append(stamp)
             if STATUS_ZERO.search(msg) and "fairplayd.A2" in msg:
                 summary["clean_exit_mentions"] += 1
+            specific = xpc_specificity(msg)
+            if specific:
+                summary["xpc_detail." + specific] += 1
+            subsystem = row.get("subsystem")
+            safe_subsystem = subsystem if subsystem in ENDORSED_SUBSYSTEMS else "unresolved"
             if len(candidates) < MAX_CANDIDATES:
-                candidates.append((stamp, event_kind(msg, source), source))
+                candidates.append((stamp, event_kind(msg, source), source,
+                                   specific, safe_subsystem))
             else:
                 summary["candidate_cap_hit"] += 1
     return {
