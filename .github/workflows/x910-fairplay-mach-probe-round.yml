@@ -1,0 +1,119 @@
+name: X910 - protected signed-out FairPlay Mach service probe
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  announce:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: protected-fairplay-mach-round'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,
+              body:'Protected signed-out FairPlay MachService round: https://github.com/'+
+                context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId+
+                '. No Apple ID, no DRM session, original use28 restore required.'
+            });
+  probe:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: protected-fairplay-mach-round'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 39
+    concurrency:
+      group: x910-safe-device-v2
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify source and strict Mach/boot safety tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile \
+            scripts/x910_fairplay_mach_probe_round.py \
+            scripts/x910_helper_only_candidate.py \
+            scripts/x910_machprobe_boot_gates.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests \
+            -p 'test_x910_fairplay_mach_probe_round.py' -v
+          /usr/bin/python3 -m unittest discover -s scripts/tests \
+            -p 'test_x910_machprobe_boot_gates.py' -v
+          /usr/bin/python3 -m unittest discover -s scripts/tests \
+            -p 'test_x910_machlookup_source.py' -v
+      - name: Run exactly one owner-approved test with watchdog and use28 rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-fairplay-mach"
+          /usr/bin/python3 scripts/x910_fairplay_mach_probe_round.py \
+            --label "fpmach-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --out "$RUNNER_TEMP/x910-fairplay-mach"
+      - name: Upload sanitized results only
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-fairplay-machservice-status-only
+          path: ${{ runner.temp }}/x910-fairplay-mach/
+          if-no-files-found: warn
+          retention-days: 4
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: protected-fairplay-mach-round'
+    needs: [probe]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-fairplay-machservice-status-only
+          path: mach-report
+      - uses: actions/github-script@v7
+        env:
+          PROBE_RESULT: ${{ needs.probe.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## Original FairPlay MachServices — protected signed-out trial',
+              '- Job: '+process.env.PROBE_RESULT,
+              '- Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+
+                '/actions/runs/'+context.runId];
+            try {
+              const data=JSON.parse(fs.readFileSync('mach-report/report.json','utf8'));
+              lines.push('- Result: '+data.status);
+              lines.push('- Source original use28 approved: '+data.device_preflight?.ok);
+              lines.push('- Safe original/diagnostic candidate preflight: '+data.local_dryrun?.status);
+              lines.push('- FrontBoard AppStore accepted: '+data.appstore_open_accepted);
+              lines.push('- FrontBoard Music accepted: '+data.music_open_accepted);
+              for(const [phase,items] of Object.entries(data.phases||{})) {
+                for(const [name,info] of Object.entries(items)) {
+                  lines.push('- '+phase+'/'+name+': '+JSON.stringify(info));
+                }
+              }
+              lines.push('- TWRP recovered: '+data.recovered_to_twrp);
+              lines.push('- Exactly five approved use28 ESP hashes: '+data.approved_five_esp_hashes_restored);
+              lines.push('- Round exit: '+data.round_return_code);
+              lines.push('- No account credentials, DRM payloads or identity keys used/exported.');
+              if(!data.recovered_to_twrp || !data.approved_five_esp_hashes_restored)
+                lines.push('STOP: device recovery/hashes unverified; NO FURTHER ROUNDS until inspected.');
+            }catch(e){lines.push('- No validated report; check runner logs and verify TWRP BEFORE another round.');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
