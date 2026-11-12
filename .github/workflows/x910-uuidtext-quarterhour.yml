@@ -72,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           status=$(/usr/bin/python3 -c 'import json,os;from pathlib import Path;p=Path(os.environ["RUNNER_TEMP"])/"x910-quarterhour/report.json";print(json.loads(p.read_text()).get("status",""))')
-          if [[ "$status" == "DECODE_COMPLETE" ]]; then
+          if [[ "$status" == "DECODE_COMPLETE" || "$status" == "ALREADY_DECODED" ]]; then
             mkdir -p "$RUNNER_TEMP/x910-quarterhour/ams"
             /usr/bin/python3 -m py_compile scripts/x910_apple_oslog_triage.py
             /usr/bin/python3 scripts/x910_apple_oslog_triage.py --out "$RUNNER_TEMP/x910-quarterhour/ams"
