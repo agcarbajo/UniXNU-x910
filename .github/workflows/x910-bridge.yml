@@ -33,7 +33,7 @@ jobs:
       github.event.sender.id == 76574534 &&
       github.event.issue.user.id == 76574534 &&
       contains(fromJSON('["x910-safe: mac","x910-safe: camera","x910-safe: tablet"]'), github.event.issue.title)
-    runs-on: [self-hosted, macOS, x910-safe]
+    runs-on: [self-hosted, macOS, X64]
     timeout-minutes: 4
     concurrency:
       group: x910-safe-device
