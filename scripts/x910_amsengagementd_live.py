@@ -53,7 +53,7 @@ def discover_matching_entries(text, substring="amsengagement"):
 def remote_plist(host, remote_path, out_folder):
     """Bounded download of only known Apple launchd plists into Mac temp."""
     base_name = remote_path.rsplit("/", 1)[-1]
-    if not base_name.startswith("com.apple.") or not base_name.endswith(".plist"):
+    if remote_path not in PLISTS:
         return {"downloaded": False}
     local = out_folder / ("temp-" + str(PLISTS.index(remote_path)) + ".plist")
     try:
