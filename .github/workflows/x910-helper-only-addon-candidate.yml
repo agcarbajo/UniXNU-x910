@@ -1,0 +1,121 @@
+name: X910 - build helper-only use28 candidate on Mac
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: helper-addon-candidate-offline'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 28
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit-test strict one-component replacement gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_helper_only_candidate.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_helper_only_candidate.py' -v
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_machlookup_source.py' -v
+      - name: Compile, stage privately, and package with original signed trustcache recipe
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          P="$HOME/x910-build/27/x910-payload"
+          RUN="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          CAND="machprobe-$RUN"
+          STAGE="machstage-$RUN"
+          case "$RUN" in *[!0-9-]*|"") exit 64;; esac
+          [ ! -e "$P/$CAND" ] && [ ! -e "$P/$STAGE" ]
+          test "$(shasum -a 256 "$P/iris10a/kernel.macho.gpuaddon" | awk '{print $1}')" = \
+            "fb867b829e6cd6c2bb3255a82ded1c4950660286f5d3552007ae85453a5228f4"
+          test "$(shasum -a 256 "$P/iris10a/kernel.macho.trustcache" | awk '{print $1}')" = \
+            "707d5f3713fdd5c8ff63c2e522b056e95ba7d7706dd8d5a66438c8036f9d53f6"
+          test "$(shasum -a 256 "$P/apps53-user/bin/x910-helper" | awk '{print $1}')" = \
+            "6ad6de82dd6510eb96c78e7db036df794a58bba909623444b759edeeaea6baa3"
+          test -d "$P/apps3-stage"
+          free="$(df -k "$P" | awk 'NR==2 {print $4}')"
+          test "$free" -ge 10485760
+          VERIFIED=0
+          finish() {
+            rm -rf "$P/$STAGE"
+            if [ "$VERIFIED" -ne 1 ]; then rm -rf "$P/$CAND"; fi
+          }
+          trap finish EXIT
+          /bin/zsh tools/x910-helper/build.sh
+          /usr/bin/codesign -v --strict tools/x910-helper/x910-helper
+          /usr/bin/file tools/x910-helper/x910-helper | grep -q 'arm64e'
+          /usr/bin/ditto "$P/apps53-user" "$P/$STAGE"
+          test "$(shasum -a 256 "$P/$STAGE/bin/x910-helper" | awk '{print $1}')" = \
+            "6ad6de82dd6510eb96c78e7db036df794a58bba909623444b759edeeaea6baa3"
+          /bin/cp -p tools/x910-helper/x910-helper "$P/$STAGE/bin/x910-helper"
+          /usr/bin/codesign -v --strict "$P/$STAGE/bin/x910-helper"
+          test "$(shasum -a 256 "$P/$STAGE/bin/x910-helper" | awk '{print $1}')" = \
+            "$(shasum -a 256 tools/x910-helper/x910-helper | awk '{print $1}')"
+          /bin/zsh "$GITHUB_WORKSPACE/rounds/make-use-addon.sh" "$CAND" "$STAGE" apps3-stage
+          test -s "$P/$CAND/kernel.macho.gpuaddon"
+          test -s "$P/$CAND/kernel.macho.trustcache"
+          mkdir -p "$RUNNER_TEMP/x910-helper-candidate"
+          /usr/bin/python3 scripts/x910_helper_only_candidate.py \
+            --approved "$P/iris10a" --candidate "$P/$CAND" \
+            --signed-helper "$P/$STAGE/bin/x910-helper" \
+            --out "$RUNNER_TEMP/x910-helper-candidate"
+          VERIFIED=1
+          echo "VERIFIED: candidate retained privately on Mac as $CAND"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-helper-only-candidate-metadata
+          path: ${{ runner.temp }}/x910-helper-candidate/
+          retention-days: 3
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: helper-addon-candidate-offline'
+    needs: [candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-helper-only-candidate-metadata
+          path: result
+      - uses: actions/github-script@v7
+        env:
+          RESULT: ${{ needs.candidate.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## X910 helper-only use28 candidate (Mac only)',
+              'Job: '+process.env.RESULT,
+              'Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId];
+            try {
+              const r=JSON.parse(fs.readFileSync('result/report.json','utf8'));
+              lines.push('Status: '+r.status);
+              lines.push('Only helper addon entry changed: '+r.only_helper_entry_changed);
+              lines.push('Exact unchanged metadata: '+r.static_metadata_identical);
+              lines.push('Embedded helper signed SHA verified: '+r.helper_embedded_matches_signed_stage);
+              lines.push('Trustcache generated by approved recipe: '+r.trustcache_manifest_digest_matches);
+              lines.push('New trust hashes removed/added: '+JSON.stringify(r.trust_hash_replacements));
+              lines.push('Candidate addon SHA-256: '+r.repro_comparison?.candidate_addon_sha256);
+              lines.push('Candidate trustcache SHA-256: '+r.repro_comparison?.candidate_trust_sha256);
+              lines.push('Verified original untouched; no device boot, flashing, Apple Account or DRM changes');
+            } catch (e) {lines.push('No validated report. Check runner logs; no candidate installed.');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
