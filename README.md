@@ -17,22 +17,31 @@ and is used day to day; see [Hardware compatibility](#hardware-compatibility) fo
 |---|---:|---|
 | UEFI | ✅ | UFS, GOP, Power key and native menus; 512 MiB UFS ESP |
 | iPadOS boot | ✅ | Source-built XNU reaches the Home Screen on the development tablet |
-| CPU | 🟡 | Eight CPUs, Edge scheduler, X3 preference and frequency governor |
-| Storage | 🟡 | X910 ShengUfs fork, verified root and persistent Data |
+| CPU | ✅ | Eight CPUs, Edge scheduler, X3 preference and frequency governor |
+| Storage | ✅ | X910 ShengUfs fork, verified root and persistent Data |
 | Display | ✅ | 1848×2960 at 120 Hz, sRGB and backlight control |
-| GPU | 🟡 | Adreno 740 acceleration, Metal, OpenGL ES and Core Animation |
+| GPU | 🟡 | Adreno 740 acceleration, Metal and OpenGL ES; some Core Image glyphs render transparent |
 | Touchscreen | ✅ | Goodix GT9916 multitouch and system gestures |
 | Wi-Fi | ✅ | WCN7850, WPA2 and web access |
-| Speakers | 🟡 | Speaker output through the sheng audio plug-in |
-| Battery and charging | 🟡 | SM5714 telemetry, charging and status-bar level |
-| Rotation | 🟡 | Accelerometer through FastRPC, hexagonrpcd and SSC |
-| Video decoding | 🟡 | Experimental Iris H.264 decoder; Safari YouTube 1080p60 |
+| Speakers | ✅ | Speaker output through the sheng audio plug-in |
+| Battery telemetry | ✅ | SM5714 battery level in the status bar |
+| Charging | 🟡 | Charging works, but speed and power delivery need further testing |
+| Rotation | ✅ | Accelerometer through FastRPC, hexagonrpcd and SSC |
+| Video decoding | 🟡 | Iris H.264 decoding supports Safari YouTube 1080p60; 4K, HEVC, VP9 and AV1 are not yet supported |
 | Apple services | 🟡 | Software keychain and anisette work; App Store and Music are blocked by fairplayd |
+| Power and volume buttons | ✅ | Physical button controls work |
+| USB host | ❓ | Not yet validated on iPadOS |
+| USB-C DisplayPort | ❓ | External video not yet validated on iPadOS |
+| microSD | ❓ | Card access not yet validated on iPadOS |
+| Fingerprint reader | ❓ | Not yet validated on iPadOS |
+| Keyboard cover | ❓ | Not yet validated on iPadOS |
+| Microphones | ❓ | Not yet validated on iPadOS |
+| Suspend / resume | ❓ | Not yet validated on iPadOS |
+| Ambient light sensor | ❓ | Automatic brightness not yet validated on iPadOS |
 | Bluetooth | ❌ | Not yet working |
 | Cameras | ❌ | Not yet working |
 | S Pen | ❌ | Not yet working |
 | Passcode | ❌ | Not yet working |
-| 4K, HEVC, VP9 and AV1 video | ❌ | Not yet supported |
 | 16 GiB RAM window | ❌ | Not yet available |
 
 ✅ working on the physical tablet · 🟡 experimental or partially validated ·
