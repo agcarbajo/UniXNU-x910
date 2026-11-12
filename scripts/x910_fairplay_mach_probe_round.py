@@ -24,8 +24,8 @@ from x910_machprobe_boot_gates import (
     CAND_ADDON, CAND_TRUST, menu_is_test_safeguarded,
 )
 
-ROOT=base.HOME/"x910-work/ipados"
-MENU=ROOT/"config/x910-ufs-root-v187-ipados27-use27test.toml"
+ROOT=base.IPAD_ROOT
+MENU=base.HOME/"x910-work/ipados/config/x910-ufs-root-v187-ipados27-use27test.toml"
 KERNEL=base.P/"use28k/kernel.macho"
 ROUNDS=base.P/"rounds"
 ENDPOINTS=(
@@ -118,7 +118,12 @@ def main():
         report["local_dryrun"]=local_preflight()
         report["device_preflight"]=permitted_boot(adb)
         identity=safe_adt()
+        expected_round_tools=all((ROOT/"tools"/name).is_file() for name in (
+            "update_x910_esp_file.py","update_ufs_config.py",
+            "run_x910_timed_boot27.py"))
+        report["original_round_tools_present"]=expected_round_tools
         if (report["local_dryrun"].get("status")!="READY_OFFLINE_ONLY" or
+            not expected_round_tools or
             not report["device_preflight"].get("ok") or
             not serial or not identity or not menu_is_test_safeguarded(MENU)):
             report["status"]="ABORT_PREFLIGHT"
@@ -133,6 +138,7 @@ def main():
                     "PROBE_EXTRA":"--no-bars","SCAN":"0","SCRUB":"0",
                     "PHOTOS_TOTAL":"7","PHOTOS_EVERY":"30"})
         # Log remains Mac-private. Never publish it as an artifact.
+        start=time.monotonic()
         with local_round.open("xb") as out:
             proc=subprocess.Popen(
                 ["/bin/zsh",str(ROUNDS/"round.sh"),str(KERNEL),str(MENU),
