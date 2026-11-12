@@ -130,7 +130,8 @@ def analyze(path):
             if not isinstance(msg, str):
                 continue
             source = process_label(row)
-            relevant = source in PROCESS_NAMES or MARKER.search(msg) is not None
+            relevant = (source in PROCESS_NAMES - {"launchd"} or
+                        MARKER.search(msg) is not None)
             if not relevant:
                 continue
             summary["candidate_rows"] += 1
