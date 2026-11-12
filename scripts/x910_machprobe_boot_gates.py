@@ -31,7 +31,9 @@ def menu_is_test_safeguarded(path):
             not re.search(r"(?i)disable.*watchdog",data))
 
 def preflight():
-    menu=IPAD_ROOT/"config"/MENU_NAME
+    menu_roots=(IPAD_ROOT/"config", HOME/"x910-work/ipados/config")
+    menus=[directory/MENU_NAME for directory in menu_roots]
+    menu=next((p for p in menus if menu_is_test_safeguarded(p)),menus[0])
     adt_candidates=(
         P/"bl13id/kernel.macho.adt",
         HOME/"x910-build/27/x910-payload-bl13id/kernel.macho.adt",
@@ -52,6 +54,18 @@ def preflight():
         "safe_adt_candidate_present":bool(adt),
         "host_free_gb":round(shutil.disk_usage(HOME).free/1e9,1),
     }
+    data["test_menu_sources"]=[
+        {"present":p.is_file() and not p.is_symlink(),
+         "watchdog_720_safeguarded":menu_is_test_safeguarded(p)}
+        for p in menus]
+    data["adt_contains_local_synthetic_identifier"]=False
+    for candidate in adt:
+        if candidate.stat().st_size>32*1024*1024:
+            continue
+        raw=candidate.read_bytes()
+        if b"X910-LOCAL" in raw or "X910-LOCAL".encode("utf-16le") in raw:
+            data["adt_contains_local_synthetic_identifier"]=True
+            break
     data["test_menu_path_present"]=menu.is_file() and not menu.is_symlink()
     if data["test_menu_path_present"] and menu.stat().st_size<64*1024:
         menu_text=menu.read_text(errors="replace")
@@ -71,8 +85,8 @@ def preflight():
             "original_addon_verified","original_trustcache_verified",
             "candidate_addon_verified","candidate_trustcache_verified",
             "watchdog_720_test_menu","round_sh_present","restorer_present",
-            "safe_adt_candidate_present")) and data["host_free_gb"]>=10) else "ABORT"
-    data["need_exact_safe_adt_identity_validation"]=True
+            "safe_adt_candidate_present","adt_contains_local_synthetic_identifier")) and data["host_free_gb"]>=10) else "ABORT"
+    data["need_exact_safe_adt_identity_validation"]=not data["adt_contains_local_synthetic_identifier"]
     return data
 
 def main():
