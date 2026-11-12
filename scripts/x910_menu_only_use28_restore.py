@@ -34,6 +34,10 @@ APPROVED_CANDIDATES=(
 UPDATER=IPAD_ROOT/"tools/update_ufs_config.py"
 REMOTE_TMP="/tmp/x910-postmach-menu-backup.toml"
 
+class EarlyStop(Exception):
+    """Stop without a write while still producing a durable failure report."""
+
+
 
 def approved_menu():
     return next((v for v in APPROVED_CANDIDATES
@@ -146,31 +150,31 @@ def main():
     serial=None
     try:
         if not adb or not UPDATER.is_file() or UPDATER.is_symlink():
-            report["status"]="ABORT_REQUIRED_TOOLS_MISSING";return
+            report["status"]="ABORT_REQUIRED_TOOLS_MISSING";raise EarlyStop()
         device=recovery_details(adb)
         local=local_matches()
         menu=approved_menu()
         report["approved_menu_file_verified"]=bool(menu)
         if not menu or not TEST_MENU.is_file() or TEST_MENU.is_symlink():
-            report["status"]="ABORT_LOCAL_MENU_MISSING";return
+            report["status"]="ABORT_LOCAL_MENU_MISSING";raise EarlyStop()
         test_digest=sha(TEST_MENU)
         report["preflight"]=safe_recovery_gate(device,local,test_digest)
         if report["preflight"]["exact_use28_restored"]:
             report["status"]="VERIFIED_ALREADY_RESTORED"
             report["all_five_use28_verified"]=True
-            return
+            raise EarlyStop()
         if not report["preflight"]["menu_only_swap_safe"]:
-            report["status"]="ABORT_DEVICE_DIFFERENCE_OR_BATTERY";return
+            report["status"]="ABORT_DEVICE_DIFFERENCE_OR_BATTERY";raise EarlyStop()
         serial=adb_single_serial(adb)
         if not serial:
-            report["status"]="ABORT_SINGLE_TWRP_NOT_FOUND";return
+            report["status"]="ABORT_SINGLE_TWRP_NOT_FOUND";raise EarlyStop()
         actual=device["esp_hashes"][MAP["menu"]]
         report["private_menu_backup_verified"]=private_backup(
             adb,serial,actual,arg.label)
         # Validate no one changed ESP after the read-only backup.
         fresh=recovery_details(adb)
         if not safe_recovery_gate(fresh,local_matches(),test_digest)["menu_only_swap_safe"]:
-            report["status"]="ABORT_ESP_CHANGED_AFTER_BACKUP";return
+            report["status"]="ABORT_ESP_CHANGED_AFTER_BACKUP";raise EarlyStop()
         report["menu_write_attempted"]=True
         report["updater_exit_zero"]=restore_menu(adb,serial,menu,actual)
         after=recovery_details(adb)
@@ -179,6 +183,8 @@ def main():
         report["status"]=(
             "VERIFIED_USE28_RECOVERED" if report["all_five_use28_verified"] else
             "STOP_RESTORE_NOT_VERIFIED")
+    except EarlyStop:
+        pass
     except Exception as e:
         report["status"]="STOP_"+type(e).__name__
     finally:
