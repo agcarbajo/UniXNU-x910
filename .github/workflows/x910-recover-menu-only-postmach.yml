@@ -79,6 +79,8 @@ jobs:
               lines.push('- Original approved use28 menu verified: '+d.approved_menu_file_verified);
               lines.push('- Private backup on Mac SHA-verified: '+d.private_menu_backup_verified);
               lines.push('- Menu-only write attempted: '+d.menu_write_attempted);
+              lines.push('- Stale known read-only mount release: '+JSON.stringify(d.stale_ro_mount_release||{}));
+              lines.push('- Final RO mount cleanup: '+JSON.stringify(d.stale_ro_mount_cleanup_after||{}));
               lines.push('- Direct writer RAM stage: '+d.writer_result?.ram_push_ok);
               lines.push('- Direct writer progress: '+JSON.stringify(d.writer_result?.writer_markers||[]));
               lines.push('- Direct writer exit zero: '+d.writer_result?.writer_exit_zero);
