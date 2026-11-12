@@ -51,6 +51,7 @@ jobs:
           set -euo pipefail
           /usr/bin/python3 -m py_compile scripts/x910_oslog_uuidtext_offline.py
           /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_uuidtext_pipeline.py' -v
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_oslog_stringdeps.py' -v
       - name: Continue idempotent UUIDText reconstruction
         shell: bash
         run: |
