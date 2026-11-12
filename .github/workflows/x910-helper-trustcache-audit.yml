@@ -75,7 +75,10 @@ jobs:
               lines.push('Status: '+r.status);
               lines.push('Original helper hash verified: '+r.original_sha_verified);
               lines.push('Original trustcache hash verified: '+r.trustcache_sha_verified);
-              lines.push('Trustcache layout: '+r.trustcache_format+', entries='+r.entries_count);
+              lines.push('Trustcache layout: '+r.trustcache_format+', version='+r.version+
+                ', entries='+r.entries_count+', file bytes='+r.file_bytes);
+              lines.push('Predicted flat sizes (20/22/24 byte entries): '+
+                [r.expected_bytes_20,r.expected_bytes_22,r.expected_bytes_24].join('/'));
               lines.push('Original helper CDHash occurrences: '+r.original_cdhash_entries);
               lines.push('New helper CDHash occurrences: '+r.candidate_cdhash_entries);
               lines.push('Entries sorted: '+r.sorted_by_cdhash);
