@@ -28,7 +28,7 @@ and is used day to day; see [Hardware compatibility](#hardware-compatibility) fo
 | Charging | 🟡 | Charging works, but speed and power delivery need further testing |
 | Rotation | ✅ | Accelerometer through FastRPC, hexagonrpcd and SSC |
 | Video decoding | 🟡 | Iris H.264 decoding supports Safari YouTube 1080p60; 4K, HEVC, VP9 and AV1 are not yet supported |
-| Apple services | 🟡 | Software keychain and anisette work; App Store and Music are blocked by fairplayd |
+| Apple services | 🟡 | Software keychain and anisette work; native App Store and Music catalogs remain blocked |
 | Power and volume buttons | ✅ | Physical button controls work |
 | USB host | ❌ | Not yet validated on iPadOS |
 | USB-C DisplayPort | ❌ | External video not yet validated on iPadOS |

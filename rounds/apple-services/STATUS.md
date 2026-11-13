@@ -1,5 +1,26 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Local hardware result — IOKit succeeds before clean FairPlay exit (2026-11-13)
+
+See [PID-correlated IOKit hardware observation](../../docs/notes/x910-fairplay-iokit-observed-20261113.md).
+The actual local XNU sources were found under UniXNU `out`; the auditor's prior
+`out` exclusion caused its false negative. A minimal own-port observer was
+compiled, linked, prelinked, tested offline and booted once with X910-LOCAL.
+The initial unsaturated snapshot records **six successful original-daemon opens
+and eighteen successful user-client method returns** (selectors 22, 23, 21 per
+process). A later retained prefix contains a seventh complete sequence; **one
+PID is directly matched to that successful sequence and a kernel exit status
+0**. The helper control instead returns IOKit `0xe00002c2` inside newUserClient.
+No argument/result payloads were recorded; successful IOReturn does not validate
+payload semantics, licensing, XPC readiness or catalogs. Later snapshots filled
+the bounded buffer, so missing-call conclusions are invalid.
+
+Original Music and App Store catalogs remain blank. No credentials entered.
+The round returned to TWRP; use28 was restored and all five ESP hashes were
+independently verified, temporary mounts cleared, and TWRP visually confirmed.
+Continue with post-IOKit initialization and independent AMSBag completion,
+without assuming an IOKit open failure or a single catalog cause.
+
 ## Latest offline results — FairPlay process initialization (2026-11-13)
 
 - [Run #43342713811](https://github.com/agcarbajo/UniXNU-x910/actions/runs/43342713811) analyzed **672,798** original decoded OSLog events. The **39 spawn**, **41 inactive**, and **4 XPC** events bearing the `fairplayd.A2` name (84 total) carry one identical PID in the metadata and *no spawn PID in the decoded message*. All 84 have no decoded process name. Consequently the existing correlation remains **launchd-label-only, not a FairPlay daemon PID-specific lifetime reconstruction**. No private PID values were exported.

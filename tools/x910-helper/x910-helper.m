@@ -299,6 +299,7 @@ static void touchLog(unsigned seconds, NSString *path) {
 #include <sys/time.h>
 #include <time.h>
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
+static void iokitObserverRead(void);
 static void sysctlInt(NSString *name, NSString *value);   // below main's helpers: vm.freeze_enabled off at start, `sysctl`
 
 // log1: live unified-log lines through libsystem_trace's private activity stream (the SPI lldb's DarwinLog uses: ActivityStreamSPI.h),
@@ -3233,6 +3234,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"citest"] && w.count > 2) { ciTest(w[1], w[2]);
         } else if ([cmd isEqualToString:@"icontest"] && w.count > 1) { iconTest(w[1]);
         } else if ([cmd isEqualToString:@"envof"] && w.count > 1) { envOf(w[1]);
+        } else if ([cmd isEqualToString:@"iokitdiag"] && w.count == 1) { iokitObserverRead();
         } else if ([cmd isEqualToString:@"sysctl"] && w.count > 1) { sysctlInt(w[1], w.count > 2 ? w[2] : nil);
         } else if ([cmd isEqualToString:@"regapps"]) { registerOwnerApps();
         } else if ([cmd isEqualToString:@"syncapps"]) { syncOwnerApps(w.count > 1); report(@"syncapps done");
@@ -3381,6 +3383,25 @@ static bool startRemote(void) {
 // X910 2026-11-09: the memorystatus freezer (vm.freeze_enabled) froze AppStore at 209 s (perf22) and 216 s (perf24), and the system
 // froze 1-2 s after each: apps stayed "pending", the render server got no more work, the network went later. It writes frozen apps to
 // swap on the Data volume. Off at every start, as root, before any app goes to the background; `sysctl NAME [VALUE]` reads or sets one.
+// Reads only the own-port diagnostic node. No arbitrary sysctl names or writes.
+static void iokitObserverRead(void) {
+    const size_t cap = 128 * 1024;
+    char *buf = calloc(cap, 1);
+    if (!buf) { report(@"iokitdiag allocation failed"); return; }
+    size_t length = cap;
+    int rc = sysctlbyname("kern.x910_iokit_observer", buf, &length, NULL, 0);
+    if (rc || length == 0 || length > cap || buf[length - 1] != 0) {
+        report(@"iokitdiag unavailable rc=%d errno=%d", rc, rc ? errno : 0);
+    } else {
+        NSString *text = [[NSString alloc] initWithBytes:buf length:length-1 encoding:NSUTF8StringEncoding];
+        if (!text) { report(@"iokitdiag invalid response"); }
+        else for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            if (line.length) { report(@"iokitdiag %@", line); }
+        }
+    }
+    free(buf);
+}
+
 static void sysctlInt(NSString *name, NSString *value) {
     int old = -1; size_t len = sizeof old;
     const int got = sysctlbyname(name.UTF8String, &old, &len, NULL, 0);

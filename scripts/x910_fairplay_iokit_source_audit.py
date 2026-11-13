@@ -29,6 +29,16 @@ MAX_DIRS = 9000
 MAX_SECONDS = 22
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_HITS = 8
+# Probe the actual UniXNU feed/prepared-tree layouts BEFORE the fallback walk.
+# out/build remain excluded from the broad walk: traversing GPU and SDK trees
+# is both expensive and irrelevant. These globs have fixed depth.
+SOURCE_LAYOUTS = (
+    "UniXNU*/out/feeds/xnu-*/iokit/Kernel",
+    "UniXNU*/out/*/*/*/tree/.cache/xnu-work/iokit/Kernel",
+    "out/feeds/xnu-*/iokit/Kernel",
+    "out/*/*/*/tree/.cache/xnu-work/iokit/Kernel",
+    "iokit/Kernel",
+)
 PATTERNS = {
     "open_extended_entry": r"\bis_io_service_open_extended\s*\(",
     "open_legacy_entry": r"\bis_io_service_open\s*\(",
@@ -74,6 +84,27 @@ def scan_root(root):
     if not result["root_present"]:
         return result
     started = time.monotonic()
+    seen = set()
+    for layout in SOURCE_LAYOUTS:
+        for folder in sorted(root.glob(layout)):
+            if time.monotonic() - started > MAX_SECONDS:
+                result["hit_time_limit"] = True
+                return result
+            # Reject symlink ancestors as well as symlink source files.
+            relative = folder.relative_to(root)
+            if any((root / Path(*relative.parts[:i])).is_symlink()
+                   for i in range(1, len(relative.parts) + 1)):
+                continue
+            for name in sorted(TARGETS):
+                path = folder / name
+                entry = inspect(path)
+                if entry is not None and path not in seen:
+                    seen.add(path)
+                    result["source_candidates"].append(entry)
+                    if len(seen) >= MAX_HITS:
+                        return result
+    if seen:
+        return result
     for folder, dirs, files in os.walk(root, followlinks=False):
         if time.monotonic() - started > MAX_SECONDS:
             result["hit_time_limit"] = True
@@ -88,7 +119,8 @@ def scan_root(root):
             continue
         for name in sorted(TARGETS.intersection(files)):
             entry = inspect(Path(folder) / name)
-            if entry is not None:
+            if entry is not None and Path(folder) / name not in seen:
+                seen.add(Path(folder) / name)
                 result["source_candidates"].append(entry)
                 if len(result["source_candidates"]) >= MAX_HITS:
                     return result
