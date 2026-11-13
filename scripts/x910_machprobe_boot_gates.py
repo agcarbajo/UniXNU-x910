@@ -10,6 +10,7 @@ from pathlib import Path
 import json
 import re
 import shutil
+import tomllib
 from x910_services_live import P, IPAD_ROOT, HOME, EXPECTED, local_matches, sha
 
 CANDIDATE=P/"machprobe-43317481234-1"
@@ -22,11 +23,24 @@ MENU_NAME="x910-ufs-root-v187-ipados27-use27test.toml"
 def input_ok(path, digest):
     return path.is_file() and not path.is_symlink() and sha(path)==digest
 
+def loader_arguments_fit(text):
+    """Match DarwinBoot's CHAR8 CommandLine[1024], before any ESP writes."""
+    try:
+        entries=tomllib.loads(text).get('entry',[])
+        if not entries:return False
+        for entry in entries:
+            args=entry.get('args','')
+            if not isinstance(args,str) or '\0' in args:return False
+            if len(args.encode('ascii'))>1023:return False
+        return True
+    except (ValueError,TypeError,UnicodeEncodeError):
+        return False
+
 def menu_is_test_safeguarded(path):
     if not path.is_file() or path.is_symlink() or not 0<path.stat().st_size<64*1024:
         return False
     data=path.read_text(errors="replace")
-    return ("x910-wdt-ping=720" in data and
+    return (loader_arguments_fit(data) and "x910-wdt-ping=720" in data and
             "ipados27-test" in data and
             not re.search(r"\bx910-wdt-ping=(?:0|14400)\b|\bx910-wdt-disable=1\b",data))
 
