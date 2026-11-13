@@ -1,5 +1,29 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Follow-up hardware — explicit exit immediately after selector 21 (2026-11-13)
+
+See the [post-IOKit and AMS follow-up](../../docs/notes/x910-fairplay-iokit-observed-20261113.md).
+Three additional sequential signed-out rounds used an expanded metadata-only
+buffer and copied syscall/Mach/exit units. In the first two selected daemon PIDs
+of each boot, successful selector 21 is followed by the carrying mach_msg2 trap
+returning 0, then SYS_exit and exit1(0), on the same thread. No intervening
+observed BSD/normal-Mach error explains the exit. The internal userspace decision
+or driver reply/blocking contract remains unresolved. Reported output sizes
+stay 4/4/552 bytes for selectors 22/23/21; no response contents were read.
+
+The public bag GET first returned -1009 then 200. The last round waited for
+HTTP 200 **before opening the apps**, and confirmed 200 again afterwards.
+Music still showed Cargando…; no catalog success was established. The bounded
+public OSLog collector closed with quality counters but did not reconstruct an
+AMSBag request lifecycle. Generic XPC/FairPlay mentions are not failure or
+causality proof. The exact AMSBag blocker is still unknown.
+
+All three rounds independently restored use28 and verified all five hashes;
+final TWRP was visually confirmed with no temporary mounts. 22 focused host
+tests pass, copied ARM64e units/helper build, prelink baseline contract and loader
+validation pass. No credentials or protected playback were used; no Apple binary patches or
+weaker authorization/verification were introduced.
+
 ## Local hardware result — IOKit succeeds before clean FairPlay exit (2026-11-13)
 
 See [PID-correlated IOKit hardware observation](../../docs/notes/x910-fairplay-iokit-observed-20261113.md).

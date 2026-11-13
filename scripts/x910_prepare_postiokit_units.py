@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Compile COPIES of three kernel boundary units. No arguments/payloads traced."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+from x910_prepare_iokit_observer import one
+
+DECL = '\nextern void x910_post_event(unsigned int, unsigned int, unsigned int, unsigned int);\n'
+
+def instrument(name, text):
+    # Each call observes already-computed metadata, never changes it.
+    if name == 'systemcalls.c':
+        text = one(text, '\nvoid\nunix_syscall(', DECL+'\nvoid\nunix_syscall(')
+        text = one(text, '\tAUDIT_SYSCALL_ENTER(code, proc, uthread);', '\tx910_post_event(3, 0, code, 0);\n\tAUDIT_SYSCALL_ENTER(code, proc, uthread);')
+        text = one(text, '\tarm_prepare_syscall_return(callp, state, uthread, error);', '\tx910_post_event(3, 9, code, (unsigned int)error);\n\tarm_prepare_syscall_return(callp, state, uthread, error);')
+        text = one(text, '\tarm_prepare_syscall_return(callp, regs, uthread, error);', '\tx910_post_event(3, 9, code, (unsigned int)error);\n\tarm_prepare_syscall_return(callp, regs, uthread, error);')
+    elif name == 'bsd_arm64.c':
+        text = one(text, '\nvoid\nmach_syscall(', DECL+'\nvoid\nmach_syscall(')
+        text = one(text, '\tretval = mach_call(&args);', '\tx910_post_event(4, 0, call_number, 0);\n\tretval = mach_call(&args);')
+        text = one(text, 'skip_machcall:\n', 'skip_machcall:\n\tx910_post_event(mach_trap_table[call_number].mach_trap_returns_port ? 7 : 4, 9,\n\t    call_number, mach_trap_table[call_number].mach_trap_returns_port ? (retval != 0) : (unsigned int)retval);\n')
+    elif name == 'kern_exit.c':
+        text = one(text, '\nint\nexit1(proc_t p, int rv, int *retval)\n{', DECL+'\nint\nexit1(proc_t p, int rv, int *retval)\n{\n\tx910_post_event(5, 9, 1, (unsigned int)rv);')
+    else:
+        raise ValueError('unsupported unit')
+    return text
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument('--source-root', type=Path, required=True)
+    p.add_argument('--objects', type=Path, required=True)
+    p.add_argument('--out', type=Path, required=True)
+    a=p.parse_args()
+    a.out.mkdir(parents=True,exist_ok=False)
+    report={}
+    units={'systemcalls.c':('bsd/dev/arm/systemcalls.c','bsd/DEVELOPMENT/systemcalls.o.json'),
+           'bsd_arm64.c':('osfmk/arm64/bsd_arm64.c','osfmk/DEVELOPMENT/bsd_arm64.o.json'),
+           'kern_exit.c':('bsd/kern/kern_exit.c','bsd/DEVELOPMENT/kern_exit.o.json')}
+    for name,(source,db) in units.items():
+        src=a.source_root/source
+        before=src.read_bytes()
+        (a.out/(name+'.before')).write_bytes(before)
+        candidate=a.out.resolve()/name
+        candidate.write_text(instrument(name,before.decode()))
+        config=json.JSONDecoder().raw_decode((a.objects/db).read_text())[0]
+        assert Path(config['file']).resolve()==src.resolve()
+        argv=[str(candidate) if x==config['file'] else x for x in config['arguments']]
+        argv[argv.index('-o')+1]=str(a.out.resolve()/(name+'.o'))
+        argv+=['-iquote',str(src.parent)]
+        (a.out/(name+'.command.json')).write_text(json.dumps(argv,indent=2))
+        with (a.out/(name+'.log')).open('w') as log:
+            rc=subprocess.run(argv,cwd=config['directory'],stdout=log,stderr=subprocess.STDOUT).returncode
+        assert before==src.read_bytes()
+        report[name]={'compile_rc':rc,'input_sha256':hashlib.sha256(before).hexdigest(),'input_unchanged':True}
+        if rc:
+            (a.out/'report.json').write_text(json.dumps(report,indent=2));raise SystemExit(name+' compile failed')
+    (a.out/'report.json').write_text(json.dumps(report,indent=2))
+    print('three copied boundary units compiled; source unchanged')
+
+if __name__=='__main__':main()

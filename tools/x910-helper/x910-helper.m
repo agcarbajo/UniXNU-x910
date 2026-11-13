@@ -1,3 +1,4 @@
+#include "amsdiag_state.h"
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // x910-helper: an unattended test driver for iPadOS 27 on the X910, run by launchd (org.unixnu.x910.helper, user mobile) from the
 // owner addon (/usr/libexec through the wifi-bin union). It reads /private/var/ngpu/etc/x910/helper.txt, one command per line:
@@ -407,20 +408,58 @@ static NSString *processNameForPID(pid_t pid, NSMutableDictionary<NSNumber *, NS
     }
 }
 
-static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most, bool background) {
+// Fixed signed-out test apps only. Preserve data and leave every daemon alone.
+static void amsDiagFreshApps(void) {
+    int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL }; size_t size = 0;
+    if (sysctl(mib,3,NULL,&size,NULL,0)) { report(@"amsdiag apps query failed"); return; }
+    size += 32 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *procs = malloc(size);
+    if (!procs || sysctl(mib,3,procs,&size,NULL,0)) { free(procs); report(@"amsdiag apps query failed"); return; }
+    unsigned stopped = 0, errors = 0;
+    for (size_t i = 0; i < size/sizeof(*procs); ++i) {
+        const char *name = procs[i].kp_proc.p_comm;
+        if (strcmp(name,"Music") && strcmp(name,"AppStore")) continue;
+        if (kill(procs[i].kp_proc.p_pid,SIGTERM) == 0) ++stopped; else ++errors;
+    }
+    free(procs);
+    report(@"amsdiag fixed apps stopped=%u errors=%u",stopped,errors);
+}
+
+static NSMutableArray<NSString *> *gAmsDiagRecords;
+static int gAmsDiagActive;
+static void (^gAmsDiagFinish)(void);
+static void amsDiagStore(NSMutableArray<NSString *> *records, NSString *line) {
+    @synchronized(records) { if (records.count < 514) [records addObject:line]; }
+}
+static void amsDiagGet(void) {
+    NSMutableArray<NSString *> *records = gAmsDiagRecords;
+    if (!records) { report(@"amsdiag no capture"); return; }
+    NSArray<NSString *> *snapshot;
+    @synchronized(records) { snapshot = [records copy]; }
+    report(@"amsdiag snapshot active=%d lines=%lu", __atomic_load_n(&gAmsDiagActive,__ATOMIC_ACQUIRE), (unsigned long)snapshot.count);
+    for (NSString *line in snapshot) report(@"%@",line);
+}
+
+static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most, bool background, bool metadataOnly) {
+    __block int metadataClosed = 0;
+    NSMutableArray<NSString *> *metadataRecords = metadataOnly ? [NSMutableArray array] : nil;
+    if (metadataOnly) { gAmsDiagRecords = metadataRecords; amsDiagStore(metadataRecords,@"amsdiag started"); }
     dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);   // the SPI lives there on 27
     XStream (*forPid)(pid_t, uint32_t, XStreamBlock) = (XStream (*)(pid_t, uint32_t, XStreamBlock))dlsym(RTLD_DEFAULT, "os_activity_stream_for_pid");
     void (*resume)(XStream) = (void (*)(XStream))dlsym(RTLD_DEFAULT, "os_activity_stream_resume");
     void (*cancel)(XStream) = (void (*)(XStream))dlsym(RTLD_DEFAULT, "os_activity_stream_cancel");
     char *(*format)(void *) = (char *(*)(void *))dlsym(RTLD_DEFAULT, "os_log_copy_formatted_message");
-    if (!forPid || !resume || !cancel || !format) { report(@"oslog: symbols missing %p %p %p %p", forPid, resume, cancel, format); return false; }
+    if (!forPid || !resume || !cancel || !format) { report(@"oslog: symbols missing"); return false; }
     NSArray<NSString *> *want = [names componentsSeparatedByString:@","];
     NSMutableDictionary<NSNumber *, NSString *> *nameCache = [NSMutableDictionary dictionary];
     NSMutableSet<NSNumber *> *sampledUnknownPIDs = [NSMutableSet set];
     __block uint64_t lines = 0, seen = 0, pathValid = 0, procNameFallback = 0, pidUnresolved = 0;
     __block uint64_t filtered = 0, invalidEntry = 0, invalidOffset = 0, invalidHeader = 0;
     __block uint64_t invalidTimestamp = 0, decodeError = 0, unknownSampled = 0, unknownSuppressed = 0, nameMismatch = 0;
+    NSMutableDictionary<NSString *, NSNumber *> *amsTasks = [NSMutableDictionary dictionary];
+    NSRegularExpression *amsTaskRE = metadataOnly ? [NSRegularExpression regularExpressionWithPattern:@"AMSBagNetworkTask\\s*\\[([A-Fa-f0-9]{6,16})\\]" options:0 error:nil] : nil;
     XStream stream = forPid(-1, flags, ^bool(void *entry, int error) {
+        if (metadataOnly && __atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) return true;
         if (error || !entry) return true;
         uint32_t type = 0; int32_t pid = 0;
         if (!copyTaskBytes(entry, &type, sizeof type) ||
@@ -430,11 +469,12 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
         if (type != 0x400 && type != 0x480) return true;
         __sync_fetch_and_add(&seen, 1);
         NSString *processName = processNameForPID(pid, nameCache);
+        if (metadataOnly && !processName.length) __sync_fetch_and_add(&pidUnresolved,1);
         bool wanted = false;
         if (processName.length) {
             for (NSString *n in want) if (n.length && [processName containsString:n]) { wanted = true; break; }
             if (!wanted) { __sync_fetch_and_add(&filtered, 1); return true; }
-        } else {
+        } else if (!metadataOnly) {
             NSNumber *unknownKey = @(pid); bool keepSample = false;
             @synchronized (sampledUnknownPIDs) {
                 if (![sampledUnknownPIDs containsObject:unknownKey] && sampledUnknownPIDs.count < 32) {
@@ -466,7 +506,7 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
                                   (vm_address_t)pathCopy, &got) != KERN_SUCCESS || pathCopy[0] != '/') continue;
             path = candidate; pathAt = kPathOffsets[k]; messageAt = pathAt + 24;
         }
-        if (seen <= 2) report(@"oslog entry type %x pid %d path@%zu %p", type, pid, pathAt, path);
+        if (!metadataOnly && seen <= 2) report(@"oslog entry type %x pid %d path@%zu %p", type, pid, pathAt, path);
         NSString *pathName = path ? [@(pathCopy) lastPathComponent] : nil;
         NSString *image = processName.length ? processName : pathName;
         if (path) __sync_fetch_and_add(&pathValid, 1);
@@ -516,6 +556,13 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
         }
         NSString *subsystem = stringFromTaskPointer(messagePrefix.subsystem) ?: @"-";
         NSString *category = stringFromTaskPointer(messagePrefix.category) ?: @"-";
+        if (metadataOnly && !processName.length) {
+            NSString *lower = subsystem.lowercaseString;
+            if (![lower containsString:@"applemediaservices"] && ![lower containsString:@"storeservices"] &&
+                ![lower containsString:@"fairplay"]) {
+                __sync_fetch_and_add(&filtered, 1); return true;
+            }
+        }
         if (__sync_fetch_and_add(&lines, 0) >= (uint64_t)most) return true;
         X910OSLogMessagePrefix publicMessage = messagePrefix;
         publicMessage.private_data = NULL;
@@ -527,6 +574,29 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
                 [[NSString alloc] initWithBytes:message length:messageLength encoding:NSUTF8StringEncoding] : nil;
             free(message);
             if (!text.length) { __sync_fetch_and_add(&decodeError, 1); return true; }
+            if (metadataOnly) {
+                unsigned state = x910_ams_state(text.UTF8String);
+                if (!state) return true;
+                // Never emit decoded text, category, subsystem, PID, task hex or pointers.
+                unsigned ordinal = 0;
+                NSTextCheckingResult *match = [amsTaskRE firstMatchInString:text options:0 range:NSMakeRange(0,text.length)];
+                if (match.numberOfRanges == 2) {
+                    NSString *key = [NSString stringWithFormat:@"%d:%@",pid,[text substringWithRange:[match rangeAtIndex:1]]];
+                    @synchronized(amsTasks) {
+                        NSNumber *known = amsTasks[key];
+                        if (!known && amsTasks.count < 128) { known = @(amsTasks.count + 1); amsTasks[key] = known; }
+                        ordinal = known.unsignedIntValue;
+                    }
+                }
+                @synchronized(metadataRecords) {
+                    if (!__atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) {
+                        amsDiagStore(metadataRecords,[NSString stringWithFormat:@"amsdiag event=%lld.%06lld state=%u task=%u", (long long)eventSeconds,
+                            (long long)eventMicroseconds, state, ordinal]);
+                        __sync_fetch_and_add(&lines,1);
+                    }
+                }
+                return true;
+            }
             if (text.length > 300) text = [text substringToIndex:300];
             report(@"log event=%lld.%06lld process=%@[%d] type=0x%x source=%@ subsystem=%@ category=%@: %@",
                    (long long)eventSeconds, (long long)eventMicroseconds, image, pid, type,
@@ -539,17 +609,29 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
     if (!stream) { report(@"oslog: no stream (flags %x)", flags); return false; }
     resume(stream);
     if (background) {   // oslogbg: the script goes on; the stream ends by itself after <s> seconds
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
-            cancel(stream);
-            report(@"oslogbg %u s %@ flags %x: events %llu lines %llu imagepath %llu proc_name %llu unresolved_pid %llu unknown_sampled %llu unknown_suppressed %llu name_mismatch %llu filtered %llu bad_entry %llu bad_offset %llu bad_header %llu bad_timestamp %llu decode_error %llu",
+        void (^finishCapture)(void) = ^{
+            if (metadataOnly) {
+                @synchronized(metadataRecords) {
+                    if (!__sync_bool_compare_and_swap(&metadataClosed,0,1)) return;
+                }
+            } else cancel(stream);
+            NSString *summary = [NSString stringWithFormat:@"oslogbg %u s %@ flags %x: events %llu lines %llu imagepath %llu proc_name %llu unresolved_pid %llu unknown_sampled %llu unknown_suppressed %llu name_mismatch %llu filtered %llu bad_entry %llu bad_offset %llu bad_header %llu bad_timestamp %llu decode_error %llu",
                    seconds, names, flags, (unsigned long long)seen, (unsigned long long)lines,
                    (unsigned long long)pathValid, (unsigned long long)procNameFallback,
                    (unsigned long long)pidUnresolved, (unsigned long long)unknownSampled,
                    (unsigned long long)unknownSuppressed, (unsigned long long)nameMismatch, (unsigned long long)filtered,
                    (unsigned long long)invalidEntry, (unsigned long long)invalidOffset,
                    (unsigned long long)invalidHeader, (unsigned long long)invalidTimestamp,
-                   (unsigned long long)decodeError);
-        });
+                   (unsigned long long)decodeError];
+            if (metadataOnly) {
+                amsDiagStore(metadataRecords,summary);
+                __atomic_store_n(&gAmsDiagActive,0,__ATOMIC_RELEASE);
+                // Cancellation may block on this port. Freeze and publish first.
+                dispatch_async(dispatch_get_global_queue(0,0), ^{ cancel(stream); });
+            } else report(@"%@",summary);
+        };
+        if (metadataOnly) gAmsDiagFinish = finishCapture;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), finishCapture);
         return true;
     }
     sleep(seconds);
@@ -608,7 +690,7 @@ static int oslogOnceMain(int argc, char **argv) {
         return 2;
     }
     report(@"oslog-once start duration=%u processes=%@ max=%u flags=0x180", duration, names, maxLines);
-    if (!oslogFor(duration, names, 0x180, (int)maxLines, false)) return 1;
+    if (!oslogFor(duration, names, 0x180, (int)maxLines, false, false)) return 1;
     report(@"oslog-once complete");
     return 0;
 }
@@ -3118,11 +3200,27 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
         } else if ([cmd isEqualToString:@"alive"] && w.count > 1) { alive(w[1]);
         } else if ([cmd isEqualToString:@"unlock"]) { unlockDevice();
+        } else if ([cmd isEqualToString:@"amsdiag-fresh-apps"] && w.count == 1) { amsDiagFreshApps();
+        } else if ([cmd isEqualToString:@"amsdiag"] && w.count == 2) {
+            unsigned seconds = (unsigned)[w[1] intValue];
+            if (seconds < 10 || seconds > 120) { report(@"amsdiag invalid duration"); }
+            else if (!__sync_bool_compare_and_swap(&gAmsDiagActive,0,1)) { report(@"amsdiag capture already active"); }
+            else {
+                report(@"amsdiag start duration=%u",seconds);
+                if (!oslogFor(seconds, @"Music,AppStore,amsaccountsd,appstored,itunesstored,fairplayd.A2", 0x180, 512, true, true)) {
+                    amsDiagStore(gAmsDiagRecords,@"amsdiag stream unavailable");
+                    __atomic_store_n(&gAmsDiagActive,0,__ATOMIC_RELEASE);
+                }
+            }
+        } else if ([cmd isEqualToString:@"amsdiag-stop"] && w.count == 1) {
+            if (gAmsDiagFinish) gAmsDiagFinish();
+            amsDiagGet();
+        } else if ([cmd isEqualToString:@"amsdiag-get"] && w.count == 1) { amsDiagGet();
         } else if (([cmd isEqualToString:@"oslog"] || [cmd isEqualToString:@"oslogbg"]) && w.count > 2) {
             unsigned flags = 0x100; int most = 300;
             if (w.count > 3) flags = (unsigned)strtoul(w[3].UTF8String, NULL, 16);
             if (w.count > 4) most = [w[4] intValue];
-            oslogFor((unsigned)[w[1] intValue], w[2], flags, most, [cmd isEqualToString:@"oslogbg"]);
+            oslogFor((unsigned)[w[1] intValue], w[2], flags, most, [cmd isEqualToString:@"oslogbg"], false);
         } else if ([cmd isEqualToString:@"orient"] && w.count > 1) {
             // rot1: backboardd's automation SPI (entitlement com.apple.backboardd.setDeviceOrientation): device orientation 1 portrait,
             // 3 landscapeLeft (home on the right), 4 landscapeRight. With CA_MAIN_DISPLAY_ORIENTATION=1 on backboardd the display is
@@ -3385,7 +3483,7 @@ static bool startRemote(void) {
 // swap on the Data volume. Off at every start, as root, before any app goes to the background; `sysctl NAME [VALUE]` reads or sets one.
 // Reads only the own-port diagnostic node. No arbitrary sysctl names or writes.
 static void iokitObserverRead(void) {
-    const size_t cap = 128 * 1024;
+    const size_t cap = 512 * 1024;
     char *buf = calloc(cap, 1);
     if (!buf) { report(@"iokitdiag allocation failed"); return; }
     size_t length = cap;

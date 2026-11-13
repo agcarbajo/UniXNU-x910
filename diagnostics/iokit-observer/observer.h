@@ -4,9 +4,11 @@
  */
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
+#include <kern/thread.h>
+#define X910_IO_CAPACITY 2048
 
 struct X910IOEvent {
-    uint64_t time;
+    uint64_t time, tid;
     uint32_t pid, operation, phase, argument, transport, result, valid;
     uint32_t ready;
 };
@@ -21,7 +23,7 @@ x910_io_record(uint32_t pid, uint32_t operation, uint32_t phase,
 {
     X910IOEvent *events = __atomic_load_n(&x910_io_events, __ATOMIC_ACQUIRE);
     if (!events) {
-        auto *fresh = (X910IOEvent *)IOMallocZero(128 * sizeof(X910IOEvent));
+        auto *fresh = (X910IOEvent *)IOMallocZero(X910_IO_CAPACITY * sizeof(X910IOEvent));
         if (!fresh) {
             __atomic_store_n(&x910_io_allocation_failed, 1, __ATOMIC_RELAXED);
             return;
@@ -29,20 +31,21 @@ x910_io_record(uint32_t pid, uint32_t operation, uint32_t phase,
         X910IOEvent *expected = nullptr;
         if (!__atomic_compare_exchange_n(&x910_io_events, &expected, fresh,
                 false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-            IOFree(fresh, 128 * sizeof(X910IOEvent));
+            IOFree(fresh, X910_IO_CAPACITY * sizeof(X910IOEvent));
             events = expected;
         } else { events = fresh; }
     }
     uint32_t slot = __atomic_load_n(&x910_io_count, __ATOMIC_RELAXED);
     do {
-        if (slot >= 128) {
+        if (slot >= X910_IO_CAPACITY) {
             __atomic_store_n(&x910_io_full, 1, __ATOMIC_RELAXED);
             return;
         }
     } while (!__atomic_compare_exchange_n(&x910_io_count, &slot, slot + 1,
-        false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
     X910IOEvent *e = &events[slot];
     e->time = mach_absolute_time();
+    e->tid = thread_tid(current_thread());
     e->pid = pid; e->operation = operation; e->phase = phase;
     e->argument = argument; e->transport = transport;
     e->result = result; e->valid = valid;
@@ -66,9 +69,9 @@ x910_io_read SYSCTL_HANDLER_ARGS
             n = snprintf(line, sizeof(line), "seq=%u pending=1\n", i);
         } else {
             n = snprintf(line, sizeof(line),
-                "seq=%u tick=%llu pid=%u op=%u phase=%u arg=%u kr=0x%x result=0x%x valid=%u\n",
+                "seq=%u tick=%llu pid=%u op=%u phase=%u arg=%u kr=0x%x result=0x%x valid=%u tid=%llu\n",
                 i, (unsigned long long)e->time, e->pid, e->operation,
-                e->phase, e->argument, e->transport, e->result, e->valid);
+                e->phase, e->argument, e->transport, e->result, e->valid, (unsigned long long)e->tid);
         }
         error = SYSCTL_OUT(req, line, n);
     }
@@ -78,6 +81,40 @@ x910_io_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, x910_iokit_observer,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 0, x910_io_read, "A", "Bounded port IOKit diagnostic, no payloads");
+
+// Only the first two successful selector-21 daemon lifetimes are armed.
+// finished slots are never reused; no syscall arguments or returned payloads.
+static uint32_t x910_post_pids[2];
+static uint32_t x910_post_finished[2];
+static void x910_post_arm(uint32_t pid) {
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t seen = __atomic_load_n(&x910_post_pids[i], __ATOMIC_ACQUIRE);
+        if (seen == pid) { return; }
+        if (!seen && __atomic_compare_exchange_n(&x910_post_pids[i], &seen, pid,
+                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            x910_io_record(pid, 8, 0, 21, 0, 0, 0);
+            return;
+        }
+        if (seen == pid) { return; }
+    }
+}
+extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
+    uint32_t number, uint32_t status);
+extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
+    uint32_t number, uint32_t status) {
+    // Fast inactive path before the selector-21 checkpoint is reached.
+    if (!__atomic_load_n(&x910_post_pids[0], __ATOMIC_ACQUIRE)) { return; }
+    uint32_t pid = (uint32_t)proc_selfpid();
+    for (unsigned i = 0; i < 2; ++i) {
+        if (__atomic_load_n(&x910_post_pids[i], __ATOMIC_ACQUIRE) != pid ||
+            __atomic_load_n(&x910_post_finished[i], __ATOMIC_ACQUIRE)) { continue; }
+        char name[17] = {}; proc_selfname(name, sizeof(name));
+        if (strcmp(name, "fairplayd.A2")) { return; }
+        x910_io_record(pid, operation, phase, number, status, 0, 0);
+        if (operation == 5) { __atomic_store_n(&x910_post_finished[i], 1, __ATOMIC_RELEASE); }
+        return;
+    }
+}
 
 class X910IOTrace {
     uint32_t pid, operation, argument;
@@ -97,11 +134,19 @@ public:
     void phase(uint32_t p) const {
         if (pid) { x910_io_record(pid, operation, p, argument, 0, 0, 0); }
     }
+    void shape(uint32_t p, uint32_t inband, uint32_t descriptor) const {
+        if (pid && operation == 2 && (argument == 21 || argument == 22 || argument == 23)) {
+            x910_io_record(pid, 9, p, argument, inband, descriptor, 0);
+        }
+    }
     void status(uint32_t p, kern_return_t result) const {
         if (pid) { x910_io_record(pid, operation, p, argument, 0, (uint32_t)result, 1); }
     }
     kern_return_t finish(kern_return_t kr) const {
-        if (pid) { x910_io_record(pid, operation, 9, argument, (uint32_t)kr, 0, 0); }
+        if (pid) {
+            x910_io_record(pid, operation, 9, argument, (uint32_t)kr, 0, 0);
+            if (operation == 2 && argument == 21 && kr == 0) { x910_post_arm(pid); }
+        }
         return kr;
     }
     kern_return_t finish(kern_return_t kr, kern_return_t result) const {

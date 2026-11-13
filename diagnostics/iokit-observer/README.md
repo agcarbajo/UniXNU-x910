@@ -45,14 +45,14 @@ server routine are outside this probe's coverage.**
 ## Records and attribution
 
 The diagnostic candidate adds read-only `kern.x910_iokit_observer`. Its bounded
-append-only buffer holds the **first 128 events**, is allocated lazily, and is
+append-only buffer holds the **first 2048 events**, is allocated lazily, and is
 never overwritten. A failed allocation sets `allocation_failed`; saturation
 sets `full`. Each slot has one writer and release/acquire publication. An
 in-flight slot is returned as `pending`, never interpreted as a complete event.
 The sysctl cannot change state or reset the buffer. The helper's `iokitdiag`
-command reads only this node, at most 128 KiB, without write parameters.
+command reads only this node, at most 512 KiB, without write parameters.
 
-Records contain sequence, absolute tick, PID, operation, phase, connect type or
+Records contain sequence, absolute tick, PID, thread ID, operation, phase, connect type or
 selector, return codes, and validity. They contain no buffers, object pointers,
 entitlements, accounts, keys or licenses. `tick` is not wall-clock time or
 milliseconds. Per-thread ordering is preserved, but sequence reservation order
@@ -123,3 +123,43 @@ An empty result proves nothing unless the diagnostic is working (positive
 control), allocation and capacity are intact, and the genuine process lifetime
 is independently observed. Do not infer that all IOKit calls or AMS failures
 are covered by these two entry points.
+
+## Post-selector-21 continuation probe
+
+After a successful fixed-output selector 21 return, only the first two daemon
+PIDs are armed for extra metadata. Operation 8 marks arming. Copied
+`systemcalls.c` observes syscall entry (operation 3/phase 0) and computed errno
+(3/9), including the alternate `unix_syscall_return` path. Copied
+`bsd_arm64.c` observes trap entry (4/0) and normal return (4/9); traps returning
+port names use operation 7 with presence 0/1 instead of the port value.
+`kern_exit.c:exit1` records an exit request (5/9, encoded rv), then permanently
+closes that PID's continuation slot. This marker is an exit request, not proof
+of final teardown. All hooks are void calls; original calls, return variables,
+policy checks and saved-state handling remain intact.
+
+The extra probe records only syscall/trap numbers and errors, never arguments,
+file paths, returned values or message bodies. Thread IDs distinguish concurrent
+calls. Blocking Mach calls that resume through a continuation may have entry
+without a matching normal return; that alone is not an error. Errors such as
+ENOENT or EINVAL may be expected feature probes and do not establish cause.
+
+The helper's `amsdiag 10..120` passively captures public OSLog events from fixed
+service roles. Private log fields are explicitly cleared. It emits only fixed
+state numbers, timestamps and an ephemeral task ordinal (task IDs/PIDs remain
+in RAM). States are 1=bag encoding/start, 2=finish, 3=error, 4=other bag event,
+5=FairPlay/Mescal mention, 6=XPC mention, 7=public bag URL mention. A mention is
+not a completed XPC request or causal attribution. Decoder/stream quality must
+be retained, and missing events do not prove a blocked network request.
+
+For selectors 22/23/21, operation 9 records requested (phase 6) and reported
+(phase 7) output sizes around the unchanged dispatch. Its `kr` field is inband
+byte count and `result` is descriptor byte count, **not return codes**. It never
+reads response bytes, and an unchanged size does not prove the driver wrote or
+validated all those bytes.
+
+`amsdiag-stop` freezes the private metadata ledger and publishes its quality
+summary before asynchronous stream cancellation. It is idempotent and avoids
+depending on cancellation completion or timer delivery for the final read.
+`amsdiag-get` only reads the ledger. `amsdiag-fresh-apps` sends SIGTERM only to
+exact process names Music and AppStore, for controlled signed-out reopening;
+it does not target services, use prefix matching or clear data/caches.

@@ -74,7 +74,8 @@ class ObserverTests(unittest.TestCase):
             self.skipTest('clang++ unavailable')
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
-            (p/'sys').mkdir(); (p/'mach').mkdir()
+            (p/'sys').mkdir(); (p/'mach').mkdir(); (p/'kern').mkdir()
+            (p/'kern/thread.h').write_text('')
             (p/'sys/sysctl.h').write_text('')
             (p/'mach/mach_time.h').write_text('')
             unit = r'''
@@ -93,7 +94,10 @@ static void IOFree(void *p, size_t) { free(p); }
 using kern_return_t = int32_t;
 static const char *test_name = "control";
 static void proc_selfname(char *b, int n) { snprintf(b,n,"%s",test_name); }
-static int proc_selfpid() { return 42; }
+static int test_pid = 42;
+static int proc_selfpid() { return test_pid; }
+static void *current_thread() { return nullptr; }
+static uint64_t thread_tid(void *) { return 123; }
 static uint64_t mach_absolute_time() { return 1234; }
 struct sysctl_req { void *newptr = nullptr; std::string out; };
 static int copy_out(sysctl_req *r, const void *p, int n) { r->out.append((const char*)p,n); return 0; }
@@ -121,17 +125,35 @@ int main() {
   assert(x910_io_read(&forbidden) == EPERM);
   sysctl_req read; assert(x910_io_read(&read) == 0);
   assert(read.out.find("pid=42") != std::string::npos);
+  auto before = x910_io_count;
+  x910_post_event(3,9,202,22); assert(x910_io_count == before);
+  { X910IOTrace t(2,21); assert(t.finish(-7)==-7); }
+  assert(x910_post_pids[0] == 0);
+  { X910IOTrace t(2,21); assert(t.finish(0)==0); }
+  assert(x910_post_pids[0] == 42);
+  x910_post_event(3,9,202,22);
+  assert(x910_io_events[x910_io_count-1].transport == 22);
+  test_pid=43; { X910IOTrace t(2,21); assert(t.finish(0)==0); }
+  assert(x910_post_pids[1] == 43);
+  test_pid=44; { X910IOTrace t(2,21); assert(t.finish(0)==0); }
+  before=x910_io_count; x910_post_event(3,9,202,22); assert(x910_io_count==before);
+  test_pid=42; x910_post_event(5,9,1,0); before=x910_io_count;
+  x910_post_event(3,9,202,22); assert(x910_io_count==before);
+  { X910IOTrace t(2,22); t.shape(6,16,0); t.shape(7,8,0); }
+  assert(x910_io_events[x910_io_count-2].operation==9);
+  assert(x910_io_events[x910_io_count-2].transport==16);
+  assert(x910_io_events[x910_io_count-1].transport==8);
   std::vector<std::thread> writers;
   for(int i=0;i<8;++i) writers.emplace_back([] { for(int j=0;j<200;++j) {
     X910IOTrace t(2,3); assert(t.finish(-1)==-1);
   }});
   for(auto &t:writers) t.join();
-  assert(x910_io_count == 128 && x910_io_full == 1);
-  for(int i=0;i<128;++i) { auto &e=x910_io_events[i]; assert(e.ready == 1 && e.pid == 42); }
+  assert(x910_io_count == X910_IO_CAPACITY && x910_io_full == 1);
+  for(int i=0;i<X910_IO_CAPACITY;++i) { auto &e=x910_io_events[i]; assert(e.ready == 1); }
   assert(x910_io_events[1].result == 0xe00002c2u); // Slots never overwritten.
   sysctl_req full; assert(x910_io_read(&full)==0);
   assert(full.out.find("full=1") != std::string::npos);
-  assert(full.out.size() < 128*1024);
+  assert(full.out.size() < 512*1024);
 }
 '''.replace('OBSERVER_HEADER', str(ROOT/'diagnostics/iokit-observer/observer.h'))
             (p/'test.cpp').write_text(unit)

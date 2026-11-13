@@ -54,6 +54,8 @@ def instrument(source, header):
         else:
             body = one(body, '\tio_filter_policy_t filterPolicy', '\ttrace.phase(4);\n\tio_filter_policy_t filterPolicy')
             body = one(body, '\t\tret = client->callExternalMethod(', '\t\ttrace.phase(5);\n\t\tret = client->callExternalMethod(')
+            body = one(body, '\t\tret = client->callExternalMethod( selector, &args );',
+                '\t\ttrace.shape(6, (uint32_t)args.structureOutputSize, (uint32_t)args.structureOutputDescriptorSize);\n\t\tret = client->callExternalMethod( selector, &args );\n\t\ttrace.shape(7, (uint32_t)args.structureOutputSize, (uint32_t)args.structureOutputDescriptorSize);')
         source = source[:brace] + body + source[end:]
     return source
 

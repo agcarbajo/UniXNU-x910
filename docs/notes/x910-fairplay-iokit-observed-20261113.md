@@ -5,6 +5,103 @@ On 2026-11-13 a single signed-out SM-X910 hardware boot measured the original
 failure is not the cause of termination in the PID-matched execution observed.**
 The reason for termination and the blank native catalogs remain unresolved.
 
+## Follow-up: post-IOKit exit and AMS controls
+
+Three further signed-out, sequential hardware rounds tested the post-selector-21
+boundary and anonymous network control. Each round independently restored and
+verified all five use28 ESP files before any next boot. The final device state
+was visually confirmed TWRP, battery 97%, without temporary ESP mounts. The
+private evidence root is `~/x910-work/postiokit-20261113/` (0700).
+
+For the first two daemon PIDs reaching a successful selector 21 **in each boot**,
+the same thread recorded this complete observed continuation:
+
+1. Successful selector 21 return and diagnostic arming.
+2. Normal return from Mach trap 47 (`mach_msg2_trap`), status 0: the trap carrying
+   the IOKit call was already in progress when this probe armed.
+3. BSD syscall 1 (`exit`) entered.
+4. `exit1` requested with encoded exit status 0; the PID's continuation capture
+   then closed permanently.
+
+No intervening completed BSD syscall or normal Mach dispatch error was recorded.
+This shows an explicit userspace exit request at that point. It does **not**
+identify the userspace condition, response semantics or intended blocking
+behavior that made the daemon leave. Pure userspace work, fast platform calls
+and other uninstrumented paths remain outside this probe. The `exit1` marker
+observes the request, not final teardown; the native kernel logs retained later
+clean exits as well.
+
+The second and third rounds additionally observed output size metadata around
+the unchanged original external-method dispatch. In one complete unsaturated
+snapshot, 18 daemon processes each reported:
+
+| Selector | Requested inband output | Reported inband output | Descriptor output |
+|---|---:|---:|---:|
+| 22 | 4 bytes | 4 bytes | 0 |
+| 23 | 4 bytes | 4 bytes | 0 |
+| 21 | 552 bytes | 552 bytes | 0 |
+
+No response bytes were read. An unchanged reported capacity does not establish
+that every byte was written, that payload contents are valid, or that the
+user-client ABI and driver semantics are correct in every respect.
+
+The larger dynamically allocated diagnostic buffer did not saturate: the
+second final snapshot held 422 events and the third held 514, both with
+`full=0` and `allocation_failed=0`. Publication ordering was strengthened; host
+checks cover concurrent slot publication, quota/activation and preserved return
+values. The active baseline source and build objects remained unchanged.
+
+### AMSBag and network controls
+
+The anonymous ephemeral-session GET to `https://bag.itunes.apple.com/bag.xml`
+initially returned NSURLErrorDomain **-1009**, then later returned **HTTP 200**.
+The final controlled round explicitly waited for HTTP 200 **before** opening
+Music and App Store. The first two readiness checks were -1009; the third was
+200. A final GET after the observation window was also 200. TLS validation and diagnostic identity were unchanged; no cookies or credentials were supplied.
+
+Music still showed **Cargando…** after the observation window with public
+connectivity established before launch. An initial App Store attempt showed a
+blank view. A late App Store attempt left Home Screen, so that attempt is not
+counted as an app-ready or catalog-rendering result. No native catalog success
+was established. The helper control does not establish that an app-specific
+network policy or signed AMS request would succeed.
+
+The public OSLog metadata collector freezes its bounded ledger and publishes
+quality counters **before** asynchronous cancellation. An explicit
+`amsdiag-stop` avoids relying on cancellation or timer completion for the final
+read. Its first hardware version returned an active, unfinished capture; that
+incomplete capture was not used for a missing-completion claim. A host test
+extracts the actual finish block and checks that it publishes and returns even
+when cancellation blocks.
+
+The closed third capture observed 129,347 stream events and emitted 96 fixed
+metadata classifications: 82 XPC mentions, 8 FairPlay/Mescal mentions, 4 other
+bag mentions and 2 public bag URL mentions. It retained a quality summary
+(bad_header=1, bad_timestamp=0, decode_error=0). **No bag request lifecycle was
+reconstructed**: task ordinals/start/end correlation were unavailable in this
+window. These counts neither identify an XPC failure nor show which dependency
+blocks AMSBag. No raw messages, task hex IDs, PIDs, private log fields or
+response payloads were exported.
+
+### Validation and remaining investigation
+
+The copied ARM64e IOUserClient, syscall, Mach dispatcher and exit units compile;
+the helper compiles and is locally signed. Control relinking still matches the
+original baseline except LC_UUID; prelink closure, missing references, stubs and
+early security initialization match r106. Every candidate used the existing
+seal and deployed-loader ASan/UBSan structural validation. **22 focused tests
+pass**, including metadata redaction, size decoding, LP64 trap-name selection
+and blocking-cancellation behavior. No Apple executable or authorization check
+was modified. Fixed app preparation targets only exact Music/AppStore names;
+no daemon or data/cache clearing is part of that control.
+
+The immediate next boundary is the original caller's handling of selector 21's
+reply (including its intended return/blocking contract), plus a directly
+correlated original AMSBag preparation/completion observation. An IOReturn of
+zero, a preserved size, an XPC mention and an anonymous HTTP 200 are separate
+facts. Their combination is not proof of one common root cause. Credentials,
+subscriptions, downloads, installation and playback remain untested/unfixed.
+
 ## Direct evidence
 
 The first snapshot, before saturation, held 102 events from six daemon PIDs.
@@ -104,7 +201,7 @@ Native kernel log: the local ipados artifacts folder for this one boot, also
 private. No raw kernel logs, Apple binaries, sidecars, identities or credentials
 are included in this repository.
 
-## Next investigation
+## Initial investigation handoff (superseded by follow-up above)
 
 This is the observed-return-success branch of the investigation. Further work
 should measure initialization **after** the successful 22/23/21 sequence and

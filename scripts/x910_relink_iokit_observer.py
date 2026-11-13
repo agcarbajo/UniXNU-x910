@@ -39,6 +39,7 @@ def main():
     p.add_argument('--objects', type=Path, required=True)
     p.add_argument('--replacement', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--extra-replacement', action='append', default=[], metavar='OBJECT_SUFFIX=FILE')
     a = p.parse_args()
     if a.out.exists():
         raise SystemExit('output must be new')
@@ -70,6 +71,12 @@ def main():
     for label in ('baseline', 'candidate'):
         if label == 'candidate':
             filelist = filelist.replace(matches[0], str(a.replacement.resolve()))
+            for spec in a.extra_replacement:
+                suffix, target = spec.split('=',1)
+                selected = [x for x in entries if x.endswith('/'+suffix)]
+                if len(selected) != 1 or not Path(target).is_file():
+                    raise SystemExit('invalid extra object replacement')
+                filelist = filelist.replace(selected[0],str(Path(target).resolve()))
         listing = a.out.resolve()/(label+'.filelist')
         listing.write_text(filelist)
         argv = flags + ['-filelist', str(listing)]
