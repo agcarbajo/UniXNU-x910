@@ -1,0 +1,84 @@
+name: X910 - offline audit prior protected Mach boot logs
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  analyze:
+    if: >-
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: postmach-runlog-offline'
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 7
+    concurrency:
+      group: x910-uuidtext-offline-quarterhour
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test private log redaction and bounds
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m py_compile scripts/x910_postmach_runlog_audit.py
+          /usr/bin/python3 -m unittest discover -s scripts/tests -p 'test_x910_postmach_runlog_audit.py' -v
+      - name: Read existing previous-run host/kernel logs ONLY
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/x910-postmach-log-audit"
+          /usr/bin/python3 scripts/x910_postmach_runlog_audit.py --out "$RUNNER_TEMP/x910-postmach-log-audit"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x910-postmach-log-category-counts
+          path: ${{ runner.temp }}/x910-postmach-log-audit/
+          retention-days: 3
+          if-no-files-found: warn
+  report:
+    if: >-
+      always() &&
+      github.event.sender.id == 76574534 &&
+      github.event.issue.user.id == 76574534 &&
+      github.event.issue.title == 'x910-services: postmach-runlog-offline'
+    needs: [analyze]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: x910-postmach-log-category-counts
+          path: report
+      - uses: actions/github-script@v7
+        env:
+          RESULT: ${{ needs.analyze.result }}
+        with:
+          script: |
+            const fs=require('fs');
+            const lines=['## Previous protected Mach probe — offline host/kernel audit',
+              '- Job: '+process.env.RESULT,
+              '- Run: https://github.com/'+context.repo.owner+'/'+context.repo.repo+
+                  '/actions/runs/'+context.runId];
+            try {
+              const r=JSON.parse(fs.readFileSync('report/report.json','utf8'));
+              lines.push('- Host log sources (redacted categories):');
+              for(const [key,value] of Object.entries(r.host_logs||{}))
+                lines.push('  - '+key+': '+value.status+', counts='+JSON.stringify(value.counts||{})+
+                  ', stage order='+JSON.stringify(value.sanitized_stage_sequence||[]));
+              lines.push('- Kernel capture groups: '+Object.keys(r.kernel_logs||{}).length);
+              for(const [key,group] of Object.entries(r.kernel_logs||{}))
+                for(const [file,value] of Object.entries(group))
+                  lines.push('  - '+key+'/'+file+': '+value.status+
+                    ', counts='+JSON.stringify(value.counts||{}));
+              lines.push('- Original 5/5 ESP hashes restored in prior run #43329727594; no tablet contact here.');
+              lines.push('- Pattern matches are not causal proof; no raw logs, tokens, IDs, account data or DRM payloads exported.');
+            } catch(e) {lines.push('- Report unavailable; inspect run; no tablet changes.');}
+            await github.rest.issues.createComment({
+              ...context.repo,issue_number:context.issue.number,body:lines.join('\n')});
