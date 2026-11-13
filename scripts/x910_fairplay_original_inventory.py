@@ -96,6 +96,63 @@ def safe_dylibs(path):
             "import_count":len(names),
             "system_dependency_basenames":sorted(set(names))[:55]}
 
+ALLOWED_IMPORTS=(
+    "IOServiceOpen", "IOServiceClose", "IOServiceMatching",
+    "IOServiceGetMatchingService", "IOServiceGetMatchingServices",
+    "IORegistryEntryCreateCFProperty", "IOConnectCallMethod",
+    "IOConnectCallScalarMethod", "IOConnectCallStructMethod",
+    "SecItemCopyMatching", "SecItemAdd", "SecKeyCreateSignature",
+    "SecAccessControlCreateWithFlags", "SecKeychainGetStatus",
+    "xpc_connection_create_mach_service", "xpc_connection_send_message",
+    "xpc_connection_send_message_with_reply",
+    "bootstrap_look_up", "mach_msg", "mach_port_allocate",
+    "CFPreferencesCopyAppValue", "MGCopyAnswer",
+)
+
+
+def static_import_check(path):
+    """Report only audited API names; never dump symbol tables or offsets."""
+    try:
+        p=subprocess.run(["/usr/bin/nm","-u",str(path)],
+                         check=False,capture_output=True,text=True,timeout=24)
+    except (OSError,subprocess.TimeoutExpired):
+        return {"nm_status":"UNAVAILABLE"}
+    if p.returncode:
+        return {"nm_status":"FAILED_OR_STRIPPED"}
+    found=[]
+    for name in ALLOWED_IMPORTS:
+        if re.search(r"(?m)(?:^|\s)_"+re.escape(name)+r"(?:\s|$)",p.stdout):
+            found.append(name)
+    return {"nm_status":"COMPLETE","allowlisted_import_names":found,
+            "other_imports_not_exported":True}
+
+
+def safe_entitlements(path):
+    """Parse signature entitlements locally and export ONLY coarse categories."""
+    try:
+        p=subprocess.run(["/usr/bin/codesign","-d","--entitlements",":-",
+                          str(path)],check=False,capture_output=True,timeout=16)
+    except (OSError,subprocess.TimeoutExpired):
+        return {"codesign_entitlements_status":"UNAVAILABLE"}
+    try:
+        obj=plistlib.loads(p.stdout)
+    except (ValueError,TypeError,plistlib.InvalidFileException):
+        return {"codesign_entitlements_status":"NOT_DECODED"}
+    if not isinstance(obj,dict):
+        return {"codesign_entitlements_status":"NOT_DICT"}
+    names=[k.lower() for k in obj if isinstance(k,str)]
+    return {
+        "codesign_entitlements_status":"DECODED",
+        "entitlement_key_count":len(names),
+        "fairplay_keyname_present":any("fairplay" in k for k in names),
+        "iokit_keyname_present":any("iokit" in k for k in names),
+        "keychain_keyname_present":any("keychain" in k for k in names),
+        "sik_or_attestation_keyname_present":any(
+            "attest" in k or "sik" in k for k in names),
+        "entitlement_values_exported":False
+    }
+
+
 def inspect_executable(path):
     try:
         output=subprocess.run(["/usr/bin/file",str(path)],check=False,
@@ -112,6 +169,8 @@ def inspect_executable(path):
         "original_binary_untouched":True,
     }
     result.update(safe_dylibs(path))
+    result.update(static_import_check(path))
+    result.update(safe_entitlements(path))
     return result
 
 def main():
