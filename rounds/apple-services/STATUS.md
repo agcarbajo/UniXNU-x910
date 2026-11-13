@@ -1,5 +1,17 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Current local blocker — native FairPlay hardware-info request (2026-11-13)
+
+See the [native AMS/CoreLocation follow-up](../../docs/notes/x910-fairplay-iokit-observed-20261113.md#native-ams-and-corelocation-follow-up).
+The original AMSBag's wait is attributed to the unready raw FairPlay endpoint.
+A scheduling-only CoreLocation configuration experiment removes AppStore's
+separate main-thread startup wait. Both original apps now report native
+FairPlay hardware-info status -42023 and token encoding failure; catalogs remain
+unavailable. This is not evidence that account login will resolve the failure.
+Completed hardware rounds restored use28; only code offsets/fixed error metadata
+are collected. Next: fairplayd's selector-21 caller and exit path, preserving
+original responses and authorization.
+
 ## Follow-up hardware — explicit exit immediately after selector 21 (2026-11-13)
 
 See the [post-IOKit and AMS follow-up](../../docs/notes/x910-fairplay-iokit-observed-20261113.md).

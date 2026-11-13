@@ -5,6 +5,7 @@
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
 #include <kern/thread.h>
+#include <kern/backtrace.h>
 #define X910_IO_CAPACITY 2048
 
 struct X910IOEvent {
@@ -84,6 +85,23 @@ SYSCTL_PROC(_kern, OID_AUTO, x910_iokit_observer,
 
 // Only the first two successful selector-21 daemon lifetimes are armed.
 // finished slots are never reused; no syscall arguments or returned payloads.
+extern "C" uintptr_t x910_post_main_base(void);
+static void x910_post_capture(uint32_t pid, uint32_t operation) {
+    // Only metadata; canonicalize the COPIED diagnostic addresses, never a
+    // process register, return address or authentication check in execution.
+    uintptr_t frames[12] = {};
+    struct backtrace_user_info info = BTUINFO_INIT;
+    const uintptr_t base = x910_post_main_base();
+    unsigned count = backtrace_user(frames, 12, nullptr, &info);
+    if (count > 12) { count = 12; }
+    x910_io_record(pid, operation, 0, count, (uint32_t)info.btui_error, base != 0, 1);
+    for (unsigned j = 0; base && j < count; ++j) {
+        uintptr_t pc = frames[j] & UINT64_C(0x0000ffffffffffff);
+        if (pc >= base && pc - base < 14532608 /* original __TEXT span */) {
+            x910_io_record(pid, operation, 1, j, (uint32_t)(pc - base), 0, 0);
+        }
+    }
+}
 static uint32_t x910_post_pids[2];
 static uint32_t x910_post_finished[2];
 static void x910_post_arm(uint32_t pid) {
@@ -93,6 +111,7 @@ static void x910_post_arm(uint32_t pid) {
         if (!seen && __atomic_compare_exchange_n(&x910_post_pids[i], &seen, pid,
                 false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
             x910_io_record(pid, 8, 0, 21, 0, 0, 0);
+            x910_post_capture(pid, 11);
             return;
         }
         if (seen == pid) { return; }
@@ -111,7 +130,10 @@ extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
         char name[17] = {}; proc_selfname(name, sizeof(name));
         if (strcmp(name, "fairplayd.A2")) { return; }
         x910_io_record(pid, operation, phase, number, status, 0, 0);
-        if (operation == 5) { __atomic_store_n(&x910_post_finished[i], 1, __ATOMIC_RELEASE); }
+        if (operation == 5) {
+            __atomic_store_n(&x910_post_finished[i], 1, __ATOMIC_RELEASE);
+            x910_post_capture(pid, 10);
+        }
         return;
     }
 }

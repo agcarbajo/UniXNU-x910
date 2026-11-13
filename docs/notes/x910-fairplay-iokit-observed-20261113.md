@@ -5,6 +5,49 @@ On 2026-11-13 a single signed-out SM-X910 hardware boot measured the original
 failure is not the cause of termination in the PID-matched execution observed.**
 The reason for termination and the blank native catalogs remain unresolved.
 
+## Native AMS and CoreLocation follow-up
+
+The isolated helper now pumps the main run loop. A guarded call to the original
+Music-profile AMSBag initially waited indefinitely; a helper stackshot located
+its encoder in AMSUserAgent's FairPlay device-type query. Comparing only the
+helper's in-flight Mach destination to allowlisted bootstrap rights identified
+`com.apple.fairplayd.versioned`. No message bodies or identities were read.
+
+An experimental **own launchd-cache copy** reserves that raw MIG name until the
+original daemon checks in (`HideUntilCheckIn`, `ResetAtClose`). KeepAlive, the
+original executable, XPC endpoint and all other services/jobs remain intact.
+This is an availability diagnostic, not a FairPlay repair. The genuine client
+receives service-unavailable rather than an endless queue wait; the original
+AMSBag then reports loaded/not expired. Catalogs still fail.
+
+Original AppStore's main thread separately waited in a synchronous CoreLocation
+request. locationd was enabled/running, but its silo queues waited behind a
+worker spinning in libdispatch's enqueuer path. The same-build
+[upstream investigation](https://github.com/Lakr233/vphone-cli/blob/main/Research/Guest/locationd_27_0_1_startup_race.md)
+provided a scheduling-only fallback. A copied port kernel, gated by `xclq=1`,
+mounts one read-only config overlay with `CLAutoCohort.Enabled=false`.
+The sealed system image, location consent and original Apple executables are
+unchanged. On hardware the active flag is false, locationd and AppStore main
+threads return to their run loops, and AppStore renders its navigation and
+“No se puede conectar”. This fixes the observed startup wait, **not the catalog**.
+
+Fixed-label/numeric-only logging from the original AppStore and Music processes
+now identifies `AMSFairPlayGetHardwareInfo` failure **-42023**, followed by token
+encoding failure. Original AMS code maps missing hardware info to AMSError 12;
+a separate branch uses the same code for SAP initialization failure. This does
+not establish that credentials are required or that physical hardware is the
+cause: fairplayd still exits before serving clients. No account, key, signature,
+license or hardware-info buffer was recorded. The next diagnostic captures only
+executable-relative return-address offsets at the selector-21 checkpoint and exit.
+
+One candidate exceeded DarwinBoot's 1023-character argument limit and returned
+to UEFI before its watchdog was armed. After physical return to TWRP, use28 was
+restored and verified. The offline gate now validates ASCII argument lengths
+against the actual firmware buffer; the corrected test entry uses 1018 bytes.
+Subsequent completed CoreLocation/Mescal rounds restored all five use28 files.
+Private evidence stays under `~/x910-work/amsdirect-20261113/` (0700); no native
+catalog success, protected playback or account login is claimed.
+
 ## Follow-up: post-IOKit exit and AMS controls
 
 Three further signed-out, sequential hardware rounds tested the post-selector-21

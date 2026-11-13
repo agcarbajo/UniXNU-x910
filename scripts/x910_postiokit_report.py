@@ -32,7 +32,7 @@ def analyze(text, names=None,traps=None,errors=None):
     rows=[]
     for m in ROW.finditer(text):
         seq,tick,pid,op,phase,arg,kr,result,valid,tid=m.groups()
-        row=dict(seq=int(seq),tick=int(tick),pid=pid,op=int(op),phase=int(phase),number=int(arg),status=int(kr,16),tid=tid)
+        row=dict(seq=int(seq),tick=int(tick),pid=pid,op=int(op),phase=int(phase),number=int(arg),status=int(kr,16),aux=int(result,16),tid=tid)
         rows.append(row);groups[pid].append(row)
     out={'status':'COMPLETE_SNAPSHOT' if [x['seq'] for x in rows]==list(range(int(header[1]))) else 'INCOMPLETE_SNAPSHOT',
          'events':int(header[1]),'full':header[2]=='1','allocation_failed':header[3]=='1',
@@ -56,6 +56,10 @@ def analyze(text, names=None,traps=None,errors=None):
             trace.append(item)
         out['processes'].append({'ordinal':len(out['processes'])+1,'exit1_requested':any(x['op']==5 for x in events),
             'exit1_statuses':[hex(x['status']) for x in events if x['op']==5],
+            'exit_unwind':[{'frames_examined':x['number'],'error':x['status'],'base_present':bool(x['aux'])} for x in events if x['op']==10 and x['phase']==0],
+            'checkpoint_unwind':[{'frames_examined':x['number'],'error':x['status'],'base_present':bool(x['aux'])} for x in events if x['op']==11 and x['phase']==0],
+            'checkpoint_executable_offsets':[{'frame':x['number'],'offset':hex(x['status'])} for x in events if x['op']==11 and x['phase']==1],
+            'exit_executable_offsets':[{'frame':x['number'],'offset':hex(x['status'])} for x in events if x['op']==10 and x['phase']==1],
             'error_categories':[{'operation':k[0],'number':k[1],'status':k[2],'count':v} for k,v in failures.items()],
             'trace':trace})
     shapes=Counter()

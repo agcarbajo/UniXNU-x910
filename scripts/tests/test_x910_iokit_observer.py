@@ -76,6 +76,8 @@ class ObserverTests(unittest.TestCase):
             p = Path(tmp)
             (p/'sys').mkdir(); (p/'mach').mkdir(); (p/'kern').mkdir()
             (p/'kern/thread.h').write_text('')
+            (p/'kern/task.h').write_text('')
+            (p/'kern/backtrace.h').write_text('')
             (p/'sys/sysctl.h').write_text('')
             (p/'mach/mach_time.h').write_text('')
             unit = r'''
@@ -99,6 +101,15 @@ static int proc_selfpid() { return test_pid; }
 static void *current_thread() { return nullptr; }
 static uint64_t thread_tid(void *) { return 123; }
 static uint64_t mach_absolute_time() { return 1234; }
+struct fake_task { uintptr_t mach_header_vm_address = 0x100000000; } task;
+extern "C" uintptr_t x910_post_main_base(void) { return task.mach_header_vm_address; }
+struct backtrace_user_info { int btui_error; };
+#define BTUINFO_INIT backtrace_user_info{0}
+static unsigned unwinds;
+static unsigned backtrace_user(uintptr_t *b,unsigned n,const void *,backtrace_user_info *i) {
+ ++unwinds; assert(n==12); i->btui_error=0;
+ b[0]=0x180000000; b[1]=0xabcd000000000000ULL | (task.mach_header_vm_address+0x1234); b[2]=task.mach_header_vm_address-4; return 3;
+}
 struct sysctl_req { void *newptr = nullptr; std::string out; };
 static int copy_out(sysctl_req *r, const void *p, int n) { r->out.append((const char*)p,n); return 0; }
 #define SYSCTL_HANDLER_ARGS (sysctl_req *req)
@@ -138,6 +149,10 @@ int main() {
   test_pid=44; { X910IOTrace t(2,21); assert(t.finish(0)==0); }
   before=x910_io_count; x910_post_event(3,9,202,22); assert(x910_io_count==before);
   test_pid=42; x910_post_event(5,9,1,0); before=x910_io_count;
+  assert(unwinds==3);
+  assert(x910_io_events[before-1].operation==10 && x910_io_events[before-1].phase==1);
+  assert(x910_io_events[before-1].transport==0x1234);
+  x910_post_event(5,9,1,0); assert(unwinds==3 && x910_io_count==before);
   x910_post_event(3,9,202,22); assert(x910_io_count==before);
   { X910IOTrace t(2,22); t.shape(6,16,0); t.shape(7,8,0); }
   assert(x910_io_events[x910_io_count-2].operation==9);

@@ -429,7 +429,7 @@ static NSMutableArray<NSString *> *gAmsDiagRecords;
 static int gAmsDiagActive;
 static void (^gAmsDiagFinish)(void);
 static void amsDiagStore(NSMutableArray<NSString *> *records, NSString *line) {
-    @synchronized(records) { if (records.count < 514) [records addObject:line]; }
+    @synchronized(records) { if (records.count < 514) [records addObject:line]; else if ([line hasPrefix:@"oslogbg "]) records[513]=line; }
 }
 static void amsDiagGet(void) {
     NSMutableArray<NSString *> *records = gAmsDiagRecords;
@@ -440,7 +440,8 @@ static void amsDiagGet(void) {
     for (NSString *line in snapshot) report(@"%@",line);
 }
 
-static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most, bool background, bool metadataOnly) {
+#include "ams_error_metadata.h"
+static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most, bool background, bool metadataOnly, pid_t specificPID) {
     __block int metadataClosed = 0;
     NSMutableArray<NSString *> *metadataRecords = metadataOnly ? [NSMutableArray array] : nil;
     if (metadataOnly) { gAmsDiagRecords = metadataRecords; amsDiagStore(metadataRecords,@"amsdiag started"); }
@@ -458,7 +459,8 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
     __block uint64_t invalidTimestamp = 0, decodeError = 0, unknownSampled = 0, unknownSuppressed = 0, nameMismatch = 0;
     NSMutableDictionary<NSString *, NSNumber *> *amsTasks = [NSMutableDictionary dictionary];
     NSRegularExpression *amsTaskRE = metadataOnly ? [NSRegularExpression regularExpressionWithPattern:@"AMSBagNetworkTask\\s*\\[([A-Fa-f0-9]{6,16})\\]" options:0 error:nil] : nil;
-    XStream stream = forPid(-1, flags, ^bool(void *entry, int error) {
+NSRegularExpression *errorRE=[NSRegularExpression regularExpressionWithPattern:@"(NSURLErrorDomain|AMSErrorDomain|ASDErrorDomain|SSHTTPErrorDomain|NSOSStatusErrorDomain|kCFErrorDomainOSStatus|NSPOSIXErrorDomain)[^\\r\\n]{0,24}?[Cc]ode[ =:]+(-?[0-9]+)" options:0 error:nil];
+    XStream stream = forPid(specificPID, flags, ^bool(void *entry, int error) {
         if (metadataOnly && __atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) return true;
         if (error || !entry) return true;
         uint32_t type = 0; int32_t pid = 0;
@@ -468,7 +470,7 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
         }
         if (type != 0x400 && type != 0x480) return true;
         __sync_fetch_and_add(&seen, 1);
-        NSString *processName = processNameForPID(pid, nameCache);
+        NSString *processName = metadataOnly && specificPID>0 ? names : processNameForPID(pid, nameCache);
         if (metadataOnly && !processName.length) __sync_fetch_and_add(&pidUnresolved,1);
         bool wanted = false;
         if (processName.length) {
@@ -512,14 +514,14 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
         if (path) __sync_fetch_and_add(&pathValid, 1);
         else if (processName.length) { __sync_fetch_and_add(&procNameFallback, 1); messageAt = 56; }
         else messageAt = 56;
-        if (!processName.length && pathName.length) {
+        if (!metadataOnly && !processName.length && pathName.length) {
             for (NSString *n in want) if (n.length && [pathName containsString:n]) { wanted = true; break; }
             if (!wanted) { __sync_fetch_and_add(&filtered, 1); return true; }
         }
         if (!processName.length && !pathName.length) {
             image = [NSString stringWithFormat:@"unknown[%d]", pid];
         }
-        if (pathName.length && processName.length && ![pathName isEqualToString:processName] &&
+        if (!metadataOnly && pathName.length && processName.length && ![pathName isEqualToString:processName] &&
             ![pathName containsString:processName] && ![processName containsString:pathName]) {
             __sync_fetch_and_add(&nameMismatch, 1); return true;
         }
@@ -575,6 +577,21 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
             free(message);
             if (!text.length) { __sync_fetch_and_add(&decodeError, 1); return true; }
             if (metadataOnly) {
+                for(NSTextCheckingResult *match in [errorRE matchesInString:text options:0 range:NSMakeRange(0,text.length)]) {
+                    NSString *domain=[text substringWithRange:[match rangeAtIndex:1]];
+                    NSInteger code=[[text substringWithRange:[match rangeAtIndex:2]] integerValue];
+                    NSMutableArray *tags=[NSMutableArray array];
+                    NSString *lower=text.lowercaseString;
+                    for(NSString *term in @[@"authentication",@"account",@"bag",@"missing",@"network",@"mescal",@"signature",@"anisette",@"url",@"token",@"forbidden",@"unauthorized",@"certificate",@"timeout",@"not found"])
+                        if([lower containsString:term])[tags addObject:term];
+                    @synchronized(metadataRecords) { if(!__atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE))
+                        amsDiagStore(metadataRecords,[NSString stringWithFormat:@"amsreason domain=%@ code=%ld tags=%@",domain,(long)code,[tags componentsJoinedByString:@","]]); }
+                    @synchronized(metadataRecords) { if(!__atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE))
+                        amsDiagStore(metadataRecords,[NSString stringWithFormat:@"amserror domain=%@ code=%ld",domain,(long)code]); }
+                }
+                for (NSString *record in x910AMSFailureMetadata(text)) {
+                    @synchronized(metadataRecords) { if(!__atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) amsDiagStore(metadataRecords,record); }
+                }
                 unsigned state = x910_ams_state(text.UTF8String);
                 if (!state) return true;
                 // Never emit decoded text, category, subsystem, PID, task hex or pointers.
@@ -690,7 +707,7 @@ static int oslogOnceMain(int argc, char **argv) {
         return 2;
     }
     report(@"oslog-once start duration=%u processes=%@ max=%u flags=0x180", duration, names, maxLines);
-    if (!oslogFor(duration, names, 0x180, (int)maxLines, false, false)) return 1;
+    if (!oslogFor(duration, names, 0x180, (int)maxLines, false, false, -1)) return 1;
     report(@"oslog-once complete");
     return 0;
 }
@@ -2227,6 +2244,9 @@ static void objcClasses(NSString *fw, NSString *sub) {
     free(names);
     report(@"objcls %@ %@ (%u classes): %@", fw, sub, n, out.length > 3400 ? [out substringToIndex:3400] : out);
 }
+#include "amsbag_probe.h"
+#include "app_crash_probe.h"
+
 static void anisetteProbe(BOOL provision) {
     dlopen("/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit", RTLD_NOW);
     Class C = NSClassFromString(@"AKAnisetteProvisioningController");
@@ -2778,18 +2798,20 @@ extern int stackshot_config_dealloc_buffer(stackshot_config_t *);
 extern int stackshot_config_dealloc(stackshot_config_t *);
 static int sshotChild(const char *name, int seconds, int hz, const char *outPath) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    pid_t pid = pidByName(name);
+    pid_t pid = !strcmp(name,"@parent") ? getppid() : pidByName(name);
     if (!pid) { printf("sshot: no %s\n", name); return 2; }
     FILE *f = fopen(outPath, "wb");
     if (!f) { printf("sshot: cannot write %s\n", outPath); return 4; }
     const uint64_t kcdata = 0x10000, loadinfo = 0x02, noIO = 0x800000;
+    // Wait ownership is metadata only; never capture memory or message bodies.
+    const uint64_t waitinfo = (!strcmp(name,"locationd") || !strcmp(name,"AppStore") || !strcmp(name,"Music")) ? 0x1000000 : 0;
     unsigned shots = 0, failed = 0; int lastErr = 0; uint64_t bytes = 0, spent = 0;
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
     for (int t = 0; t < seconds * hz; ++t) {
         stackshot_config_t *c = stackshot_config_create();
         if (!c) break;
         stackshot_config_set_pid(c, pid);
-        stackshot_config_set_flags(c, kcdata | noIO | (shots == 0 ? loadinfo : 0));
+        stackshot_config_set_flags(c, kcdata | noIO | waitinfo | (shots == 0 ? loadinfo : 0));
         const uint64_t t0 = mach_absolute_time();
         int err = stackshot_capture_with_config(c);
         const uint64_t now = mach_absolute_time(); spent += now - t0;
@@ -3200,6 +3222,21 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"blinfo"]) { blInfo();
         } else if ([cmd isEqualToString:@"alive"] && w.count > 1) { alive(w[1]);
         } else if ([cmd isEqualToString:@"unlock"]) { unlockDevice();
+        } else if ([cmd isEqualToString:@"amsipc"] && w.count<=2) { amsProbeIPCService(w.count==2?w[1]:@"helper");
+        } else if ([cmd isEqualToString:@"appcrash"] && w.count==2) { appCrashBrief(w[1]);
+        } else if ([cmd isEqualToString:@"amsbag-detail"] && w.count==1) { amsBagProbeDetail();
+        } else if ([cmd isEqualToString:@"amsua-start"] && w.count==1) { amsUAProbeStart();
+        } else if ([cmd isEqualToString:@"amsua-state"] && w.count==1) { amsUAProbeState();
+        } else if ([cmd isEqualToString:@"amsbag-meta"] && w.count==1) { amsBagProbeMetadata();
+        } else if ([cmd isEqualToString:@"amsbag-start"] && w.count==1) { amsBagProbeStart();
+        } else if ([cmd isEqualToString:@"amsbag-state"] && w.count==1) { amsBagProbeState();
+        } else if ([cmd isEqualToString:@"amsapp-start"] && w.count==3 && ( [w[1] isEqualToString:@"Music"] || [w[1] isEqualToString:@"AppStore"])) {
+            unsigned seconds=(unsigned)[w[2] intValue];pid_t selected=pidByName(w[1].UTF8String);
+            if(!selected || seconds<10 || seconds>120){report(@"amsapp target_not_running_or_duration_invalid");}
+            else if(!__sync_bool_compare_and_swap(&gAmsDiagActive,0,1)){report(@"amsapp capture already active");}
+            else if(!oslogFor(seconds,w[1],0x180,512,true,true,selected)) {
+                __atomic_store_n(&gAmsDiagActive,0,__ATOMIC_RELEASE);report(@"amsapp stream unavailable");
+            } else report(@"amsapp started target=%@",w[1]);
         } else if ([cmd isEqualToString:@"amsdiag-fresh-apps"] && w.count == 1) { amsDiagFreshApps();
         } else if ([cmd isEqualToString:@"amsdiag"] && w.count == 2) {
             unsigned seconds = (unsigned)[w[1] intValue];
@@ -3207,7 +3244,7 @@ static bool runLine(NSString *line) {
             else if (!__sync_bool_compare_and_swap(&gAmsDiagActive,0,1)) { report(@"amsdiag capture already active"); }
             else {
                 report(@"amsdiag start duration=%u",seconds);
-                if (!oslogFor(seconds, @"Music,AppStore,amsaccountsd,appstored,itunesstored,fairplayd.A2", 0x180, 512, true, true)) {
+                if (!oslogFor(seconds, @"Music,AppStore,amsaccountsd,appstored,itunesstored,fairplayd.A2", 0x180, 512, true, true, -1)) {
                     amsDiagStore(gAmsDiagRecords,@"amsdiag stream unavailable");
                     __atomic_store_n(&gAmsDiagActive,0,__ATOMIC_RELEASE);
                 }
@@ -3220,7 +3257,7 @@ static bool runLine(NSString *line) {
             unsigned flags = 0x100; int most = 300;
             if (w.count > 3) flags = (unsigned)strtoul(w[3].UTF8String, NULL, 16);
             if (w.count > 4) most = [w[4] intValue];
-            oslogFor((unsigned)[w[1] intValue], w[2], flags, most, [cmd isEqualToString:@"oslogbg"], false);
+            oslogFor((unsigned)[w[1] intValue], w[2], flags, most, [cmd isEqualToString:@"oslogbg"], false, -1);
         } else if ([cmd isEqualToString:@"orient"] && w.count > 1) {
             // rot1: backboardd's automation SPI (entitlement com.apple.backboardd.setDeviceOrientation): device orientation 1 portrait,
             // 3 landscapeLeft (home on the right), 4 landscapeRight. With CA_MAIN_DISPLAY_ORIENTATION=1 on backboardd the display is
@@ -3627,7 +3664,12 @@ int main(int argc, char **argv) {
             dispatch_async(dispatch_get_global_queue(0, 0), ^{ autorotBoot(); });
         if ([[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"register-apps"]])
             dispatch_async(dispatch_get_global_queue(0, 0), ^{ registerOwnerApps(); });
-        if (!tests) { importFiles(); if (orientation) holdOrientation(orientation, 300); if (remote) for (;;) pause(); return 0; }
+        if (!tests) {
+            importFiles();
+            if (orientation) dispatch_async(dispatch_get_global_queue(0,0), ^{ holdOrientation(orientation,300); });
+            if (remote) for (;;) CFRunLoopRunInMode(kCFRunLoopDefaultMode,30,true);
+            return 0;
+        }
         if (orientation) dispatch_async(dispatch_get_global_queue(0, 0), ^{ holdOrientation(orientation, 300); });
         dispatch_async(dispatch_get_global_queue(0, 0), ^{ importFiles(); });
         NSString *script = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"helper.txt"] encoding:NSUTF8StringEncoding error:nil];
@@ -3638,7 +3680,7 @@ int main(int argc, char **argv) {
             if (!runLine(line)) break;
         }
         report(@"end");
-        if (remote) for (;;) pause();   // remote1: the server outlives the test script
+        if (remote) for (;;) CFRunLoopRunInMode(kCFRunLoopDefaultMode,30,true); // serve Foundation/GCD callbacks
     }
     return 0;
 }

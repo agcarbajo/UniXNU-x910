@@ -17,7 +17,7 @@ def instrument(name, text):
         text = one(text, '\tarm_prepare_syscall_return(callp, state, uthread, error);', '\tx910_post_event(3, 9, code, (unsigned int)error);\n\tarm_prepare_syscall_return(callp, state, uthread, error);')
         text = one(text, '\tarm_prepare_syscall_return(callp, regs, uthread, error);', '\tx910_post_event(3, 9, code, (unsigned int)error);\n\tarm_prepare_syscall_return(callp, regs, uthread, error);')
     elif name == 'bsd_arm64.c':
-        text = one(text, '\nvoid\nmach_syscall(', DECL+'\nvoid\nmach_syscall(')
+        text = one(text, '\nvoid\nmach_syscall(', DECL+'\nuintptr_t x910_post_main_base(void);\nuintptr_t x910_post_main_base(void) { return current_task()->mach_header_vm_address; }\n'+'\nvoid\nmach_syscall(')
         text = one(text, '\tretval = mach_call(&args);', '\tx910_post_event(4, 0, call_number, 0);\n\tretval = mach_call(&args);')
         text = one(text, 'skip_machcall:\n', 'skip_machcall:\n\tx910_post_event(mach_trap_table[call_number].mach_trap_returns_port ? 7 : 4, 9,\n\t    call_number, mach_trap_table[call_number].mach_trap_returns_port ? (retval != 0) : (unsigned int)retval);\n')
     elif name == 'kern_exit.c':
