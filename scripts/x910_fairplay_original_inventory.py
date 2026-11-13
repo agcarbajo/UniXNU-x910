@@ -24,7 +24,7 @@ ROOTS={
     "ipad_work":Path.home()/"x910-work/ipados",
 }
 NAMES={"fairplayd.A2","com.apple.fairplayd.A2.plist"}
-SKIP={".git",".venv","node_modules","DerivedData","Caches","Library","artifacts",
+SKIP={".git",".venv","node_modules","DerivedData","Caches","artifacts",
       "logs","tmp","__pycache__","actions-runner"}
 MAX_PER_ROOT=7000
 SECONDS_PER_ROOT=24
