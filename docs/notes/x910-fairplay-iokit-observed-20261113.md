@@ -136,6 +136,32 @@ valid platform time, TLS/authentication and FairPlay checks remain unchanged.
 This corrects a missing RTC integration, not certificate validation. Bounds,
 missing-property and one-shot tests pass. Hardware outcome is still pending.
 
+### Real UTC result and faster owner-authorized iterations
+
+An RTC-zero fallback during normal calendar initialization produced real UTC
+by helper startup, but the driver had already queried time earlier. A generic
+early-calendar path now supplies the same host UTC seed plus elapsed uptime
+until the native calendar is initialized; valid platform time still wins.
+The first attempted early-time boot produced no helper observation. A focused
+verbose run of that same compiled candidate subsequently reached the helper:
+the original FairPlay driver's **first calendar call received real UTC**, not
+zero. Its inner selector-21 status remained **-42402** in three lifetimes and
+two sampled exits remained clean. IOAESAccelerator searches still found no
+service. Correcting early UTC therefore does not resolve the provider failure.
+
+CoreLocation's independent-queue flag remains experimental: a later real-UTC
+round again blocked AppStore's main thread in CoreLocation despite the active
+flag being false. Earlier responsive runs do not qualify it as a reliable fix.
+
+The owner subsequently explicitly authorized fast iterations without use28
+restoration or full hash audits between rounds. The current tablet is TWRP
+with the diagnostic candidate retained, not approved use28. The last iteration
+changed only kernel, UTC ADT and menu; addon/trustcache were retained. Existing
+stable artifacts/backups remain available. Writes stay limited to the verified
+ESP target; watchdog and X910-LOCAL stay enabled. No account credentials used.
+Private artifact storage was relocated to another local APFS volume after a
+byte-for-byte comparison; original paths resolve through a directory symlink.
+
 ## Follow-up: post-IOKit exit and AMS controls
 
 Three further signed-out, sequential hardware rounds tested the post-selector-21

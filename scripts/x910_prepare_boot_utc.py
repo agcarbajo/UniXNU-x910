@@ -7,7 +7,9 @@ from x910_prepare_boot_dependency_observer import clock
 
 def instrument(text,header):
     text=clock(text)
-    text=one(text,'\nvoid\nclock_initialize_calendar(void)', '\n#include "'+str(header)+'"\nvoid\nclock_initialize_calendar(void)')
+    text=one(text,'\nvoid\nclock_get_calendar_microtime(', '\n#include "'+str(header)+'"\nvoid\nclock_get_calendar_microtime(')
+    text=one(text,'\tclock_get_calendar_absolute_and_microtime(secs, microsecs, NULL);',
+        '\tclock_get_calendar_absolute_and_microtime(secs, microsecs, NULL);\n\tx910_boot_utc_early(clock_boottime != 0, secs, microsecs);')
     return one(text,'\tPEGetUTCTimeOfDay(&secs, &microsecs);', '\tPEGetUTCTimeOfDay(&secs, &microsecs);\n\tx910_boot_utc_fallback(&secs, &microsecs);')
 
 def main():

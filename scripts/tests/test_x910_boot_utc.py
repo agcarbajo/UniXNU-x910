@@ -19,12 +19,14 @@ class BootUTCTests(unittest.TestCase):
  def test_fallback_preserves_valid_clock_and_rejects_bad_seed(self):
   code=r'''
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 #include <assert.h>
 typedef uint64_t clock_sec_t;typedef unsigned clock_usec_t;typedef void *DTEntry;
 #define kSuccess 1
-static uint64_t seed;static int present=1;static unsigned length=8,reads;
+static uint64_t seed,uptime;static unsigned uptime_us;static int present=1;static unsigned length=8,reads;
+static void clock_get_system_microtime(clock_sec_t*s,clock_usec_t*u){*s=uptime;*u=uptime_us;}
 static int SecureDTLookupEntry(void*p,const char*s,DTEntry*e){(void)p;assert(!strcmp(s,"/chosen"));*e=(void*)1;return present?1:-1;}
 static int SecureDTGetProperty(DTEntry e,const char*s,const void**p,unsigned*n){(void)e;assert(!strcmp(s,"unixnu-utc-seconds"));reads++;*p=&seed;*n=length;return 1;}
 #include "HEADER"
@@ -35,7 +37,13 @@ int main(void){
  present=1;length=4;x910_boot_utc_fallback(&secs,&us);assert(secs==0 && us==123);
  length=8;seed=0;x910_boot_utc_fallback(&secs,&us);assert(secs==0 && us==123);
  seed=4102444800ULL;x910_boot_utc_fallback(&secs,&us);assert(secs==0 && us==123);
- seed=1794621088;x910_boot_utc_fallback(&secs,&us);assert(secs==seed && us==0);
+ seed=1794621088;uptime=2;uptime_us=456;
+ secs=0;us=0;x910_boot_utc_early(false,&secs,&us);assert(secs==seed+2 && us==456 && x910_utc_seed_used==0);
+ uptime=30;secs=0;us=0;x910_boot_utc_early(false,&secs,&us);assert(secs==seed+30 && us==456);
+ secs=22;us=33;x910_boot_utc_early(true,&secs,&us);assert(secs==22 && us==33);
+ secs=1794629999;us=9;x910_boot_utc_early(false,&secs,&us);assert(secs==1794629999 && us==9);
+ uptime=604801;secs=0;us=123;x910_boot_utc_early(false,&secs,&us);assert(secs==0 && us==123);
+ uptime=30;secs=0;x910_boot_utc_fallback(&secs,&us);assert(secs==seed+30 && us==456);
  secs=0;us=9;seed++;x910_boot_utc_fallback(&secs,&us);assert(secs==0 && us==9);
 }
 '''.replace('HEADER',str(ROOT/'diagnostics/iokit-observer/boot_utc.h'))
