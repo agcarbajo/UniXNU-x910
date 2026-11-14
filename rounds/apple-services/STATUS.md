@@ -1,5 +1,29 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Executed boot dependencies — absent IOAES, zero UTC (2026-11-14)
+
+A bounded caller-filtered boot probe in the original FairPlay driver records
+calendar seconds **0** and four completed **IOAESAccelerator lookups returning
+no service**. The snapshot is complete and per-kind capture unsaturated. The
+daemon's provider/context words are non-null before and after selector 21;
+its operation status remains -42402. These findings establish executed
+initialization gaps, not which one causes the status. Full-process syscall
+metadata has not found a conclusive earlier error. Use28 was restored after
+both rounds. Next: controlled real-UTC boot handoff, with native crypto and
+service responses unchanged; IOAES compatibility remains open.
+
+## Current measured provider status — -42402 (2026-11-14)
+
+The original selector-21 action returns transport success but embeds its
+provider's int32 status at output +0x224. A bounded, class/size-guarded four-byte
+observer measured **-42402** in three daemon lifetimes before clean exit.
+The meaning remains unproven. Original native app logs separately report
+hardware-info failure -42023 and token encoding failure. No account login is
+justified by these results. The public-model product-id experiment did not
+change the provider status and was restored to use28; it is not a fix. The next
+diagnostic observes process initialization and provider/context non-nullness.
+See the [consolidated local observations](../../docs/notes/x910-fairplay-iokit-observed-20261113.md).
+
 ## Current local blocker — native FairPlay hardware-info request (2026-11-13)
 
 See the [native AMS/CoreLocation follow-up](../../docs/notes/x910-fairplay-iokit-observed-20261113.md#native-ams-and-corelocation-follow-up).

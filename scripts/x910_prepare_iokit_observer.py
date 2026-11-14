@@ -23,7 +23,7 @@ def one(text, old, new):
         raise ValueError('source shape mismatch: ' + old[:70])
     return text.replace(old, new, 1)
 
-def instrument(source, header):
+def instrument(source, header, dispatch_metadata=True, protocol_status=False):
     source = one(source, 'extern "C" void proc_selfname(char * buf, int size);',
                  'extern "C" void proc_selfname(char * buf, int size);\n#include "' + str(header) + '"')
     # Only the reviewed synchronous fixed-output path is measured this round.
@@ -56,7 +56,15 @@ def instrument(source, header):
             body = one(body, '\t\tret = client->callExternalMethod(', '\t\ttrace.phase(5);\n\t\tret = client->callExternalMethod(')
             body = one(body, '\t\tret = client->callExternalMethod( selector, &args );',
                 '\t\ttrace.shape(6, (uint32_t)args.structureOutputSize, (uint32_t)args.structureOutputDescriptorSize);\n\t\tret = client->callExternalMethod( selector, &args );\n\t\ttrace.shape(7, (uint32_t)args.structureOutputSize, (uint32_t)args.structureOutputDescriptorSize);')
+        if operation == 2 and protocol_status:
+            body = one(body, '\t\ttrace.phase(5);',
+                '\t\ttrace.phase(5);\n\t\tconst bool x910_expected = selector == 21 && !strcmp(client->getMetaClass()->getClassName(), "com_apple_driver_FairPlayIOKitUserClient");\n\t\tconst uint32_t x910_object_size = x910_expected ? client->getMetaClass()->getClassSize() : 0;\n\t\ttrace.protocol_context(5, client, x910_object_size, x910_expected);')
+            body = one(body, '\t\ttrace.shape(7, (uint32_t)args.structureOutputSize, (uint32_t)args.structureOutputDescriptorSize);',
+                '\t\ttrace.shape(7, (uint32_t)args.structureOutputSize, (uint32_t)args.structureOutputDescriptorSize);\n\t\ttrace.protocol_status(ret, args.structureOutput, (uint32_t)args.structureOutputSize, args.structureOutputDescriptor == nullptr, x910_expected);\n\t\ttrace.protocol_context(9, client, x910_object_size, x910_expected);')
         source = source[:brace] + body + source[end:]
+    if dispatch_metadata:
+        source = one(source, '\tipcEnter(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);',
+                     '\tx910_dispatch_target(this, selector, uc2022);\n\tipcEnter(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);')
     return source
 
 
@@ -65,6 +73,8 @@ def main():
     p.add_argument('--source', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--compile-db', type=Path)
+    p.add_argument("--no-dispatch-metadata", action="store_true")
+    p.add_argument("--protocol-status", action="store_true")
     a = p.parse_args()
     if a.out.exists():
         raise SystemExit('output must be new; preserve previous experiments')
@@ -73,7 +83,7 @@ def main():
     shutil.copy2(a.source, a.out / 'IOUserClient.before.cpp')
     shutil.copy2(header, a.out / 'observer.h')
     before = a.source.read_text()
-    after = instrument(before, a.out.resolve() / 'observer.h')
+    after = instrument(before, a.out.resolve() / 'observer.h', not a.no_dispatch_metadata, a.protocol_status)
     candidate = a.out.resolve() / 'IOUserClient.cpp'
     candidate.write_text(after)
     (a.out / 'observer.patch').write_text(''.join(difflib.unified_diff(before.splitlines(True), after.splitlines(True), fromfile='a/iokit/Kernel/IOUserClient.cpp', tofile='b/iokit/Kernel/IOUserClient.cpp')))

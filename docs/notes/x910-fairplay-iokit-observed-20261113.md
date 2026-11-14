@@ -48,6 +48,94 @@ Subsequent completed CoreLocation/Mescal rounds restored all five use28 files.
 Private evidence stays under `~/x910-work/amsdirect-20261113/` (0700); no native
 catalog success, protected playback or account login is claimed.
 
+### Caller and internal-boundary narrowing
+
+Two selected daemon lifetimes per boot now unwind successfully at selector 21
+(nine frames, including three offsets inside the original executable) and exit
+(five frames, none inside that executable, with a valid main-image base).
+The original executable remains untouched; its flattened control flow has not
+been reconstructed and the exit condition is still unproven.
+
+The original 24A446 fixed-output wrapper and native wrapper agree on argument
+version 2, 248-byte span, and eleven relevant scalar/structure field offsets.
+Both callExternalMethod implementations use byte 0x9b bit 1, with legacy/new
+virtual slots 0x540/0x5d0. No argument-layout patch is justified by these checks.
+
+Copied AES adapters preserve every original provider call/result; their only
+addition is an integer-return observer. Copied registry methods preserve object
+identity, ownership and locks, recording only fixed /product path/property
+availability. No AES-adapter or selected registry events appeared first in the
+selector-21 caller window, then in the two daemons' broader synchronous IOKit
+initialization windows. This excludes neither other threads nor internal crypto
+implementations. All snapshots were complete and unsaturated. Every completed
+round restored use28 and returned to TWRP.
+
+The local diagnostic ADT lacks product-id; the same-board public 24A446 firmware
+contains it. No observed query supports attributing the failure to that omission,
+and no product-id or device identity has been added. Next, code-pointer metadata
+identifies the actual selected UserClient implementation before its original
+authenticated virtual call; only module-relative offsets are retained.
+
+### Confirmed inner provider error, separate from transport success
+
+Runtime vtable metadata resolves through the **relocated native kernel** to
+IOUserClient::externalMethod, then the original FairPlay UserClient's legacy
+method table. The RELEASE fileset reference is a naming/matching input, not a
+second running kernel. Initial region-only labels must be resolved against the
+emitted fileset before attributing them to a module.
+
+The original selector-21 action accepts 552-byte input/output structures, calls
+the provider, stores that provider's int32 result at output offset **0x224**, and
+then returns transport status 0. A guarded observer reads **only that status
+word**, with exact size, in-band, successful-transport and class checks. An
+optimized ASan/UBSan test leaves the other 548 bytes unreadable and verifies
+unchanged output and return behavior. On hardware, three observed daemon
+lifetimes consistently reported **0xffff5a5e (-42402)** before clean exit.
+No public error meaning has been established; the Mac security tool also labels
+it unknown. Do not reinterpret transport success as successful initialization,
+or infer that account credentials will resolve this error.
+
+A separate controlled ADT candidate copied only the non-unique product-id from
+the same public j820ap/24A446/iPad17,3 firmware configuration. Exact inverse-byte
+comparison preserved every other ADT byte, including both X910-LOCAL serial
+fields. The runtime registry reported the expected 20-byte data property, but
+provider status remained -42402 and the daemon still exited. The helper lost
+communication during network readiness, so native catalogs were not validated
+in that round. Use28 was restored and verified; this is **not a qualified fix**
+and the following diagnostic returns to the original diagnostic ADT.
+
+Next capture begins at the original exec name activation for two daemon
+lifetimes, recording syscall/trap numbers and statuses without arguments. It
+also records only non-nullness of the original UserClient's provider/context
+words (known offsets, class-size guard), never their values or contents. This
+will distinguish missing connection state from an earlier initialization error.
+
+### Full process metadata and real driver boot dependencies
+
+The first two daemon lifetimes were observed from exec through clean exit in a
+complete unsaturated 1748-event snapshot. Provider and context are non-null both
+before and after selector 21, which still reports -42402. Early syscall errors
+include expected probes: sys_crossarch_trap ENOTSUP and gettid ESRCH for a thread
+without credential override. workq_kernreturn's -2 is EJUSTRETURN, not a POSIX
+failure; the report now separates that kernel convention. Missing open/sysctl
+results and Mach receive timeouts alone do not establish causality; no filenames,
+MIB values, arguments or message data were collected.
+
+A separate static 16-slot boot observer, gated by caller code range validated
+against the emitted original FairPlay text, records **calendar seconds 0** and
+four completed **IOAESAccelerator lookups with no service** before the helper
+snapshot. The per-kind capture is unsaturated. These are actual executed calls,
+not inferences from imports. They do not yet establish which dependency caused
+-42402. TWRP's UTC agrees with host UTC within seconds, while its Qualcomm RTC
+counter is relative rather than Unix epoch. Both completed rounds restored use28.
+
+A copied clock-unit experiment now provides a one-shot /chosen UTC handoff only
+when PEGetUTCTimeOfDay returns zero. The seed is refreshed from the Mac's real
+UTC immediately before installing the diagnostic ADT; existing time setters,
+valid platform time, TLS/authentication and FairPlay checks remain unchanged.
+This corrects a missing RTC integration, not certificate validation. Bounds,
+missing-property and one-shot tests pass. Hardware outcome is still pending.
+
 ## Follow-up: post-IOKit exit and AMS controls
 
 Three further signed-out, sequential hardware rounds tested the post-selector-21

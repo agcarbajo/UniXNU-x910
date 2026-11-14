@@ -90,6 +90,8 @@ class ObserverTests(unittest.TestCase):
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/mman.h>
+#include <unistd.h>
 static bool fail_allocation;
 static void *IOMallocZero(size_t n) { return fail_allocation ? nullptr : calloc(1,n); }
 static void IOFree(void *p, size_t) { free(p); }
@@ -101,6 +103,7 @@ static int proc_selfpid() { return test_pid; }
 static void *current_thread() { return nullptr; }
 static uint64_t thread_tid(void *) { return 123; }
 static uint64_t mach_absolute_time() { return 1234; }
+extern "C" { uintptr_t vm_kernel_slide=0; }
 struct fake_task { uintptr_t mach_header_vm_address = 0x100000000; } task;
 extern "C" uintptr_t x910_post_main_base(void) { return task.mach_header_vm_address; }
 struct backtrace_user_info { int btui_error; };
@@ -117,6 +120,23 @@ static int copy_out(sysctl_req *r, const void *p, int n) { r->out.append((const 
 #define SYSCTL_PROC(...)
 #include "OBSERVER_HEADER"
 int main() {
+  uint32_t module=99,offset=99;
+  x910_dispatch_classify(0xfffffe0008c61670ULL+0x1234,&module,&offset);
+  assert(module==0 && offset==0);
+  x910_dispatch_classify(0xfffffff007004000ULL+0x1234,&module,&offset);
+  assert(module==2 && offset==0x1234);
+  x910_dispatch_classify(0x1234,&module,&offset); assert(module==0 && offset==0);
+  vm_kernel_slide=0x100000;
+  x910_dispatch_classify(0xfffffff009c61670ULL+0x100000,&module,&offset);
+  assert(module==2 && offset==0x2c5d670);vm_kernel_slide=0;
+  uintptr_t fp_caller=0xfffffff009c61670ULL+0x20;
+  assert(x910_boot_caller(fp_caller)==1 && x910_boot_caller(0x1234)==0);
+  x910_boot_clock(0x1234,0);assert(x910_boot_count==0);
+  x910_boot_clock(fp_caller,0);assert(x910_boot_count==1 && x910_boot_events[0].value==0);
+  std::thread bootio([&]{for(int i=0;i<30;i++)x910_boot_io_event(fp_caller,9,1);});
+  std::thread bootclock([&]{for(int i=0;i<30;i++)x910_boot_clock(fp_caller,1794600000);});
+  bootio.join();bootclock.join();assert(x910_boot_count==16 && x910_boot_fullmask==6);
+  for(unsigned i=0;i<16;i++)assert(x910_boot_events[i].ready==1 && x910_boot_events[i].caller==0x20);
   const uint32_t values[] = {0,1,0xe00002c2u,0xffffffffu,0x7fffffffu};
   for(auto v: values) { X910IOTrace t(1,0); assert((uint32_t)t.finish((int32_t)v) == v); }
   assert(x910_io_count == 0); // Exact process filtering; no records for control.
@@ -158,6 +178,64 @@ int main() {
   assert(x910_io_events[x910_io_count-2].operation==9);
   assert(x910_io_events[x910_io_count-2].transport==16);
   assert(x910_io_events[x910_io_count-1].transport==8);
+  before=x910_io_count; x910_crypto_event(1,7); assert(x910_io_count==before);
+  { X910IOTrace t(2,21); t.phase(5);
+    before=x910_io_count; x910_crypto_event(1,0xe00002c2u);
+    assert(x910_io_count==before+1 && x910_io_events[before].operation==12);
+    assert(x910_io_events[before].transport==0xe00002c2u);
+    test_pid=999; before=x910_io_count; x910_crypto_event(2,0); assert(x910_io_count==before);
+    test_pid=42; assert(t.finish(-7)==-7);
+  }
+  before=x910_io_count; x910_crypto_event(2,0); assert(x910_io_count==before);
+  { X910IOTrace t(1,0); t.phase(2); before=x910_io_count;
+    x910_registry_event(1,0); assert(x910_io_count==before+1);
+    assert(x910_io_events[before].operation==14 && x910_io_events[before].transport==0);
+    assert(t.finish(0)==0);
+  }
+  before=x910_io_count; x910_registry_event(2,1); assert(x910_io_count==before);
+  { X910IOTrace t(2,22); t.phase(5); before=x910_io_count;
+    x910_registry_event(2,7); assert(x910_io_count==before+1 && x910_io_events[before].transport==1);
+    assert(t.finish(-7)==-7);
+  }
+  { // The payload bytes are unreadable; only the verified status word is accessible.
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    void *area=mmap(nullptr,page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    assert(area!=MAP_FAILED);
+    uint8_t *output=(uint8_t*)area+page-0x224;
+    uint32_t code=0xe00002c9u; memcpy(output+0x224,&code,4);
+    assert(mprotect(area,page,PROT_NONE)==0);
+    X910IOTrace t(2,21);t.protocol_status(0,output,0x228,true,true);
+    auto &status_event=x910_io_events[x910_io_count-1];
+    assert(status_event.operation==16 && status_event.phase==9 && status_event.transport==code && status_event.valid==1);
+    t.protocol_status(-7,output,0x228,true,true);assert(x910_io_events[x910_io_count-1].valid==0);
+    t.protocol_status(0,output,0x227,true,true);assert(x910_io_events[x910_io_count-1].valid==0);
+    t.protocol_status(0,output,0x228,false,true);assert(x910_io_events[x910_io_count-1].valid==0);
+    t.protocol_status(0,output,0x228,true,false);assert(x910_io_events[x910_io_count-1].valid==0);
+    assert(t.finish(-7)==-7);assert(mprotect(area,page,PROT_READ|PROT_WRITE)==0);
+    for(unsigned j=0;j<0x224;++j)assert(output[j]==0);
+    uint32_t after_status=0;memcpy(&after_status,output+0x224,4);assert(after_status==code);
+    memset(area,0,page*2);
+    uint8_t *object=(uint8_t*)area+page-0xd8;
+    uintptr_t provider=0x12345678,context=0x87654321;
+    memcpy(object+0xd8,&provider,8);memcpy(object+0xe0,&context,8);
+    assert(mprotect(area,page,PROT_NONE)==0);
+    t.protocol_context(5,object,0xe8,true);
+    auto &context_event=x910_io_events[x910_io_count-1];
+    assert(context_event.operation==17 && context_event.valid==1 && context_event.transport==1 && context_event.result==1);
+    t.protocol_context(9,object,0xe7,true);assert(x910_io_events[x910_io_count-1].valid==0);
+    t.protocol_context(9,(void*)1,0xe8,false);assert(x910_io_events[x910_io_count-1].valid==0);
+    assert(mprotect(area,page,PROT_READ|PROT_WRITE)==0);
+    uintptr_t saved=0;memcpy(&saved,object+0xe0,8);assert(saved==context);
+    assert(munmap(area,page*2)==0);
+  }
+  x910_pre_arm(101);x910_pre_arm(102);x910_pre_arm(103);
+  test_pid=101;before=x910_io_count;x910_post_event(3,9,5,2);
+  assert(x910_io_count==before+2 && x910_io_events[before].operation==18);
+  assert(x910_io_events[before+1].operation==3 && x910_io_events[before+1].transport==2);
+  test_pid=103;before=x910_io_count;x910_post_event(3,9,5,2);assert(x910_io_count==before);
+  test_pid=101;x910_post_event(5,9,1,0);before=x910_io_count;
+  x910_post_event(3,9,5,2);assert(x910_io_count==before);
+  test_pid=42;
   std::vector<std::thread> writers;
   for(int i=0;i<8;++i) writers.emplace_back([] { for(int j=0;j<200;++j) {
     X910IOTrace t(2,3); assert(t.finish(-1)==-1);
@@ -172,7 +250,7 @@ int main() {
 }
 '''.replace('OBSERVER_HEADER', str(ROOT/'diagnostics/iokit-observer/observer.h'))
             (p/'test.cpp').write_text(unit)
-            subprocess.run([compiler, '-std=c++17', '-pthread', '-fsanitize=address,undefined', '-I', str(p), str(p/'test.cpp'), '-o', str(p/'test')], check=True, capture_output=True)
+            subprocess.run([compiler, '-std=c++17', '-O2', '-pthread', '-fsanitize=address,undefined', '-I', str(p), str(p/'test.cpp'), '-o', str(p/'test')], check=True, capture_output=True)
             subprocess.run([str(p/'test')], check=True, capture_output=True)
 
 if __name__ == '__main__':

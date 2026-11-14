@@ -8,6 +8,19 @@ import re
 
 ROW=re.compile(r'iokitdiag seq=(\d+) tick=(\d+) pid=(\d+) op=(\d+) phase=(\d+) arg=(\d+) kr=(0x[0-9a-f]+) result=(0x[0-9a-f]+) valid=([01]) tid=(\d+)')
 
+def analyze_boot(text):
+    header=re.search(r'boot_v1 count=(\d+) fullmask=(\d+)',text)
+    if not header:return {'status':'UNAVAILABLE'}
+    rows=[]
+    for seq,kind,phase,caller,tick,value in re.findall(r'bootseq=(\d+) kind=(\d+) phase=(\d+) caller=(0x[0-9a-f]+) tick=(\d+) value=(\d+)',text):
+        entry={'sequence':int(seq),'kind':int(kind),'phase':int(phase),'caller_code_offset':caller}
+        if kind=='1':entry.update(operation='IOAESAccelerator_lookup',result_available=phase=='9',service_present=bool(int(value)) if phase=='9' else None)
+        elif kind=='2':entry.update(operation='calendar_seconds',result_available=phase=='9',seconds=int(value) if phase=='9' else None)
+        rows.append(entry)
+    return {'status':'COMPLETE' if [r['sequence'] for r in rows]==list(range(int(header[1]))) else 'INCOMPLETE',
+        'io_saturated':bool(int(header[2])&2),'clock_saturated':bool(int(header[2])&4),'events':rows,
+        'scope':'first eight observations per kind, original FairPlay executable caller range only; no arguments or service data'}
+
 def public_names(root):
     names={}
     for line in (root/'bsd/kern/syscalls.master').read_text().splitlines():
@@ -32,13 +45,13 @@ def analyze(text, names=None,traps=None,errors=None):
     rows=[]
     for m in ROW.finditer(text):
         seq,tick,pid,op,phase,arg,kr,result,valid,tid=m.groups()
-        row=dict(seq=int(seq),tick=int(tick),pid=pid,op=int(op),phase=int(phase),number=int(arg),status=int(kr,16),aux=int(result,16),tid=tid)
+        row=dict(seq=int(seq),tick=int(tick),pid=pid,op=int(op),phase=int(phase),number=int(arg),status=int(kr,16),aux=int(result,16),valid=valid=='1',tid=tid)
         rows.append(row);groups[pid].append(row)
     out={'status':'COMPLETE_SNAPSHOT' if [x['seq'] for x in rows]==list(range(int(header[1]))) else 'INCOMPLETE_SNAPSHOT',
          'events':int(header[1]),'full':header[2]=='1','allocation_failed':header[3]=='1',
-         'raw_identifiers_exported':False,'processes':[]}
+         'raw_identifiers_exported':False,'processes':[],'boot_dependencies':analyze_boot(text)}
     for pid,events in groups.items():
-        if not any(x['op']==8 for x in events):continue
+        if not any(x['op'] in (8,12,14,15,16,17,18) for x in events):continue
         tids={};trace=[];failures=Counter()
         for x in events:
             if x['op'] not in (3,4,5,7,8):continue
@@ -49,13 +62,23 @@ def analyze(text, names=None,traps=None,errors=None):
             if x['op']==7:item['port_present']=bool(x['status'])
             else:
                 item['status']=hex(x['status'])
-                if x['phase']==9 and x['status'] and x['op'] in (3,4):
+                if x['op']==3 and x['status'] in (0xffffffff,0xfffffffe):
+                    item['return_convention']='ERESTART' if x['status']==0xffffffff else 'EJUSTRETURN'
+                elif x['phase']==9 and x['status'] and x['op'] in (3,4):
                     labels=[s for s in errors.get(x['status'],[]) if (s.startswith('E') if x['op']==3 else not s.startswith('E'))]
                     item['status_names']=labels
                     failures[(x['op'],x['number'],hex(x['status']))]+=1
             trace.append(item)
         out['processes'].append({'ordinal':len(out['processes'])+1,'exit1_requested':any(x['op']==5 for x in events),
+            'sample_from_exec':any(x['op']==18 for x in events),
+            'checkpoint_reached':any(x['op']==8 for x in events),
+            'provider_context':[{'phase':'before' if x['phase']==5 else 'after','available':x['valid'],'provider_nonnull':bool(x['status']) if x['valid'] else None,'context_nonnull':bool(x['aux']) if x['valid'] else None} for x in events if x['op']==17],
+            'selector21_reported_statuses':[{'status':hex(x['status']),'field_available':x['phase']==9} for x in events if x['op']==16],
+            'dispatch_client_flags':[{'selector':x['number'],'fairplay_client_class':bool(x['status']),'userclient_2022':bool(x['aux'])} for x in events if x['op']==15 and x['phase']==0],
+            'dispatch_targets':[{'selector':x['aux'],'module':{1:'reference_fairplay_text_range',2:'emitted_kernel_region'}.get(x['number'],'unclassified'),'code_offset':hex(x['status']) if x['number'] in (1,2) else None} for x in events if x['op']==15 and x['phase']==1],
+            'registry_availability':[{'lookup':{1:'product_entry',2:'product_id'}.get(x['number'],'unknown'),'present':bool(x['status'])} for x in events if x['op']==14],
             'exit1_statuses':[hex(x['status']) for x in events if x['op']==5],
+            'internal_crypto_results':[{'operation':{1:'aes_decrypt_key',2:'aes_decrypt_cbc'}.get(x['number'],'unknown'),'status':hex(x['status'])} for x in events if x['op']==12],
             'exit_unwind':[{'frames_examined':x['number'],'error':x['status'],'base_present':bool(x['aux'])} for x in events if x['op']==10 and x['phase']==0],
             'checkpoint_unwind':[{'frames_examined':x['number'],'error':x['status'],'base_present':bool(x['aux'])} for x in events if x['op']==11 and x['phase']==0],
             'checkpoint_executable_offsets':[{'frame':x['number'],'offset':hex(x['status'])} for x in events if x['op']==11 and x['phase']==1],

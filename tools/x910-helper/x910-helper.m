@@ -3299,6 +3299,12 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"homebutton"]) { touchBoost(); homeButton();
         } else if ([cmd isEqualToString:@"killproc"] && w.count > 1) { killProc(w[1]);
         } else if ([cmd isEqualToString:@"restoreicons"] && w.count > 1) { restoreIcons(w[1]);
+        } else if ([cmd isEqualToString:@"product-meta"] && w.count == 1) {
+            io_registry_entry_t e=IORegistryEntryFromPath(kIOMainPortDefault,"IODeviceTree:/product");
+            CFTypeRef value=e?IORegistryEntryCreateCFProperty(e,CFSTR("product-id"),kCFAllocatorDefault,0):NULL;
+            BOOL data=value && CFGetTypeID(value)==CFDataGetTypeID();
+            report(@"productmeta node_present=%d property_present=%d data_type=%d byte_count=%ld",e!=0,value!=NULL,data,data?(long)CFDataGetLength(value):0L);
+            if(value)CFRelease(value);if(e)IOObjectRelease(e);
         } else if ([cmd isEqualToString:@"ioprop"] && w.count > 2) {
             // gest15 (rot2): one property of an IODeviceTree entry (the kernel publishes x910-fastrpc-stats/-text on /chosen): its bytes
             // as little-endian int32s and as text.

@@ -6,6 +6,7 @@
 #include <mach/mach_time.h>
 #include <kern/thread.h>
 #include <kern/backtrace.h>
+#include <ptrauth.h>
 #define X910_IO_CAPACITY 2048
 
 struct X910IOEvent {
@@ -53,6 +54,40 @@ x910_io_record(uint32_t pid, uint32_t operation, uint32_t phase,
     __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
 }
 
+extern "C" uintptr_t vm_kernel_slide;
+struct X910BootEvent { uint64_t time; uint32_t kind, phase, caller, value, ready; };
+static X910BootEvent x910_boot_events[16];
+static uint32_t x910_boot_count, x910_boot_kind_count[3], x910_boot_fullmask;
+static bool x910_boot_offset(uintptr_t caller, uint32_t *offset) {
+    caller = (uintptr_t)ptrauth_strip((void *)caller, ptrauth_key_return_address);
+    // Validated against the actual emitted FairPlay __text before each boot.
+    uintptr_t base = UINT64_C(0xfffffff007004000) + vm_kernel_slide + UINT64_C(0x2c5d670);
+    if (caller < base || caller - base >= UINT64_C(0x238d3c)) { return false; }
+    *offset = (uint32_t)(caller - base); return true;
+}
+extern "C" int x910_boot_caller(uintptr_t caller);
+extern "C" int x910_boot_caller(uintptr_t caller) { uint32_t off; return x910_boot_offset(caller, &off); }
+static void x910_boot_record(uintptr_t caller, uint32_t kind, uint32_t phase, uint32_t value) {
+    if (kind < 1 || kind > 2) { return; }
+    uint32_t off, count = __atomic_load_n(&x910_boot_kind_count[kind], __ATOMIC_RELAXED);
+    if (!x910_boot_offset(caller, &off)) { return; }
+    do {
+        if (count >= 8) { __atomic_fetch_or(&x910_boot_fullmask, 1U << kind, __ATOMIC_RELAXED); return; }
+    } while (!__atomic_compare_exchange_n(&x910_boot_kind_count[kind], &count, count + 1,
+        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    uint32_t slot = __atomic_fetch_add(&x910_boot_count, 1, __ATOMIC_ACQ_REL);
+    if (slot >= 16) { return; }
+    X910BootEvent *e = &x910_boot_events[slot];
+    e->time = mach_absolute_time(); e->kind = kind; e->phase = phase; e->caller = off; e->value = value;
+    __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
+}
+extern "C" void x910_boot_io_event(uintptr_t caller, uint32_t phase, uint32_t present);
+extern "C" void x910_boot_io_event(uintptr_t caller, uint32_t phase, uint32_t present) { x910_boot_record(caller, 1, phase, present != 0); }
+extern "C" void x910_boot_clock(uintptr_t caller, uint64_t seconds);
+extern "C" void x910_boot_clock(uintptr_t caller, uint64_t seconds) {
+    x910_boot_record(caller, 2, seconds <= UINT32_MAX ? 9 : 0, seconds <= UINT32_MAX ? (uint32_t)seconds : 0);
+}
+
 static int
 x910_io_read SYSCTL_HANDLER_ARGS
 {
@@ -76,12 +111,110 @@ x910_io_read SYSCTL_HANDLER_ARGS
         }
         error = SYSCTL_OUT(req, line, n);
     }
+    if (!error) {
+        uint32_t boot_count = __atomic_load_n(&x910_boot_count, __ATOMIC_ACQUIRE);
+        n = snprintf(line, sizeof(line), "boot_v1 count=%u fullmask=%u\n", boot_count,
+            __atomic_load_n(&x910_boot_fullmask, __ATOMIC_RELAXED));
+        error = SYSCTL_OUT(req, line, n);
+        for (uint32_t i = 0; !error && i < boot_count && i < 16; ++i) {
+            const X910BootEvent *e = &x910_boot_events[i];
+            if (!__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) { n = snprintf(line, sizeof(line), "bootseq=%u pending=1\n", i); }
+            else { n = snprintf(line, sizeof(line), "bootseq=%u kind=%u phase=%u caller=0x%x tick=%llu value=%u\n", i,e->kind,e->phase,e->caller,(unsigned long long)e->time,e->value); }
+            error = SYSCTL_OUT(req, line, n);
+        }
+    }
     if (!error) { error = SYSCTL_OUT(req, "", 1); }
     return error;
 }
 SYSCTL_PROC(_kern, OID_AUTO, x910_iokit_observer,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 0, x910_io_read, "A", "Bounded port IOKit diagnostic, no payloads");
+
+// Scope numeric internal-call results to the IOKit initialization calls of
+// two original-daemon lifetimes, on the SAME thread. No arguments are read.
+struct X910InitScope { uint32_t pid, active; uint64_t tid; };
+static X910InitScope x910_init_scope[2];
+static void x910_init_scope_enter(unsigned i) {
+    uint32_t inactive = 0;
+    if (__atomic_compare_exchange_n(&x910_init_scope[i].active, &inactive, 2,
+            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&x910_init_scope[i].tid, thread_tid(current_thread()), __ATOMIC_RELAXED);
+        __atomic_store_n(&x910_init_scope[i].active, 1, __ATOMIC_RELEASE);
+    }
+}
+static void x910_init_scope_begin(uint32_t pid) {
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t seen = __atomic_load_n(&x910_init_scope[i].pid, __ATOMIC_ACQUIRE);
+        if (seen == pid) { x910_init_scope_enter(i); return; }
+        if (!seen && __atomic_compare_exchange_n(&x910_init_scope[i].pid, &seen, pid,
+                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            x910_init_scope_enter(i); return;
+        }
+        if (seen == pid) { x910_init_scope_enter(i); return; }
+    }
+}
+static void x910_init_scope_end(uint32_t pid) {
+    for (unsigned i = 0; i < 2; ++i) {
+        if (__atomic_load_n(&x910_init_scope[i].active, __ATOMIC_ACQUIRE) == 1 &&
+            __atomic_load_n(&x910_init_scope[i].pid, __ATOMIC_RELAXED) == pid &&
+            __atomic_load_n(&x910_init_scope[i].tid, __ATOMIC_RELAXED) == thread_tid(current_thread())) {
+            __atomic_store_n(&x910_init_scope[i].active, 0, __ATOMIC_RELEASE);
+        }
+    }
+}
+static bool x910_current_scope(uint32_t *observed_pid) {
+    if (!__atomic_load_n(&x910_io_events, __ATOMIC_ACQUIRE)) { return false; }
+    if (__atomic_load_n(&x910_init_scope[0].active, __ATOMIC_ACQUIRE) != 1 &&
+        __atomic_load_n(&x910_init_scope[1].active, __ATOMIC_ACQUIRE) != 1) { return false; }
+    uint32_t pid = (uint32_t)proc_selfpid();
+    for (unsigned i = 0; i < 2; ++i) {
+        if (__atomic_load_n(&x910_init_scope[i].active, __ATOMIC_ACQUIRE) == 1 &&
+            __atomic_load_n(&x910_init_scope[i].pid, __ATOMIC_RELAXED) == pid &&
+            __atomic_load_n(&x910_init_scope[i].tid, __ATOMIC_RELAXED) == thread_tid(current_thread())) {
+            *observed_pid = pid; return true;
+        }
+    }
+    return false;
+}
+static void x910_internal_event(uint32_t operation, uint32_t number, uint32_t status) {
+    uint32_t pid;
+    // Exact daemon name checked at scope entry; no allocation or lock here.
+    if (x910_current_scope(&pid)) { x910_io_record(pid, operation, 9, number, status, 0, 0); }
+}
+static void x910_dispatch_classify(uintptr_t code, uint32_t *module, uint32_t *offset) {
+    // The fileset relocates every component. Retain only an offset from the
+    // collection root; resolve module ownership using the emitted image later.
+    const uintptr_t collection = UINT64_C(0xfffffff007004000) + vm_kernel_slide;
+    *module = 0; *offset = 0;
+    if (code >= collection && code - collection < UINT64_C(0x8000000)) {
+        *module = 2; *offset = (uint32_t)(code - collection);
+    }
+}
+extern "C++" {
+template <typename Client>
+static void x910_dispatch_target(Client *client, uint32_t selector, bool version2022) {
+    uint32_t pid;
+    if (!x910_current_scope(&pid)) { return; }
+    const bool expected = !strcmp(client->getMetaClass()->getClassName(), "com_apple_driver_FairPlayIOKitUserClient");
+    x910_io_record(pid, 15, 0, selector, expected, version2022, 1);
+    // Read COPIES of vtable code-pointer metadata only. Never substitute them
+    // into dispatch: the original authenticated call below remains unchanged.
+    uintptr_t raw_table = 0; memcpy(&raw_table, client, sizeof(raw_table));
+    uintptr_t table = (uintptr_t)ptrauth_strip((void *)raw_table, ptrauth_key_asda);
+    uint32_t module = 0, offset = 0;
+    if ((table >> 63) && !(table & 7)) {
+        uintptr_t raw_code = 0;
+        memcpy(&raw_code, (const char *)table + (version2022 ? 0x5d0 : 0x540), sizeof(raw_code));
+        uintptr_t code = (uintptr_t)ptrauth_strip((void *)raw_code, ptrauth_key_asia);
+        x910_dispatch_classify(code, &module, &offset);
+    }
+    x910_io_record(pid, 15, 1, module, offset, selector, 1);
+}
+} // C++ linkage for the read-only diagnostic template
+extern "C" void x910_crypto_event(uint32_t number, uint32_t status);
+extern "C" void x910_crypto_event(uint32_t number, uint32_t status) { x910_internal_event(12, number, status); }
+extern "C" void x910_registry_event(uint32_t number, uint32_t present);
+extern "C" void x910_registry_event(uint32_t number, uint32_t present) { x910_internal_event(14, number, present != 0); }
 
 // Only the first two successful selector-21 daemon lifetimes are armed.
 // finished slots are never reused; no syscall arguments or returned payloads.
@@ -100,6 +233,20 @@ static void x910_post_capture(uint32_t pid, uint32_t operation) {
         if (pc >= base && pc - base < 14532608 /* original __TEXT span */) {
             x910_io_record(pid, operation, 1, j, (uint32_t)(pc - base), 0, 0);
         }
+    }
+}
+static uint32_t x910_pre_pids[2], x910_pre_started[2], x910_pre_finished[2];
+extern "C" void x910_pre_arm(uint32_t pid);
+extern "C" void x910_pre_arm(uint32_t pid) {
+    // Called after the original exec name update. Atomics only: no allocation,
+    // logging, task inspection or permission changes inside image activation.
+    if (!pid) { return; }
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t seen = __atomic_load_n(&x910_pre_pids[i], __ATOMIC_ACQUIRE);
+        if (seen == pid) { return; }
+        if (!seen && __atomic_compare_exchange_n(&x910_pre_pids[i], &seen, pid,
+                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { return; }
+        if (seen == pid) { return; }
     }
 }
 static uint32_t x910_post_pids[2];
@@ -121,20 +268,29 @@ extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
     uint32_t number, uint32_t status);
 extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
     uint32_t number, uint32_t status) {
-    // Fast inactive path before the selector-21 checkpoint is reached.
-    if (!__atomic_load_n(&x910_post_pids[0], __ATOMIC_ACQUIRE)) { return; }
+    if (!__atomic_load_n(&x910_post_pids[0], __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&x910_pre_pids[0], __ATOMIC_ACQUIRE)) { return; }
     uint32_t pid = (uint32_t)proc_selfpid();
+    int pre = -1, post = -1;
     for (unsigned i = 0; i < 2; ++i) {
-        if (__atomic_load_n(&x910_post_pids[i], __ATOMIC_ACQUIRE) != pid ||
-            __atomic_load_n(&x910_post_finished[i], __ATOMIC_ACQUIRE)) { continue; }
-        char name[17] = {}; proc_selfname(name, sizeof(name));
-        if (strcmp(name, "fairplayd.A2")) { return; }
-        x910_io_record(pid, operation, phase, number, status, 0, 0);
-        if (operation == 5) {
-            __atomic_store_n(&x910_post_finished[i], 1, __ATOMIC_RELEASE);
-            x910_post_capture(pid, 10);
-        }
-        return;
+        if (__atomic_load_n(&x910_pre_pids[i], __ATOMIC_ACQUIRE) == pid &&
+            !__atomic_load_n(&x910_pre_finished[i], __ATOMIC_ACQUIRE)) { pre = (int)i; }
+        if (__atomic_load_n(&x910_post_pids[i], __ATOMIC_ACQUIRE) == pid &&
+            !__atomic_load_n(&x910_post_finished[i], __ATOMIC_ACQUIRE)) { post = (int)i; }
+    }
+    if (pre < 0 && post < 0) { return; }
+    char name[17] = {}; proc_selfname(name, sizeof(name));
+    if (strcmp(name, "fairplayd.A2")) { return; }
+    if (pre >= 0) {
+        uint32_t first = 0;
+        if (__atomic_compare_exchange_n(&x910_pre_started[pre], &first, 1,
+                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { x910_io_record(pid, 18, 0, 0, 0, 0, 0); }
+    }
+    x910_io_record(pid, operation, phase, number, status, 0, 0);
+    if (operation == 5) {
+        if (pre >= 0) { __atomic_store_n(&x910_pre_finished[pre], 1, __ATOMIC_RELEASE); }
+        if (post >= 0) { __atomic_store_n(&x910_post_finished[post], 1, __ATOMIC_RELEASE); }
+        x910_post_capture(pid, 10);
     }
 }
 
@@ -154,17 +310,46 @@ public:
         }
     }
     void phase(uint32_t p) const {
-        if (pid) { x910_io_record(pid, operation, p, argument, 0, 0, 0); }
+        if (pid) {
+            if ((operation == 1 && p == 2) || (operation == 2 && p == 5)) { x910_init_scope_begin(pid); }
+            x910_io_record(pid, operation, p, argument, 0, 0, 0);
+        }
     }
     void shape(uint32_t p, uint32_t inband, uint32_t descriptor) const {
         if (pid && operation == 2 && (argument == 21 || argument == 22 || argument == 23)) {
             x910_io_record(pid, 9, p, argument, inband, descriptor, 0);
         }
     }
+    void protocol_context(uint32_t phase, const void *client, uint32_t object_size,
+        bool expected_class) const {
+        if (!pid || operation != 2 || argument != 21) { return; }
+        if (!expected_class || !client || object_size < 0xe8) {
+            x910_io_record(pid, 17, phase, 21, 0, 0, 0); return;
+        }
+        // Original action loads provider/context words at +0xd8/+0xe0. Only
+        // non-nullness is retained, never their values or pointed-to contents.
+        uintptr_t provider = 0, context = 0;
+        memcpy(&provider, (const uint8_t *)client + 0xd8, sizeof(provider));
+        memcpy(&context, (const uint8_t *)client + 0xe0, sizeof(context));
+        x910_io_record(pid, 17, phase, 21, provider != 0, context != 0, 1);
+    }
+    void protocol_status(kern_return_t outer, const void *output, uint32_t size,
+        bool inband, bool expected_class) const {
+        if (!pid || operation != 2 || argument != 21) { return; }
+        // Original 24A446 selector-21 action stores its provider's int32 result
+        // at +0x224, then returns transport success. This is NOT payload data.
+        if (outer || !expected_class || !inband || !output || size != 0x228) {
+            x910_io_record(pid, 16, 0, 21, (uint32_t)outer, 0, 0); return;
+        }
+        uint32_t status = 0;
+        memcpy(&status, (const uint8_t *)output + 0x224, sizeof(status));
+        x910_io_record(pid, 16, 9, 21, status, 0, 1);
+    }
     void status(uint32_t p, kern_return_t result) const {
         if (pid) { x910_io_record(pid, operation, p, argument, 0, (uint32_t)result, 1); }
     }
     kern_return_t finish(kern_return_t kr) const {
+        if (pid && (operation == 1 || operation == 2)) { x910_init_scope_end(pid); }
         if (pid) {
             x910_io_record(pid, operation, 9, argument, (uint32_t)kr, 0, 0);
             if (operation == 2 && argument == 21 && kr == 0) { x910_post_arm(pid); }
@@ -172,6 +357,7 @@ public:
         return kr;
     }
     kern_return_t finish(kern_return_t kr, kern_return_t result) const {
+        if (pid && (operation == 1 || operation == 2)) { x910_init_scope_end(pid); }
         if (pid) { x910_io_record(pid, operation, 9, argument, (uint32_t)kr, (uint32_t)result, 1); }
         return kr;
     }
