@@ -55,13 +55,14 @@ extern "C" void x910_start_software_aes(void) {
 }
 extern "C" int x910_software_aes_metadata(char *line, size_t length);
 extern "C" int x910_software_aes_metadata(char *line, size_t length) {
-    int written=snprintf(line,length,"software_aes_v1 stage=%d result=0x%x kat=%u interface=%u registered=%u completed=%u unsupported_key=%u software_explicit_keys_only=%u device_key_requests=%u other_nonzero_key_requests=%u unsupported_operation_requests=%u rejected_key_kind=%u rejected_operation_kind=%u flagged_software_requests=%u local_software_uid=%u uid_ready=%u uid_file_created=%u uid_file_loaded=%u uid_file_error=%d\n",
+    int written=snprintf(line,length,"software_aes_v1 stage=%d result=0x%x kat=%u interface=%u registered=%u completed=%u unsupported_key=%u software_explicit_keys_only=%u device_key_requests=%u other_nonzero_key_requests=%u unsupported_operation_requests=%u rejected_key_kind=%u rejected_operation_kind=%u flagged_software_requests=%u local_software_uid=%u uid_ready=%u uid_file_created=%u uid_file_loaded=%u uid_file_error=%d rejected_actor=%u uid2204_calls=%u\n",
         x910_software_aes_stage,(unsigned)x910_software_aes_result,
         native_aes_kat_status,native_aes_interface_status,native_aes_registered,
         native_aes_completed,native_aes_unsupported_key,x910_software_uid_enabled?0U:1U,
         native_aes_device_key_requests,native_aes_other_nonzero_key_requests,native_aes_unsupported_operation_requests,
         native_aes_last_rejected_key_kind,native_aes_last_rejected_operation_kind,native_aes_flagged_software_requests,
-        x910_software_uid_enabled,x910_software_uid_ready,x910_local_uid_file_created,x910_local_uid_file_loaded,x910_local_uid_file_error);
+        x910_software_uid_enabled,x910_software_uid_ready,x910_local_uid_file_created,x910_local_uid_file_loaded,x910_local_uid_file_error,
+        native_aes_last_rejected_actor,native_aes_2204_completed);
     return written>0 && (size_t)written<length ? written : -ENOSPC;
 }
 static int x910_software_aes_read SYSCTL_HANDLER_ARGS {

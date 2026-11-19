@@ -86,19 +86,26 @@ def main():
     clang=db['arguments'][0]
     for stem,text in [('original-bindings',code),('original-addresses',addresses)]:
         s=objects/(stem+'.S');s.write_text(text);subprocess.run([clang,'-target','arm64e-apple-ios27.0','-c',str(s),'-o',str(objects/(stem+'.o'))],check=True,capture_output=True)
-    # This is the original fixed/public derivation context, not a UID or key.
-    desc=plan['uid2201_public_context'];hardware=Image(reference.data,reference.entries[desc['definition_owner']][1]);address=int(desc['descriptor'],16)
-    if struct.unpack('<II',hardware.read(address,8))!=(desc['selector'],desc['original_root_selector']):raise ValueError('wrong original public derivation descriptor')
-    context=hardware.read(address+desc['context_offset'],desc['context_bytes'])
-    asm='.section __TEXT,__const\n.p2align 4\n.globl _x910_uid2201_public_context\n_x910_uid2201_public_context:\n.byte '+','.join(str(b) for b in context)+'\n'
-    public_source=objects/'uid2201-public-context.S';public_source.write_text(asm)
-    subprocess.run([clang,'-target','arm64e-apple-ios27.0','-c',str(public_source),'-o',str(objects/'uid2201-public-context.o')],check=True,capture_output=True)
+    # These records contain fixed derivation contexts from the public firmware.
+    asm='.section __TEXT,__const\n'
+    for selector in (2201,2204):
+        desc=plan[f'uid{selector}_public_context']
+        hardware=Image(reference.data,reference.entries[desc['definition_owner']][1])
+        address=int(desc['descriptor'],16)
+        if struct.unpack('<II',hardware.read(address,8))!=(selector,2000) or (desc['context_offset'],desc['context_bytes'])!=(8,16):
+            raise ValueError(f'wrong public derivation descriptor for {selector}')
+        context=hardware.read(address+8,16)
+        symbol=f'_x910_uid{selector}_public_context'
+        asm+=f'.p2align 4\n.globl {symbol}\n{symbol}:\n.byte '+','.join(str(b) for b in context)+'\n'
+    public_source=objects/'uid-public-context.S';public_source.write_text(asm)
+    public_object=objects/'uid-public-context.o'
+    subprocess.run([clang,'-target','arm64e-apple-ios27.0','-c',str(public_source),'-o',str(public_object)],check=True,capture_output=True)
     cdb_path=a.compile_db.resolve().parents[2]/'bsd/DEVELOPMENT/kern_exec.o.json'
     cdb=json.JSONDecoder().raw_decode(cdb_path.read_text())[0]
     csource=out/'drivers/SoftwareAES/LocalUIDRoot.c';cargs=[str(csource) if v==cdb['file'] else v for v in cdb['arguments']];cargs[cargs.index('-o')+1]=str(objects/'LocalUIDRoot.o')
     with (out/'uid-storage-compile.log').open('w') as log:subprocess.run(cargs,cwd=cdb['directory'],stdout=log,stderr=subprocess.STDOUT,check=True)
     late=objects/'NativeAES.late.o';subprocess.run([str(a.objcopy),'--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp',str(obj),str(late)],check=True,capture_output=True)
     if section_bytes(obj.read_bytes(),'__text')!=section_bytes(late.read_bytes(),'__text') or section_bytes(late.read_bytes(),'__mod_init_func') is not None:raise ValueError('owned late-init staging changed implementation')
-    report=dict(target='24A446 arm64e',original_reference_uuid=plan['kernelcache_uuid'],abi_slots_checked=len(rows),original_functions_unchanged=True,software_provided_keys_only=True,hardware_keys_supported=False,boot_gate='-xa (raw software keys), -xu (explicit local software UID diagnostic)',runtime_qualified=False,local_software_uid_optional=True,secret_root_bundled=False,additional_objects=[str(late),str(objects/'original-bindings.o'),str(objects/'original-addresses.o'),str(objects/'LocalUIDRoot.o'),str(objects/'uid2201-public-context.o')])
+    report=dict(target='24A446 arm64e',original_reference_uuid=plan['kernelcache_uuid'],abi_slots_checked=len(rows),original_functions_unchanged=True,software_provided_keys_only=True,hardware_keys_supported=False,boot_gate='-xa (raw software keys), -xu (explicit local software UID diagnostic)',runtime_qualified=False,local_software_uid_optional=True,secret_root_bundled=False,additional_objects=[str(late),str(objects/'original-bindings.o'),str(objects/'original-addresses.o'),str(objects/'LocalUIDRoot.o'),str(public_object)])
     (out/'report.json').write_text(json.dumps(report,indent=2)+'\n');print('SoftwareAES27: compiled, 181 original authenticated slots matched, original bindings and late init staged; device untouched')
 if __name__=='__main__':main()

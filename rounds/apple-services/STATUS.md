@@ -1,5 +1,25 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## AES source 2204 completed, native Mescal still failed (2026-11-19)
+
+The late provider observer identified one previously unclassified decrypt
+request as source 2204. The original firmware lists it under UID root
+2000. The signed-out diagnostic provider derives 2204 using the existing
+local root and the fixed firmware context. The candidate validated all
+181 vtable slots and passed the host derivation and storage tests.
+
+On X910 the provider completed two 2204 requests by the first public HTTPS
+200 and before the helper started the bag probe or opened either app. No
+new source refusal appeared while launching App Store and Music. The
+original native bag was loaded and unexpired. Both original apps still
+reported Mescal session failure, no signature, and media-token encoding
+failure while the public network path was usable.
+
+This rules out the refused 2204 operation as the sole cause of the
+storefront failures. The remaining observed blocker is the native Mescal
+signing session. Its underlying failure and a compatible genuine signer
+have not been established. These tests do not qualify real account access.
+
 ## LaunchServices finishes seeding and Music opens (2026-11-19)
 
 A signed-out boot after the tablet had been used for Ubuntu required restoring
@@ -55,9 +75,16 @@ selector-21 provider status was 0 before and after these requests. The native
 user-agent probe prepared its device component. The AMSBag probe's specific
 URL lookup returned 204. Public HTTPS and service signing are separate checks.
 
-The next hardware round attaches the app-specific metadata collector after
-process launch and then requests the original public content again. No account
-authentication or protected playback has been validated.
+A repeat confirmed the public path and the native bag flags loaded=1 and
+expired=0. Captures attached to the original App Store and Music processes
+after launch and before requesting public content. Both reported Mescal
+session failure, missing signature, and token request encoding failure.
+One additional AES source was refused after boot. Expanded metadata
+identified a decrypt request for source **2204**. Its process context was
+outside the four named observer classes. The before/after service samples
+establish when the refusal appeared in the boot, but do not identify the
+specific caller or establish causality. No account authentication or
+protected playback has been validated.
 
 ## Local FairPlay and AMS startup recovered (2026-11-14)
 

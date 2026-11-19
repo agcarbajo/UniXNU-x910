@@ -22,12 +22,14 @@ extern "C" volatile unsigned x910_local_uid_file_created=0,x910_local_uid_file_l
 extern "C" volatile int x910_local_uid_file_error=0;
 static const unsigned char publicRoot[32]={0x60,0x3d,0xeb,0x10,0x15,0xca,0x71,0xbe,0x2b,0x73,0xae,0xf0,0x85,0x7d,0x77,0x81,0x1f,0x35,0x2c,0x07,0x3b,0x61,0x08,0xd7,0x2d,0x98,0x10,0xa3,0x09,0x14,0xdf,0xf4};
 extern "C" const unsigned char x910_uid2201_public_context[16]={0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a};
+extern "C" const unsigned char x910_uid2204_public_context[16]={0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51};
 extern "C" int x910_local_uid_read_or_create(unsigned char out[32]){loads++;if(error_code)return error_code;memcpy(out,publicRoot,32);return 0;}
 #include "HEADER"
 int main(){
  IOAESKeyData input={128,{1,2,3},0},effective={};
  assert(x910_prepare_software_uid()==0 && loads==0 && !x910_software_uid_ready);
  assert(x910_software_source_supported(0) && !x910_software_source_supported(2000) && !x910_software_source_supported(2201));
+ assert(!x910_software_source_supported(2204));
  assert(x910_resolve_software_key(input,effective) && effective.bits==128 && effective.bytes[0]==1);
  enabled=1;error_code=7;assert(x910_prepare_software_uid()==kIOReturnNotReady && !x910_software_uid_ready);
  error_code=0;assert(x910_prepare_software_uid()==0 && x910_software_uid_ready);
@@ -40,6 +42,11 @@ int main(){
  const unsigned char expected[16]={0xf3,0xee,0xd1,0xbd,0xb5,0xd2,0xa0,0x3c,0x06,0x4b,0x5a,0x7e,0x3d,0xb1,0x81,0xf8};
  assert(!memcmp(effective.bytes,expected,16) && effective.selector==0);
  input.selector=0x80000000U|2201;assert(x910_resolve_software_key(input,effective) && !memcmp(effective.bytes,expected,16));
+ const unsigned char expected2204[16]={0x59,0x1c,0xcb,0x10,0xd4,0x10,0xed,0x26,0xdc,0x5b,0xa7,0x4a,0x31,0x36,0x28,0x70};
+ input.selector=2204;
+ assert(x910_software_source_supported(2204) && x910_resolve_software_key(input,effective) && effective.bits==128);
+ assert(!memcmp(effective.bytes,expected2204,16) && effective.selector==0);
+ assert(!x910_software_source_supported(2209));
  input.selector=2001;assert(!x910_resolve_software_key(input,effective));
  assert(input.bits==128 && input.selector==2001 && input.bytes[0]==1);
 }

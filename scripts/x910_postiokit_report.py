@@ -25,7 +25,7 @@ def analyze_software_aes(text):
     match=re.search(r'software_aes_v1 stage=(\d+) result=(0x[0-9a-f]+) kat=(\d+) interface=(\d+) registered=(\d+) completed=(\d+) unsupported_key=(\d+) software_explicit_keys_only=([01])',text)
     if not match:return {'status':'UNAVAILABLE'}
     stage,result,kat,api,registered,completed,unsupported,explicit=match.groups()
-    extra={key:int(value) for key,value in re.findall(r'\b(device_key_requests|other_nonzero_key_requests|unsupported_operation_requests|rejected_key_kind|rejected_operation_kind|flagged_software_requests|local_software_uid|uid_ready|uid_file_created|uid_file_loaded|uid_file_error)=(-?\d+)',text)}
+    extra={key:int(value) for key,value in re.findall(r'\b(device_key_requests|other_nonzero_key_requests|unsupported_operation_requests|rejected_key_kind|rejected_operation_kind|flagged_software_requests|local_software_uid|uid_ready|uid_file_created|uid_file_loaded|uid_file_error|rejected_actor|uid2204_calls)=(-?\d+)',text)}
     return {'status':'REGISTERED_KAT_PASSED' if registered=='1' and kat=='1' and api=='1' else 'NOT_QUALIFIED',
         'stage':int(stage),'start_result':result,'known_answer':int(kat),'interface_test':int(api),'registered':registered=='1',
         'completed_including_selftests':int(completed),'unsupported_including_selftests':int(unsupported),'explicit_software_keys_only':explicit=='1','request_kinds':extra}

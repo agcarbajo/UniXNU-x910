@@ -9,6 +9,7 @@
 #pragma clang diagnostic pop
 #include <corecrypto/cc.h>
 #include <kern/task.h>
+#include <sys/proc.h>
 
 extern "C" {
 void x910_aes_request_event(uint32_t, uint32_t, uint32_t);
@@ -16,12 +17,14 @@ volatile uint32_t native_aes_kat_status = 0;
 volatile uint32_t native_aes_registered = 0;
 volatile uint32_t native_aes_interface_status = 0;
 volatile uint32_t native_aes_completed = 0;
+volatile uint32_t native_aes_2204_completed = 0;
 volatile uint32_t native_aes_unsupported_key = 0;
 volatile uint32_t native_aes_device_key_requests = 0;
 volatile uint32_t native_aes_other_nonzero_key_requests = 0;
 volatile uint32_t native_aes_unsupported_operation_requests = 0;
 volatile uint32_t native_aes_last_rejected_key_kind = 0;
 volatile uint32_t native_aes_last_rejected_operation_kind = 0;
+volatile uint32_t native_aes_last_rejected_actor = 0;
 volatile uint32_t native_aes_flagged_software_requests = 0;
 }
 
@@ -186,6 +189,9 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     uint32_t public_kind = 0xffffffff;
     switch (keySource) {
       case 0: case 1000: case 1001: case 2000: case 2001:
+      case 2105: case 2106: case 2107: case 2108: case 2109:
+      case 2201: case 2203: case 2204: case 2205: case 2208: case 2209:
+      case 2211: case 2212:
       case 3000: case 3001: case 3100: case 3101: case 3102: case 3103:
       case 4000: case 4001: case 4002: case 4003: case 4004:
         public_kind = keySource; break;
@@ -194,6 +200,14 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     __atomic_store_n(&native_aes_last_rejected_key_kind, public_kind, __ATOMIC_RELAXED);
     __atomic_store_n(&native_aes_last_rejected_operation_kind,
       (unsigned)operation <= 6 ? (unsigned)operation : 0xffffffff, __ATOMIC_RELAXED);
+    char caller[17] = {};
+    proc_selfname(caller, sizeof(caller));
+    const uint32_t actor =
+      !strcmp(caller, "fairplayd.A2") ? 1 :
+      !strcmp(caller, "Music") ? 2 :
+      !strcmp(caller, "AppStore") ? 3 :
+      !strcmp(caller, "amsaccountsd") ? 4 : 0;
+    __atomic_store_n(&native_aes_last_rejected_actor, actor, __ATOMIC_RELAXED);
     if (keySource == 2001) __atomic_fetch_add(&native_aes_device_key_requests, 1, __ATOMIC_RELAXED);
     else if (keySource) __atomic_fetch_add(&native_aes_other_nonzero_key_requests, 1, __ATOMIC_RELAXED);
     if (operation != IOAESEncrypt && operation != IOAESDecrypt)
@@ -239,6 +253,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
   if (!result) {
     memcpy(iv->bytes, chaining, 16);
     __atomic_fetch_add(&native_aes_completed, 1, __ATOMIC_RELAXED);
+    if (keySource == 2204) __atomic_fetch_add(&native_aes_2204_completed, 1, __ATOMIC_RELAXED);
   }
   x910_aes_request_event(keySource, (unsigned)operation, result);
   cc_clear(sizeof(effectiveKey),&effectiveKey);

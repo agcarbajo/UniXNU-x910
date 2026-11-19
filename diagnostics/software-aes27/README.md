@@ -4,7 +4,7 @@ The upstream `SoftwareAES` implementation performs genuine AES-CBC for caller-su
 
 The original 24A446 crypto parent declares `getAlgorithmName`; the adapted header reflects that hierarchy. All 181 compiled virtual slots match the original ARM64e authentication metadata. Original constructors, destructor, inherited methods and metaclass are reached through qualified bindings. No original Apple instructions or authentication checks are patched.
 
-`PortStart.h` uses normal OSMetaClass registration after the original crypto family loads and publishes only after selftests pass. The experimental `-xa` switch enables caller-supplied keys. The separate `-xu` switch enables the local software root. Request metadata contains source-kind/operation selectors and status, never keys, IVs or data buffers. `observer.h` attributes requests to two original daemon IOKit threads. The marked software-key case is normalized as in the original API; Hardware and special source kinds stay unsupported in the default caller-supplied key mode.
+`PortStart.h` uses normal OSMetaClass registration after the original crypto family loads and publishes only after selftests pass. The experimental `-xa` switch enables caller-supplied keys. The separate `-xu` switch enables the local software root. Request metadata contains source and operation selectors, a fixed caller class for the last refusal, and status. It never includes keys, IVs or data buffers. `observer.h` attributes requests to two original daemon IOKit threads. The marked software-key case is normalized as in the original API. Hardware and special source kinds stay unsupported in the default caller-supplied key mode.
 
 Build in isolation:
 
@@ -25,7 +25,7 @@ the selector-21 inner status is **-42402**. In the explicit `-xu` experiment,
 a 256-bit root generated on the tablet derives the local 2201 key using AES
 and the fixed context in the original firmware descriptor. The root lives
 in a root-owned 0600 file on the port's Data volume. An invalid existing file
-fails closed. The build carries the fixed context and no device key material.
+fails closed. The build carries fixed contexts and no device key material.
 
 On the Galaxy Tab S9 Ultra, both first creation and reuse on a later boot
 passed the provider selftests. The original 2201 request and selector-21
@@ -34,3 +34,9 @@ events. The native AMS user-agent probe completed and found a loaded bag.
 The local root has no hardware-backed key protection. The hardware round
 tested signed-out startup only. Apple account sign-in, license validation,
 protected playback and the native storefronts are still unqualified.
+
+The 24A446 signed-out experiment also covers source **2204** using the second
+firmware context and the same local root. Two calls completed in the live
+test before launching the apps. Both storefronts still failed to obtain
+Mescal signatures. Completion of a local AES request does not qualify
+an Apple signing session.

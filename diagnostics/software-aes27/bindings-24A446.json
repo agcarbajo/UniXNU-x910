@@ -36,5 +36,14 @@
     "context_offset": 8,
     "context_bytes": 16,
     "contains_device_uid_material": false
+  },
+  "uid2204_public_context": {
+    "definition_owner": "com.apple.driver.AppleS8000AES",
+    "descriptor": "0xfffffe000bad7fa0",
+    "selector": 2204,
+    "original_root_selector": 2000,
+    "context_offset": 8,
+    "context_bytes": 16,
+    "contains_device_uid_material": false
   }
 }
