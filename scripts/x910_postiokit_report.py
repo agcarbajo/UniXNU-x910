@@ -68,6 +68,10 @@ def analyze(text, names=None,traps=None,errors=None):
     out['concurrent_fairplay_bsd_failures'] = [
         {'sequence':x['seq'], 'syscall':names.get(x['number'],x['number']), 'errno':x['status']}
         for x in rows if x['op']==26 and x['valid']]
+    out['helper_mescal_delivery'] = [
+        {'sequence':x['seq'], 'direction':{1:'helper_to_fairplay',2:'fairplay_to_helper'}.get(x['number'],'unknown'),
+         'receive_status':hex(x['status'])}
+        for x in rows if x['op']==27 and x['valid']]
     for pid,events in groups.items():
         if not any(x['op'] in (8,12,14,15,16,17,18,19,20) for x in events):continue
         tids={};trace=[];failures=Counter()

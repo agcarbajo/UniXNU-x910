@@ -23,10 +23,35 @@ static uint64_t x910_mescal_probe_thread;
 static uint32_t x910_mescal_probe_count;
 static uint32_t x910_mescal_send_count;
 static uint32_t x910_mescal_daemon_failures;
+static uint32_t x910_mescal_probe_pid, x910_mescal_delivery_count;
 static void x910_io_record(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
 extern "C" bool x910_mescal_trace_active(void);
 extern "C" void x910_mescal_trace_receiver(int receiver);
+extern "C" bool x910_mescal_delivery_window(void);
+extern "C" uint32_t x910_mescal_delivery_class(uint32_t sender);
+extern "C" void x910_mescal_delivery_result(uint32_t category, uint32_t status);
+bool x910_mescal_delivery_window(void) {
+    return __atomic_load_n(&x910_mescal_probe_thread, __ATOMIC_ACQUIRE) != 0;
+}
+uint32_t x910_mescal_delivery_class(uint32_t sender) {
+    if (!x910_mescal_delivery_window() || !sender) { return 0; }
+    if (sender == __atomic_load_n(&x910_mescal_probe_pid, __ATOMIC_RELAXED)) {
+        char name[17] = {};
+        proc_selfname(name, sizeof(name));
+        return !strcmp(name, "fairplayd.A2") ? 1 : 0;
+    }
+    if (!x910_mescal_trace_active()) { return 0; }
+    auto proc = proc_find((int)sender);
+    const bool named = proc && !strcmp(proc_best_name(proc), "fairplayd.A2");
+    if (proc) { proc_rele(proc); }
+    return named ? 2 : 0;
+}
+void x910_mescal_delivery_result(uint32_t category, uint32_t status) {
+    if (category && __atomic_fetch_add(&x910_mescal_delivery_count, 1, __ATOMIC_RELAXED) < 48) {
+        x910_io_record((uint32_t)proc_selfpid(), 27, 9, category, status, 0, 1);
+    }
+}
 bool x910_mescal_trace_active(void) {
     const uint64_t target = __atomic_load_n(&x910_mescal_probe_thread, __ATOMIC_ACQUIRE);
     return target && thread_tid(current_thread()) == target;
@@ -167,7 +192,7 @@ SYSCTL_PROC(_kern, OID_AUTO, x910_iokit_observer,
     nullptr, 0, x910_io_read, "A", "Bounded port IOKit diagnostic, no payloads");
 
 // The diagnostic helper arms only its current thread around its own call to
-// the stock initializer. No kernel port, registers or messages are inspected.
+// the stock initializer. The trace uses only transport metadata.
 static int x910_mescal_trace_control SYSCTL_HANDLER_ARGS {
     if (!req->newptr) { return EPERM; }
     char name[17] = {};
@@ -184,6 +209,8 @@ static int x910_mescal_trace_control SYSCTL_HANDLER_ARGS {
         __atomic_store_n(&x910_mescal_probe_count, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&x910_mescal_send_count, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&x910_mescal_daemon_failures, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&x910_mescal_delivery_count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&x910_mescal_probe_pid, (uint32_t)proc_selfpid(), __ATOMIC_RELEASE);
     } else if (command == 0) {
         if (!__atomic_compare_exchange_n(&x910_mescal_probe_thread, &thread, 0,
                 false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { return EPERM; }

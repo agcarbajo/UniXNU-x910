@@ -54,6 +54,16 @@ EPERM, ENODEV, or EIO return was observed during that bounded window.
 That narrows the failure without establishing the native payload result
 or proving that every possible dependency is available.
 
+The receive-side control (2026-11-20) confirmed two deliveries from
+the helper to `fairplayd.A2` and two in the reverse direction during
+the original initializer call. All four Mach receive/copyout paths
+returned 0. The unsaturated trace and public HTTPS 200 accompanied the
+same original hardware-info status -42053. Classification used the
+kernel-owned sender metadata and exported only direction and transport
+status. These observations rule out missing delivery for the observed
+exchanges. They do not disclose what FairPlay returned or which
+condition caused the native hardware-information query to fail.
+
 ## Original raw Mach service declaration control
 
 The test replaced only the signed port cache and its detached signature
