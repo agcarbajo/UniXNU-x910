@@ -16,9 +16,14 @@ reported Mescal session failure, no signature, and media-token encoding
 failure while the public network path was usable.
 
 This rules out the refused 2204 operation as the sole cause of the
-storefront failures. The remaining observed blocker is the native Mescal
-signing session. Its underlying failure and a compatible genuine signer
-have not been established. These tests do not qualify real account access.
+storefront failures. A separate signed-out probe through the original
+`AMSMediaTokenService` subprofile also resolved the signing certificate URL
+with no error. The bag was loaded and unexpired. The probe did not retrieve
+or output the URL, certificate contents, or any account values.
+
+The remaining observed blocker is the native Mescal signing session.
+Its underlying failure and a compatible genuine signer have not been
+established. These tests do not qualify real account access.
 
 ## LaunchServices finishes seeding and Music opens (2026-11-19)
 

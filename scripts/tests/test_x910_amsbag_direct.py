@@ -41,6 +41,20 @@ static void report(NSString *fmt,...) { va_list args;va_start(args,fmt);NSString
 + (id)bagForProfile:(id)p profileVersion:(id)v { assert([p isEqual:@"Music"] && [v isEqual:@"1"]);return [self new]; }
 - (id)URLForKey:(id)key { assert([key isEqual:@"bag-url"]);return badABI ? [AMSWrongValue new] : [AMSBagValue new]; }
 @end
+@interface TokenProfileBag : AMSBag
+@end
+@implementation TokenProfileBag
+- (id)URLForKey:(id)key {
+ assert([key isEqual:@"sign-sap-setup-cert"]);
+ return [AMSBagValue new];
+}
+@end
+@interface AMSMediaTokenService : NSObject
++ (id)createBagForSubProfile;
+@end
+@implementation AMSMediaTokenService
++ (id)createBagForSubProfile { return [TokenProfileBag new]; }
+@end
 #include "HEADER"
 static int badReader(id self,SEL sel,NSError **error) { abort(); }
 static void pump(void) {
@@ -59,6 +73,9 @@ int main(void) { @autoreleasepool {
  assert(gAMSUAActive==0 && [gAMSUAProbe[@"present"] boolValue]);amsUAProbeState();
  assert([[lines componentsJoinedByString:@"\n"] rangeOfString:@"PRIVATE_COMPONENT_DO_NOT_LOG"].location==NSNotFound);
 
+ assert([[lines componentsJoinedByString:@"\n"] rangeOfString:@"SECRET_NOT_LOGGED"].location==NSNotFound);
+ amsBagProbeStartWithSigningConfig(YES);pump();amsBagProbeState();
+ assert([gAMSBagProbe[@"phase"] isEqual:@"finished_value"]);
  assert([[lines componentsJoinedByString:@"\n"] rangeOfString:@"SECRET_NOT_LOGGED"].location==NSNotFound);
  badABI=YES;
  amsBagProbeStart();pump();assert([gAMSBagProbe[@"phase"] isEqual:@"reader_abi_unavailable"]);

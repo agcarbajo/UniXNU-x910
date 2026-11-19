@@ -3230,6 +3230,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"amsua-state"] && w.count==1) { amsUAProbeState();
         } else if ([cmd isEqualToString:@"amsbag-meta"] && w.count==1) { amsBagProbeMetadata();
         } else if ([cmd isEqualToString:@"amsbag-start"] && w.count==1) { amsBagProbeStart();
+        } else if ([cmd isEqualToString:@"amsbag-signing-start"] && w.count==1) { amsBagProbeStartWithSigningConfig(YES);
         } else if ([cmd isEqualToString:@"amsbag-state"] && w.count==1) { amsBagProbeState();
         } else if ([cmd isEqualToString:@"amsapp-start"] && w.count==3 && ( [w[1] isEqualToString:@"Music"] || [w[1] isEqualToString:@"AppStore"])) {
             unsigned seconds=(unsigned)[w[2] intValue];pid_t selected=pidByName(w[1].UTF8String);

@@ -50,7 +50,7 @@ static void amsBagProbeMetadata(void) {
         }
     }
 }
-static void amsBagProbeStart(void) {
+static void amsBagProbeStartWithSigningConfig(BOOL signingConfig) {
     if (!__sync_bool_compare_and_swap(&gAMSBagProbeActive,0,1)) { report(@"amsbag already active"); return; }
     gAMSBagProbe=[NSMutableDictionary dictionaryWithObject:@"waiting_main_queue" forKey:@"phase"];
     gAMSBagProbeStart=mach_absolute_time();
@@ -63,7 +63,14 @@ static void amsBagProbeStart(void) {
                 if (!cls) { amsProbePhase(@"framework_unavailable"); goto finish; }
                 id bag=nil; SEL factory=NSSelectorFromString(@"bagForProfile:profileVersion:");
                 amsProbePhase(@"creating_original_bag");
-                if (amsProbeObjectMethod(cls,factory,4)) {
+                if (signingConfig) {
+                    Class tokenService=NSClassFromString(@"AMSMediaTokenService");
+                    SEL originalFactory=NSSelectorFromString(@"createBagForSubProfile");
+                    if (!amsProbeObjectMethod(tokenService,originalFactory,2)) {
+                        amsProbePhase(@"token_profile_factory_unavailable"); goto finish;
+                    }
+                    bag=((id(*)(id,SEL))objc_msgSend)(tokenService,originalFactory);
+                } else if (amsProbeObjectMethod(cls,factory,4)) {
                     NSMethodSignature *sig=[cls methodSignatureForSelector:factory];
                     const char *profile=amsProbeType([sig getArgumentTypeAtIndex:2]);
                     const char *version=amsProbeType([sig getArgumentTypeAtIndex:3]);
@@ -82,7 +89,8 @@ static void amsBagProbeStart(void) {
                     amsProbePhase(@"lookup_abi_unavailable"); goto finish;
                 }
                 // Reads one public configuration value. Its URL is never printed or opened.
-                id item=((id(*)(id,SEL,id))objc_msgSend)(bag,lookup,@"bag-url");
+                NSString *key=signingConfig?@"sign-sap-setup-cert":@"bag-url";
+                id item=((id(*)(id,SEL,id))objc_msgSend)(bag,lookup,key);
                 if (!item) { amsProbePhase(@"bag_value_nil"); goto finish; }
                 @synchronized(gAMSBagProbe) { gAMSBagValueObject=item; }
                 SEL reader=NULL;
@@ -117,8 +125,10 @@ finish:
             __atomic_store_n(&gAMSBagProbeActive,0,__ATOMIC_RELEASE);
         });
     });
-    report(@"amsbag started profile=Music version=1 key=public_config");
+    if (signingConfig) report(@"amsbag started profile=native_media_token key=signing_certificate_url");
+    else report(@"amsbag started profile=Music version=1 key=public_config");
 }
+static void amsBagProbeStart(void) { amsBagProbeStartWithSigningConfig(NO); }
 
 static void amsBagProbeDetail(void) {
     id bag, item; @synchronized(gAMSBagProbe) { bag=gAMSBagObject;item=gAMSBagValueObject; }
