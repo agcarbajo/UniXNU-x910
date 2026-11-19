@@ -283,9 +283,10 @@ int main() {
     test_name="fairplayd.A2";
     assert(x910_mescal_delivery_class(42)==1);
     assert(x910_mescal_delivery_class(0)==0);
-    x910_mescal_delivery_result(1,0);
+    x910_mescal_delivery_result(1,0,3);
     x910_post_event(3,9,5,ENOENT);
     assert(x910_io_count==before+4 && x910_io_events[before+2].operation==27 &&
+           x910_io_events[before+2].result==3 &&
            x910_io_events[before+3].operation==26 && x910_io_events[before+3].transport==ENOENT);
     test_name="x910-helper";
     command=0;

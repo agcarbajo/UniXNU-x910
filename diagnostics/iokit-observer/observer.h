@@ -30,7 +30,7 @@ extern "C" bool x910_mescal_trace_active(void);
 extern "C" void x910_mescal_trace_receiver(int receiver);
 extern "C" bool x910_mescal_delivery_window(void);
 extern "C" uint32_t x910_mescal_delivery_class(uint32_t sender);
-extern "C" void x910_mescal_delivery_result(uint32_t category, uint32_t status);
+extern "C" void x910_mescal_delivery_result(uint32_t category, uint32_t status, uint32_t envelope);
 bool x910_mescal_delivery_window(void) {
     return __atomic_load_n(&x910_mescal_probe_thread, __ATOMIC_ACQUIRE) != 0;
 }
@@ -47,9 +47,9 @@ uint32_t x910_mescal_delivery_class(uint32_t sender) {
     if (proc) { proc_rele(proc); }
     return named ? 2 : 0;
 }
-void x910_mescal_delivery_result(uint32_t category, uint32_t status) {
+void x910_mescal_delivery_result(uint32_t category, uint32_t status, uint32_t envelope) {
     if (category && __atomic_fetch_add(&x910_mescal_delivery_count, 1, __ATOMIC_RELAXED) < 48) {
-        x910_io_record((uint32_t)proc_selfpid(), 27, 9, category, status, 0, 1);
+        x910_io_record((uint32_t)proc_selfpid(), 27, 9, category, status, envelope, 1);
     }
 }
 bool x910_mescal_trace_active(void) {

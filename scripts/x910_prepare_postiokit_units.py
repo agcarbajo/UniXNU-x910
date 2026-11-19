@@ -34,16 +34,28 @@ def instrument(name, text):
         receive = '\t/* Save destination port context for the trailer before copyout */'
         text = one(text, receive, '''	extern bool x910_mescal_delivery_window(void);
 	extern uint32_t x910_mescal_delivery_class(uint32_t sender);
-	extern void x910_mescal_delivery_result(uint32_t category, uint32_t status);
-	uint32_t diagnostic_delivery = 0;
+	extern void x910_mescal_delivery_result(uint32_t category, uint32_t status, uint32_t envelope);
+	uint32_t diagnostic_delivery = 0, diagnostic_envelope = 0;
 	if (__improbable(x910_mescal_delivery_window())) {
 		diagnostic_delivery = x910_mescal_delivery_class(
 		    ipc_kmsg_get_trailer(kmsg)->msgh_audit.val[5]);
+		if (diagnostic_delivery) {
+			const mach_msg_header_t *header = ikm_header(kmsg);
+			if (header->msgh_bits & MACH_MSGH_BITS_COMPLEX) {
+				diagnostic_envelope = 4;
+			} else if (header->msgh_size == sizeof(*header)) {
+				diagnostic_envelope = 1;
+			} else if (header->msgh_size <= sizeof(*header) + 16) {
+				diagnostic_envelope = 2;
+			} else {
+				diagnostic_envelope = 3;
+			}
+		}
 	}
 '''+receive)
         done = '\t/* kmsg freed */\n\nout:\n\tif (msgr_out)'
         text = one(text, done, '''	if (diagnostic_delivery) {
-		x910_mescal_delivery_result(diagnostic_delivery, (uint32_t)mr);
+		x910_mescal_delivery_result(diagnostic_delivery, (uint32_t)mr, diagnostic_envelope);
 	}
 '''+done)
     else:

@@ -64,6 +64,13 @@ status. These observations rule out missing delivery for the observed
 exchanges. They do not disclose what FairPlay returned or which
 condition caused the native hardware-information query to fail.
 
+A further round classified only the Mach header envelope. In order, the
+observed warning was preceded by a header-only request with a longer
+simple reply and a complex request with a short simple reply. All four
+deliveries succeeded and the original device-info status was still
+-42053 with HTTP 200. The reply classes do not establish the semantics
+of either reply. No payload, descriptor, port value, or token was logged.
+
 ## Original raw Mach service declaration control
 
 The test replaced only the signed port cache and its detached signature
