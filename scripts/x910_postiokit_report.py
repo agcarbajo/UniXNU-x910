@@ -65,6 +65,9 @@ def analyze(text, names=None,traps=None,errors=None):
         {'sequence':x['seq'], 'trap':x['number'], 'return_status':hex(x['status'])}
         if x['op']==24 else {'sequence':x['seq'], 'receiver_class':recipient_classes.get(x['number'],'unknown')}
         for x in rows if x['op'] in (24,25) and x['valid']]
+    out['concurrent_fairplay_bsd_failures'] = [
+        {'sequence':x['seq'], 'syscall':names.get(x['number'],x['number']), 'errno':x['status']}
+        for x in rows if x['op']==26 and x['valid']]
     for pid,events in groups.items():
         if not any(x['op'] in (8,12,14,15,16,17,18,19,20) for x in events):continue
         tids={};trace=[];failures=Counter()

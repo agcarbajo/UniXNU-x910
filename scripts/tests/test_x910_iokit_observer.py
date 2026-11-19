@@ -280,10 +280,15 @@ int main() {
     x910_mescal_trace_receiver(44);
     assert(x910_io_count==before+2 && x910_io_events[before+1].operation==25 &&
            x910_io_events[before+1].argument==2 && x910_io_events[before+1].result==0);
+    test_name="fairplayd.A2";
+    x910_post_event(3,9,5,ENOENT);
+    assert(x910_io_count==before+3 && x910_io_events[before+2].operation==26 &&
+           x910_io_events[before+2].transport==ENOENT);
+    test_name="x910-helper";
     command=0;
     assert(x910_mescal_trace_control(&control)==0);
     x910_post_event(4,9,47,0);
-    assert(x910_io_count==before+2);
+    assert(x910_io_count==before+3);
     test_name="fairplayd.A2";
   }
   std::vector<std::thread> writers;

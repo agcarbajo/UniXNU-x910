@@ -47,6 +47,13 @@ A resolved destination is a routing observation. It does not expose
 the reply status or distinguish a daemon rejection from a subsequent
 client-side interpretation.
 
+The follow-up counted selected BSD failures in the original daemon
+while the helper's request thread was armed. It reproduced HTTPS 200,
+the same -42053, and two sends to the daemon. No ENOENT, ENXIO, EACCES,
+EPERM, ENODEV, or EIO return was observed during that bounded window.
+That narrows the failure without establishing the native payload result
+or proving that every possible dependency is available.
+
 ## Original raw Mach service declaration control
 
 The test replaced only the signed port cache and its detached signature

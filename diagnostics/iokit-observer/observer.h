@@ -22,6 +22,7 @@ static uint32_t x910_io_init_succeeded;
 static uint64_t x910_mescal_probe_thread;
 static uint32_t x910_mescal_probe_count;
 static uint32_t x910_mescal_send_count;
+static uint32_t x910_mescal_daemon_failures;
 static void x910_io_record(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
 extern "C" bool x910_mescal_trace_active(void);
@@ -182,6 +183,7 @@ static int x910_mescal_trace_control SYSCTL_HANDLER_ARGS {
                 false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { return EBUSY; }
         __atomic_store_n(&x910_mescal_probe_count, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&x910_mescal_send_count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&x910_mescal_daemon_failures, 0, __ATOMIC_RELAXED);
     } else if (command == 0) {
         if (!__atomic_compare_exchange_n(&x910_mescal_probe_thread, &thread, 0,
                 false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { return EPERM; }
@@ -337,6 +339,19 @@ extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
     uint32_t number, uint32_t status);
 extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
     uint32_t number, uint32_t status) {
+    // Limit this window to ordinary BSD failures with plausible dependency
+    // relevance in the original daemon. This is correlation, not a reply log.
+    if (operation == 3 && phase == 9 &&
+        (status == ENOENT || status == ENXIO || status == EACCES ||
+         status == EPERM || status == ENODEV || status == EIO) &&
+        __atomic_load_n(&x910_mescal_probe_thread, __ATOMIC_ACQUIRE)) {
+        char name[17] = {};
+        proc_selfname(name, sizeof(name));
+        if (!strcmp(name, "fairplayd.A2") &&
+            __atomic_fetch_add(&x910_mescal_daemon_failures, 1, __ATOMIC_RELAXED) < 48) {
+            x910_io_record((uint32_t)proc_selfpid(), 26, 9, number, status, 0, 1);
+        }
+    }
     if (operation == 4 && phase == 9 && (number == 31 || number == 32 || number == 47)) {
         uint64_t target = __atomic_load_n(&x910_mescal_probe_thread, __ATOMIC_ACQUIRE);
         if (target && thread_tid(current_thread()) == target) {
