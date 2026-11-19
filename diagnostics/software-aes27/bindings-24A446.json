@@ -1,0 +1,40 @@
+{
+  "class": "IOAESAccelerator",
+  "instance_bytes": 288,
+  "virtual_entries": 181,
+  "original_vtable": "0xfffffe0008312678",
+  "original_metaclass": "0xfffffe000bb3ddf0",
+  "compatible_protected_constructor_aliases": [
+    "0xfffffe000a0a7e14",
+    "0xfffffe000a0a7e4c"
+  ],
+  "original_nondeleting_destructor": "0xfffffe000a0a7e84",
+  "collection_slide": "0x1f000000000",
+  "original_bindings": {
+    "__ZN16IOAESAccelerator17performAESQuantumEP23IOAESAcceleratorCommand": "0xfffffe000a0a90f4",
+    "__ZN16IOAESAccelerator18completeAESQuantumEP23IOAESAcceleratorCommand": "0xfffffe000a0a8ff8",
+    "__ZN16IOAESAccelerator19performImmediateAESEP23IOAESAcceleratorCommand": "0xfffffe000a0a9120",
+    "__ZN16IOAESAccelerator18disableHardwareKeyEj": "0xfffffe000a0a9130",
+    "__ZN16IOAESAccelerator17createSpecialKeysEv": "0xfffffe000a0a95fc",
+    "__ZN16IOAESAccelerator12_queueLockedEP23IOAESAcceleratorCommand": "0xfffffe000a0a915c",
+    "__ZN16IOAESAccelerator13_startCommandEv": "0xfffffe000a0a9314",
+    "__ZN16IOAESAccelerator12_completeAESEP23IOAESAcceleratorCommand": "0xfffffe000a0a93f0",
+    "__ZN16IOAESAcceleratorC2EPK11OSMetaClass": "0xfffffe000a0a7e14",
+    "__ZN16IOAESAcceleratorD2Ev": "0xfffffe000a0a7e84",
+    "__ZN16IOAESAccelerator10gMetaClassE": "0xfffffe000bb3ddf0"
+  },
+  "apple_instructions_modified": false,
+  "own_code_unchanged_by_late_init_staging": true,
+  "runtime_qualified": false,
+  "kernelcache_uuid": "773fc6bed512b809255ba5b30af353ad",
+  "original_module": "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "uid2201_public_context": {
+    "definition_owner": "com.apple.driver.AppleS8000AES",
+    "descriptor": "0xfffffe000bad7f88",
+    "selector": 2201,
+    "original_root_selector": 2000,
+    "context_offset": 8,
+    "context_bytes": 16,
+    "contains_device_uid_material": false
+  }
+}

@@ -103,6 +103,7 @@ static int proc_selfpid() { return test_pid; }
 static void *current_thread() { return nullptr; }
 static uint64_t thread_tid(void *) { return 123; }
 static uint64_t mach_absolute_time() { return 1234; }
+extern "C" int x910_software_aes_metadata(char *p, size_t n) { return snprintf(p,n,"software_aes_v1 kat=1\\n"); }
 extern "C" { uintptr_t vm_kernel_slide=0; }
 struct fake_task { uintptr_t mach_header_vm_address = 0x100000000; } task;
 extern "C" uintptr_t x910_post_main_base(void) { return task.mach_header_vm_address; }
@@ -184,7 +185,14 @@ int main() {
     assert(x910_io_count==before+1 && x910_io_events[before].operation==12);
     assert(x910_io_events[before].transport==0xe00002c2u);
     test_pid=999; before=x910_io_count; x910_crypto_event(2,0); assert(x910_io_count==before);
-    test_pid=42; assert(t.finish(-7)==-7);
+    test_pid=42; before=x910_io_count;
+    x910_boot_io_event(fp_caller,9,0);assert(x910_io_count==before+1);
+    assert(x910_io_events[before].operation==19 && x910_io_events[before].transport==0);
+    before=x910_io_count;x910_boot_io_event(0x1234,9,1);assert(x910_io_count==before);
+    before=x910_io_count;x910_aes_request_event(2001,1,0xe00002c7u);
+    assert(x910_io_count==before+1 && x910_io_events[before].operation==20 && x910_io_events[before].argument==2001);
+    assert(x910_io_events[before].transport==0xe00002c7u && x910_io_events[before].result==1);
+    assert(t.finish(-7)==-7);
   }
   before=x910_io_count; x910_crypto_event(2,0); assert(x910_io_count==before);
   { X910IOTrace t(1,0); t.phase(2); before=x910_io_count;

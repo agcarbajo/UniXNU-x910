@@ -3,7 +3,7 @@
 On 2026-11-13 a single signed-out SM-X910 hardware boot measured the original
 `fairplayd.A2` at the port's actual XNU IOKit server boundaries. **An IOKit open
 failure is not the cause of termination in the PID-matched execution observed.**
-The reason for termination and the blank native catalogs remain unresolved.
+Later rounds identified the failing provider operation and recovered local daemon startup. The native catalogs remain unresolved.
 
 ## Native AMS and CoreLocation follow-up
 
@@ -161,6 +161,75 @@ stable artifacts/backups remain available. Writes stay limited to the verified
 ESP target; watchdog and X910-LOCAL stay enabled. No account credentials used.
 Private artifact storage was relocated to another local APFS volume after a
 byte-for-byte comparison; original paths resolve through a directory symlink.
+
+### SoftwareAES integrated with caller-supplied keys
+
+The existing local upstream `SoftwareAES` component was located, copied and
+compiled with the actual 24A446 arm64e kernel recipe. The iOS-17 header needed
+one ABI correction: getAlgorithmName is declared by IOCryptoAccelerator in this
+firmware. All **181** compiled virtual slot authentication descriptors then
+matched the original. Original protected constructor/destructor aliases were
+qualified; ten owned branch adapters and the original metaclass data binding
+preserve original Apple code and PAC checks. Normal late OSMetaClass registration
+runs behind the experimental `-xa` flag. The reproducible builder and source are
+in `scripts/x910_prepare_software_aes27.py` and `diagnostics/software-aes27/`.
+
+Hardware selftests pass AES-128/192/256 CBC known answers, descriptor/raw/in-place
+interfaces, bounds and refusal of hardware sources. The service publishes at
+stage 4. The first real daemon lookups now find IOAESAccelerator, but the original
+provider still returns **-42402**. Four completed operations are selftests; two
+real calls are refused. The first two original daemon threads each record
+**source selector 2201, encrypt operation 0, kIOReturnUnsupported 0xe00002c7**
+inside selector 21, followed by inner status -42402 and clean exit. These are
+source/operation identifiers, not key values. No key/IV/data buffer was logged.
+
+The original generic API canonicalizes source-kind bit 31 and uses that bit
+around descriptor preparation. A narrowly scoped marked-software-key case was
+implemented and tested with the same NIST ciphertext; plain and marked hardware
+selectors remain refused. That compatibility improvement does not resolve 2201.
+
+Original AppleS8000AES initializes the key-description table pointer at parent
++0x98 to the static table whose first record names **2201** and root selector
+**2000 (UID)**. The table has 13 records of 24 bytes. Original createSpecialKeys
+reads each record's root selector and invokes its original AES API to derive the
+128-bit special key. Only descriptor identifiers, pointer assignment and control
+flow were inspected: seed and derived-key bytes were not read in this capture. The caller-supplied key
+mode cannot perform this UID-rooted operation.
+
+The public legacy IOAES interface identifies 0x7d0 as UID and 0x7d1 as UIDPlus;
+this is corroborating nomenclature, not a claim that the legacy structure is the
+full 24A446 ABI. Apple documents hardware UID roots and non-extractability in
+[Platform Security](https://support.apple.com/en-gb/guide/security/sec59b0b31ff/web).
+Read-only SM8550 inspection found smcinvoke, qcom_scm and qcom_ice interfaces.
+The examined upstream ICE/SCM API concerns wrapped storage keys, not a validated
+replacement for this UID-rooted AES contract. No secure-world key operation,
+key generation, KeyMint/RPMB operation or Android-data modification was issued.
+A legitimate equivalent UID provider has not been established; account credentials
+do not supply that missing operation. Native catalogs are still not qualified,
+and separate AMS/network/CoreLocation issues are not declared resolved.
+
+Final observed hardware state for these rounds is **TWRP, diagnostic retained**,
+per the owner's faster-iteration instruction. No use28 restoration or full hash
+sweep was performed between fast candidates. The original stable backup remains
+available. Candidate paths and current state are recorded privately in
+`CURRENT-HARDWARE.json`; source and reproduction instructions are retained here.
+
+### Local software provider and original daemon readiness
+
+With the owner-authorized `-xu` boot gate, the provider derives selector 2201
+from a random, persisted 256-bit local software root and the firmware's fixed
+16-byte derivation context. The diagnostic mode uses the same AES primitive.
+It exposes creation/load and return status only. The source and offline tests
+cover storage validation, the derivation, and refusal of other hardware sources.
+
+Signed-out tests on X910 measured AES operation status **0** and original
+FairPlay selector-21 inner status **0**, including a repeat boot that reused the
+software root. The original daemon remained alive for about 196 seconds and
+its main thread waited in dispatch. The native AMS user-agent probe completed
+and the bag reported loaded and unexpired. The helper's separate HTTPS probe
+still returned -1009 in a later round. The Apple logo persisted while
+SpringBoard and backboardd waited on LaunchServices. Neither storefront,
+sign-in, nor content licensing was validated.
 
 ## Follow-up: post-IOKit exit and AMS controls
 

@@ -1,5 +1,22 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Local FairPlay and AMS startup recovered (2026-11-14)
+
+In signed-out hardware rounds, the explicit local software root supplies an
+AES-derived key to operation 2201. The original selector-21 inner status
+changed from **-42402** to **0**. The original `fairplayd.A2` stayed alive and
+waited for work. It initialized on a later boot with the same local root.
+The native AMS user-agent probe completed with the bag loaded and unexpired.
+
+The catalogs remain unverified. In the last UI round, SpringBoard and
+backboardd were waiting on LaunchServices while the display still showed
+the Apple logo. The next distinction is between an active LaunchServices
+rebuild and a stalled request. FairPlay startup success does not qualify
+license validation, protected playback or sign-in on this tablet.
+
+See [the provider and build instructions](../../diagnostics/software-aes27/README.md)
+and [the IOKit observations](../../docs/notes/x910-fairplay-iokit-observed-20261113.md).
+
 ## Executed boot dependencies — absent IOAES, zero UTC (2026-11-14)
 
 A bounded caller-filtered boot probe in the original FairPlay driver records

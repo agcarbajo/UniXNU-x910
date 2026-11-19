@@ -1,0 +1,22 @@
+{
+  "source_component": "https://github.com/UniXNU/SoftwareAES",
+  "revision": "4a45326da5c2cd6fe6813d79ee43db20805628af",
+  "license": "BSD-2-Clause-Patent",
+  "target": "24A446 arm64e",
+  "changes": [
+    "getAlgorithmName declared by IOCryptoAccelerator parent as measured in 24A446",
+    "late start via normal OSMetaClass registration context",
+    "read-only aggregate selftest/usage metadata",
+    "fixed request-kind counters and same-thread rejection event without key/IV/buffer logging",
+    "normalizes source-kind bit 31 as original API does, while retaining nonzero/hardware-key refusal",
+    "explicit -xu local diagnostic root generated on-device, private persistence and original 2201 derivation; Apple verification code remains unchanged"
+  ],
+  "crypto_implementation_unchanged": true,
+  "hardware_keys_supported": false,
+  "software_provided_keys_only": true,
+  "compiled_vtable_authentications_matched": 181,
+  "hardware_qualification": "Local software root created on tablet and loaded unchanged at next boot; original FairPlay selector21 status0 and daemon persists; public catalogs not qualified",
+  "meaning": "AES primitive retained; the provider adds source normalization, status-only instrumentation and an opt-in local root",
+  "local_software_uid_user_authorized": true,
+  "local_software_uid_mode": "-xu"
+}

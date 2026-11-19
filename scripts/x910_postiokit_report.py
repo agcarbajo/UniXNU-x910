@@ -21,6 +21,15 @@ def analyze_boot(text):
         'io_saturated':bool(int(header[2])&2),'clock_saturated':bool(int(header[2])&4),'events':rows,
         'scope':'first eight observations per kind, original FairPlay executable caller range only; no arguments or service data'}
 
+def analyze_software_aes(text):
+    match=re.search(r'software_aes_v1 stage=(\d+) result=(0x[0-9a-f]+) kat=(\d+) interface=(\d+) registered=(\d+) completed=(\d+) unsupported_key=(\d+) software_explicit_keys_only=([01])',text)
+    if not match:return {'status':'UNAVAILABLE'}
+    stage,result,kat,api,registered,completed,unsupported,explicit=match.groups()
+    extra={key:int(value) for key,value in re.findall(r'\b(device_key_requests|other_nonzero_key_requests|unsupported_operation_requests|rejected_key_kind|rejected_operation_kind|flagged_software_requests|local_software_uid|uid_ready|uid_file_created|uid_file_loaded|uid_file_error)=(-?\d+)',text)}
+    return {'status':'REGISTERED_KAT_PASSED' if registered=='1' and kat=='1' and api=='1' else 'NOT_QUALIFIED',
+        'stage':int(stage),'start_result':result,'known_answer':int(kat),'interface_test':int(api),'registered':registered=='1',
+        'completed_including_selftests':int(completed),'unsupported_including_selftests':int(unsupported),'explicit_software_keys_only':explicit=='1','request_kinds':extra}
+
 def public_names(root):
     names={}
     for line in (root/'bsd/kern/syscalls.master').read_text().splitlines():
@@ -49,9 +58,9 @@ def analyze(text, names=None,traps=None,errors=None):
         rows.append(row);groups[pid].append(row)
     out={'status':'COMPLETE_SNAPSHOT' if [x['seq'] for x in rows]==list(range(int(header[1]))) else 'INCOMPLETE_SNAPSHOT',
          'events':int(header[1]),'full':header[2]=='1','allocation_failed':header[3]=='1',
-         'raw_identifiers_exported':False,'processes':[],'boot_dependencies':analyze_boot(text)}
+         'raw_identifiers_exported':False,'processes':[],'boot_dependencies':analyze_boot(text),'software_aes':analyze_software_aes(text)}
     for pid,events in groups.items():
-        if not any(x['op'] in (8,12,14,15,16,17,18) for x in events):continue
+        if not any(x['op'] in (8,12,14,15,16,17,18,19,20) for x in events):continue
         tids={};trace=[];failures=Counter()
         for x in events:
             if x['op'] not in (3,4,5,7,8):continue
@@ -72,6 +81,9 @@ def analyze(text, names=None,traps=None,errors=None):
         out['processes'].append({'ordinal':len(out['processes'])+1,'exit1_requested':any(x['op']==5 for x in events),
             'sample_from_exec':any(x['op']==18 for x in events),
             'checkpoint_reached':any(x['op']==8 for x in events),
+            'scoped_aes_refusals':[{'key_source_kind':x['number'] if x['number']!=0xffffffff else 'other','operation_kind':x['aux'] if x['aux']!=0xffffffff else 'other','status':hex(x['status']),'sequence':x['seq']} for x in events if x['op']==20 and x['status']!=0],
+            'scoped_aes_requests':[{'key_source_kind':x['number'] if x['number']!=0xffffffff else 'other','operation_kind':x['aux'] if x['aux']!=0xffffffff else 'other','status':hex(x['status']),'sequence':x['seq']} for x in events if x['op']==20],
+            'scoped_driver_dependencies':[{'service':'IOAESAccelerator' if x['number']==1 else 'unknown','service_present':bool(x['status']),'sequence':x['seq']} for x in events if x['op']==19],
             'provider_context':[{'phase':'before' if x['phase']==5 else 'after','available':x['valid'],'provider_nonnull':bool(x['status']) if x['valid'] else None,'context_nonnull':bool(x['aux']) if x['valid'] else None} for x in events if x['op']==17],
             'selector21_reported_statuses':[{'status':hex(x['status']),'field_available':x['phase']==9} for x in events if x['op']==16],
             'dispatch_client_flags':[{'selector':x['number'],'fairplay_client_class':bool(x['status']),'userclient_2022':bool(x['aux'])} for x in events if x['op']==15 and x['phase']==0],

@@ -81,12 +81,19 @@ static void x910_boot_record(uintptr_t caller, uint32_t kind, uint32_t phase, ui
     e->time = mach_absolute_time(); e->kind = kind; e->phase = phase; e->caller = off; e->value = value;
     __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
 }
+static void x910_internal_event(uint32_t, uint32_t, uint32_t);
 extern "C" void x910_boot_io_event(uintptr_t caller, uint32_t phase, uint32_t present);
-extern "C" void x910_boot_io_event(uintptr_t caller, uint32_t phase, uint32_t present) { x910_boot_record(caller, 1, phase, present != 0); }
+extern "C" void x910_boot_io_event(uintptr_t caller, uint32_t phase, uint32_t present) {
+    uint32_t off;
+    if (x910_boot_offset(caller, &off) && phase == 9) { x910_internal_event(19, 1, present != 0); }
+    x910_boot_record(caller, 1, phase, present != 0);
+}
 extern "C" void x910_boot_clock(uintptr_t caller, uint64_t seconds);
 extern "C" void x910_boot_clock(uintptr_t caller, uint64_t seconds) {
     x910_boot_record(caller, 2, seconds <= UINT32_MAX ? 9 : 0, seconds <= UINT32_MAX ? (uint32_t)seconds : 0);
 }
+
+extern "C" int x910_software_aes_metadata(char *, size_t) __attribute__((weak_import));
 
 static int
 x910_io_read SYSCTL_HANDLER_ARGS
@@ -94,7 +101,7 @@ x910_io_read SYSCTL_HANDLER_ARGS
     if (req->newptr) { return EPERM; }
     const uint32_t count = __atomic_load_n(&x910_io_count, __ATOMIC_ACQUIRE);
     const X910IOEvent *events = __atomic_load_n(&x910_io_events, __ATOMIC_ACQUIRE);
-    char line[192];
+    char line[512];
     int n = snprintf(line, sizeof(line), "v1 count=%u full=%u allocation_failed=%u\n", count,
         __atomic_load_n(&x910_io_full, __ATOMIC_RELAXED),
         __atomic_load_n(&x910_io_allocation_failed, __ATOMIC_RELAXED));
@@ -122,6 +129,10 @@ x910_io_read SYSCTL_HANDLER_ARGS
             else { n = snprintf(line, sizeof(line), "bootseq=%u kind=%u phase=%u caller=0x%x tick=%llu value=%u\n", i,e->kind,e->phase,e->caller,(unsigned long long)e->time,e->value); }
             error = SYSCTL_OUT(req, line, n);
         }
+    }
+    if (!error && x910_software_aes_metadata) {
+        n = x910_software_aes_metadata(line, sizeof(line));
+        if (n > 0 && (size_t)n < sizeof(line)) { error = SYSCTL_OUT(req, line, n); }
     }
     if (!error) { error = SYSCTL_OUT(req, "", 1); }
     return error;
@@ -211,6 +222,11 @@ static void x910_dispatch_target(Client *client, uint32_t selector, bool version
     x910_io_record(pid, 15, 1, module, offset, selector, 1);
 }
 } // C++ linkage for the read-only diagnostic template
+extern "C" void x910_aes_request_event(uint32_t kind, uint32_t operation, uint32_t status);
+extern "C" void x910_aes_request_event(uint32_t kind, uint32_t operation, uint32_t status) {
+    uint32_t pid;
+    if (x910_current_scope(&pid)) { x910_io_record(pid, 20, 9, kind, status, operation, 1); }
+}
 extern "C" void x910_crypto_event(uint32_t number, uint32_t status);
 extern "C" void x910_crypto_event(uint32_t number, uint32_t status) { x910_internal_event(12, number, status); }
 extern "C" void x910_registry_event(uint32_t number, uint32_t present);

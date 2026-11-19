@@ -40,7 +40,10 @@ def main():
     p.add_argument('--replacement', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--extra-replacement', action='append', default=[], metavar='OBJECT_SUFFIX=FILE')
+    p.add_argument('--additional-object', action='append', default=[], type=Path, help='Owned relocatable objects, candidate link only')
     a = p.parse_args()
+    if any(not item.is_file() or item.suffix not in ('.o','.cpo') for item in a.additional_object):
+        raise SystemExit('invalid additional object')
     if a.out.exists():
         raise SystemExit('output must be new')
     a.out.mkdir(parents=True)
@@ -77,6 +80,8 @@ def main():
                 if len(selected) != 1 or not Path(target).is_file():
                     raise SystemExit('invalid extra object replacement')
                 filelist = filelist.replace(selected[0],str(Path(target).resolve()))
+            if a.additional_object:
+                filelist = filelist.rstrip('\n') + '\n' + ''.join(str(item.resolve())+'\n' for item in a.additional_object)
         listing = a.out.resolve()/(label+'.filelist')
         listing.write_text(filelist)
         argv = flags + ['-filelist', str(listing)]
