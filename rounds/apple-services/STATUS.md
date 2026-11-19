@@ -38,6 +38,27 @@ NSURLErrorDomain -1009. The helper records fixed numeric statuses and presence
 flags. It does not record local addresses, DHCP options, service identifiers
 or network names.
 
+## Public internet returns before a token encoding failure (2026-11-19)
+
+A control boot used the original diagnostic ADT without a host UTC seed. The
+first three network samples were offline. At roughly 190 seconds, iPadOS had
+set current UTC and published the en0 default service and DNS. Name resolution
+and public IPv4 TCP succeeded, and HTTPS to the original bag returned HTTP 200.
+The reachable path persisted through the Music request. Earlier seeded samples
+were taken before this point, so the difference does not establish that UTC
+seeding caused the initial network delay.
+
+Both original apps opened. App Store still showed “No se puede conectar”.
+Music's original media-token request logged token encoding failure with
+Mescal-related error metadata while the route remained up. FairPlay's original
+selector-21 provider status was 0 before and after these requests. The native
+user-agent probe prepared its device component. The AMSBag probe's specific
+URL lookup returned 204. Public HTTPS and service signing are separate checks.
+
+The next hardware round attaches the app-specific metadata collector after
+process launch and then requests the original public content again. No account
+authentication or protected playback has been validated.
+
 ## Local FairPlay and AMS startup recovered (2026-11-14)
 
 In signed-out hardware rounds, the explicit local software root supplies an

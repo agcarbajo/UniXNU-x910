@@ -18,6 +18,10 @@ int main(void) { @autoreleasepool {
  a=x910AMSFailureMetadata([NSString stringWithFormat:@"SAPInit failed: -42000 %@",secret]);
  assert([a containsObject:@"amsfailure stage=sap_init status=-42000"]);
  assert([[a componentsJoinedByString:@" "] rangeOfString:secret].location==NSNotFound);
+ a=x910AMSFailureMetadata([NSString stringWithFormat:@"Could not SAP prime: 42005 %@",secret]);
+ assert([a containsObject:@"amsfailure stage=sap_prime_failed"]);
+ assert([a containsObject:@"amsfailure stage=sap_prime status=42005"]);
+ assert([[a componentsJoinedByString:@" "] rangeOfString:secret].location==NSNotFound);
  assert(x910AMSFailureMetadata(secret).count==0);
  assert(x910AMSFailureMetadata(@"Account password and token").count==0);
  assert(x910AMSFailureMetadata(@"SAPInit failed: nonnumeric").count==0);
