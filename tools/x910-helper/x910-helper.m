@@ -2164,6 +2164,7 @@ static void httpsProbe(NSString *url) {
     [s invalidateAndCancel];
     report(@"https %@: %@", url, line);
 }
+#include "public_network_probe.h"
 // bgdl1 (2026-11-11): bgdl URL [seconds] [default]: a download task in a background NSURLSession (nsurlsessiond does the transfer), as apps
 // that download large files do; with `default`, the same in an in-process session. Reports the delegate's calls.
 @interface X910BgDl : NSObject <NSURLSessionDownloadDelegate>
@@ -3401,6 +3402,8 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"machlookup"] && w.count > 1) { machLookup(w[1]);
         } else if ([cmd isEqualToString:@"kctest"] && w.count > 1) { kcTest(w[1]);
         } else if ([cmd isEqualToString:@"mg"] && w.count > 1) { mgProbe([w subarrayWithRange:NSMakeRange(1, w.count - 1)]);
+        } else if ([cmd isEqualToString:@"public-net"] && w.count == 1) { publicNetworkProbe();
+        } else if ([cmd isEqualToString:@"public-net-renew"] && w.count == 1) { publicNetworkRenew();
         } else if ([cmd isEqualToString:@"https"] && w.count > 1) { httpsProbe(w[1]);
         } else if ([cmd isEqualToString:@"urlapps"] && w.count > 1) {
             id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:NSSelectorFromString(@"defaultWorkspace")];

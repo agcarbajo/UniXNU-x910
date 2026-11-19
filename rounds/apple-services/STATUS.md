@@ -1,5 +1,43 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## LaunchServices finishes seeding and Music opens (2026-11-19)
+
+A signed-out boot after the tablet had been used for Ubuntu required restoring
+the tested X910 UEFI loader in the boot partition. The previous boot image was
+backed up before writing UEFI v29. The next controller verified that loader
+before rebooting. The diagnostic kernel and service configuration were retained.
+
+During startup, original `lsd` clients waited in `_LSDatabaseWaitForSeeding`.
+Its workers were enumerating original system bundles and building localization
+tables. Allowing initialization to finish brought up SpringBoard. No database
+reset or service restart was added for this round.
+
+Music opened in the foreground and showed “No hay conexión a internet”. The
+App Store launch request was accepted, but the camera still showed Home and
+storefront availability was unverified. Original FairPlay's selector-21
+inner status remained 0.
+
+A follow-up reached SpringBoard again. Network.framework reported no usable
+route, no DNS, and no Wi-Fi path. The BSD IPv4 routing table still had an
+`en0` default gateway and the helper responded on the LAN. The resolver
+failed for the public bag hostname. Both the bag and unrelated public Apple
+HTTPS control returned NSURLErrorDomain -1009 on the tablet and HTTP 200
+on the Mac. The original AMS user-agent probe finished, while AMSBag
+returned AMSErrorDomain 203. Separately, App Store's main thread waited in
+a synchronous CoreLocation call during authorization initialization.
+A subsequent round displayed the original App Store navigation and “No se puede
+conectar”. On that boot, the active en0 link and local IPv4 state existed, but
+configd published neither a primary IPv4 service nor usable DNS servers.
+A public TCP connection using an IPv4 literal returned ENETUNREACH, and a
+route lookup for that destination failed after configd relaunched. Restarting
+configd once did not recover the path. The exact reason the en0 service is
+not selected remains open. The native lease refresh was accepted, yet the
+following sample still found no en0 IPv4 service, no global gateway, and no
+DNS servers. Public TCP still returned ENETUNREACH and HTTPS still returned
+NSURLErrorDomain -1009. The helper records fixed numeric statuses and presence
+flags. It does not record local addresses, DHCP options, service identifiers
+or network names.
+
 ## Local FairPlay and AMS startup recovered (2026-11-14)
 
 In signed-out hardware rounds, the explicit local software root supplies an
