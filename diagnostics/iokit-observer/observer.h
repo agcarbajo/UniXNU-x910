@@ -18,6 +18,7 @@ static X910IOEvent *x910_io_events;
 static uint32_t x910_io_allocation_failed;
 static uint32_t x910_io_count;
 static uint32_t x910_io_full;
+static uint32_t x910_io_init_succeeded;
 
 static void
 x910_io_record(uint32_t pid, uint32_t operation, uint32_t phase,
@@ -284,6 +285,9 @@ extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
     uint32_t number, uint32_t status);
 extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
     uint32_t number, uint32_t status) {
+    // A healthy daemon keeps running and otherwise fills the buffer with
+    // ordinary traps before a later IOKit request or launchd replacement.
+    if (operation != 5 && __atomic_load_n(&x910_io_init_succeeded, __ATOMIC_ACQUIRE)) { return; }
     if (!__atomic_load_n(&x910_post_pids[0], __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&x910_pre_pids[0], __ATOMIC_ACQUIRE)) { return; }
     uint32_t pid = (uint32_t)proc_selfpid();
@@ -360,6 +364,7 @@ public:
         uint32_t status = 0;
         memcpy(&status, (const uint8_t *)output + 0x224, sizeof(status));
         x910_io_record(pid, 16, 9, 21, status, 0, 1);
+        if (status == 0) { __atomic_store_n(&x910_io_init_succeeded, 1, __ATOMIC_RELEASE); }
     }
     void status(uint32_t p, kern_return_t result) const {
         if (pid) { x910_io_record(pid, operation, p, argument, 0, (uint32_t)result, 1); }

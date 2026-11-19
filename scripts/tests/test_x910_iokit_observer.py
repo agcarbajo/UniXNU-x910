@@ -243,6 +243,19 @@ int main() {
   test_pid=103;before=x910_io_count;x910_post_event(3,9,5,2);assert(x910_io_count==before);
   test_pid=101;x910_post_event(5,9,1,0);before=x910_io_count;
   x910_post_event(3,9,5,2);assert(x910_io_count==before);
+  test_pid=102;
+  {
+    unsigned char status_only[0x228]={};
+    X910IOTrace t(2,21);
+    t.protocol_status(0,status_only,sizeof(status_only),true,true);
+    before=x910_io_count;
+    x910_post_event(3,9,5,2);
+    assert(x910_io_count==before);
+    X910IOTrace later(2,34);
+    assert(later.finish(-3)==-3 && x910_io_count==before+2);
+    x910_post_event(5,9,1,0);
+    assert(x910_io_count>before+2);
+  }
   test_pid=42;
   std::vector<std::thread> writers;
   for(int i=0;i<8;++i) writers.emplace_back([] { for(int j=0;j<200;++j) {

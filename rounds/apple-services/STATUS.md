@@ -1,5 +1,37 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Clock and FairPlay restart control (2026-11-19)
+
+The signed-out original boot first initialized FairPlay at calendar time zero
+with selector-21 status 0. Once iPadOS had valid UTC and HTTP 200, the helper
+sent SIGTERM once to the original daemon and observed a replacement PID.
+The 2048-event observer was already full, so it could not qualify startup
+for the replacement. The storefront test was skipped in that round. The
+X910 returned to TWRP. This result does not determine whether restarting
+FairPlay affects Mescal.
+
+A separate boot seeded real UTC before the driver's first calendar query.
+FairPlay returned inner selector-21 status 0 and the tablet later reached
+the public bag endpoint over HTTPS. Both original app captures again
+showed a failed Mescal session and media-token encoding failure. The clock
+change alone did not resolve either storefront.
+
+After the observer began keeping only IOKit results and exit markers once
+selector 21 initialized successfully, the original daemon could be
+qualified after one normal relaunch with valid UTC and public HTTPS.
+The old and new task each returned inner selector-21 status 0. Each
+before/after storefront pair contained the same 931 published events,
+with no capacity or allocation failure. No additional FairPlay-daemon
+IOKit method return was observed during either storefront request.
+
+App Store still reported Mescal session failure and no token signature.
+Music reported `AMSFairPlayGetHardwareInfo` status **-42184** in this round
+and media-token encoding failure. The original AMS wrapper forwarded the
+numeric result from its native device-information routine. The result
+does not define which verification or dependency failed inside that
+routine. Native account use remains unqualified. The tablet returned
+to TWRP.
+
 ## AES source 2204 completed, native Mescal still failed (2026-11-19)
 
 The late provider observer identified one previously unclassified decrypt
