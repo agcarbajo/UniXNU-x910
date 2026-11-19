@@ -130,6 +130,60 @@ finish:
 }
 static void amsBagProbeStart(void) { amsBagProbeStartWithSigningConfig(NO); }
 
+@protocol X910MescalInitializer
+- (instancetype)initWithMescalType:(NSUInteger)type logKey:(NSString *)key error:(NSError **)error;
+@end
+
+// Initialize the original object without requesting a signature. Report only
+// fixed error classes. The helper retains its normal authorization.
+static int gAMSMescalInitActive;
+static NSString *gAMSMescalInitResult;
+static void amsMescalInitState(void) {
+    NSString *result;
+    @synchronized(NSProcessInfo.processInfo) { result=gAMSMescalInitResult; }
+    report(@"amsmescal active=%d %@", __atomic_load_n(&gAMSMescalInitActive,__ATOMIC_ACQUIRE), result ?: @"not_started");
+}
+static void amsMescalInitStart(void) {
+    if (!__sync_bool_compare_and_swap(&gAMSMescalInitActive,0,1)) { report(@"amsmescal already_active"); return; }
+    @synchronized(NSProcessInfo.processInfo) { gAMSMescalInitResult=@"pending"; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        NSString *result=@"unsupported_abi";
+        @try {
+            dlopen("/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices",RTLD_NOW);
+            Class cls=NSClassFromString(@"AMSMescalFairPlay");
+            Method method=class_getInstanceMethod(cls,@selector(initWithMescalType:logKey:error:));
+            NSMethodSignature *sig=method ? [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)] : nil;
+            if (sig.numberOfArguments==5 && amsProbeType(sig.methodReturnType)[0]=='@' &&
+                strchr("Qq",amsProbeType([sig getArgumentTypeAtIndex:2])[0]) &&
+                amsProbeType([sig getArgumentTypeAtIndex:3])[0]=='@' &&
+                !strcmp(amsProbeType([sig getArgumentTypeAtIndex:4]),"^@")) {
+                NSError *error=nil;
+                id object=[(id<X910MescalInitializer>)[cls alloc] initWithMescalType:0 logKey:@"X910 diagnostic" error:&error];
+                if (object) result=@"initialized";
+                else if (!error) result=@"nil_without_error";
+                else {
+                    NSString *domain=[error.domain isEqualToString:@"AMSErrorDomain"] ? @"AMSErrorDomain" : @"other";
+                    id nativeReason=error.userInfo[@"AMSFailureReason"];
+                    NSString *reason=[nativeReason isKindOfClass:NSString.class] ? nativeReason : error.localizedFailureReason ?: @"";
+                    NSString *stage=@"unclassified";
+                    if ([reason containsString:@"Failed to fetch hardware info"]) stage=@"hardware_info";
+                    result=[NSString stringWithFormat:@"failed stage=%@ domain=%@ code=%ld",stage,domain,(long)error.code];
+                    if ([reason hasPrefix:@"SAPInit failed:"]) {
+                        NSScanner *scan=[NSScanner scannerWithString:[reason substringFromIndex:@"SAPInit failed:".length]];
+                        long long nativeCode=0;
+                        result=[NSString stringWithFormat:@"failed stage=sap_init domain=%@ code=%ld",domain,(long)error.code];
+                        if ([scan scanLongLong:&nativeCode] && scan.isAtEnd && nativeCode>=INT32_MIN && nativeCode<=INT32_MAX)
+                            result=[result stringByAppendingFormat:@" native_status=%lld",nativeCode];
+                    }
+                }
+            }
+        } @catch (NSException *exception) { result=@"objc_exception"; }
+        @synchronized(NSProcessInfo.processInfo) { gAMSMescalInitResult=result; }
+        __atomic_store_n(&gAMSMescalInitActive,0,__ATOMIC_RELEASE);
+    });
+    report(@"amsmescal started");
+}
+
 static void amsBagProbeDetail(void) {
     id bag, item; @synchronized(gAMSBagProbe) { bag=gAMSBagObject;item=gAMSBagValueObject; }
     for (NSString *name in @[@"isLoaded",@"isExpired"]) {

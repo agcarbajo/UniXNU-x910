@@ -1,5 +1,36 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Native Mescal initialization fails before SAP
+
+A signed-out test called the stock `AMSMescalFairPlay` initializer through
+the helper without requesting a signature. The installed helper retains
+its existing authorization. The initializer returned AMSErrorDomain 12.
+The first classifier used the standard NSError failure reason and could
+not distinguish the two branches. The framework stores its reason in
+`AMSFailureReason`. A follow-up classified that field locally without
+exporting it. It confirmed `hardware_info`, before the original SAP
+initialization step, with HTTP 200 from the public bag.
+
+This reproduces the failed hardware-information stage outside the two
+storefronts under the helper's own process context. It does not establish
+which device attribute or dependency failed or prove that every storefront
+request follows the same branch. The original apps remain unqualified
+for catalog loading or use with a real account.
+
+## Original raw Mach service declaration control
+
+The test replaced only the signed port cache and its detached signature
+with the previously built version whose FairPlay Mach service declaration
+matches the original. The kernel, diagnostic helper and trust modules
+remained the same. Visible cache file sizes matched the staged pair.
+After HTTPS 200, all three queried original FairPlay endpoints were
+registered. The original daemon initialized successfully. Both original
+apps still reported Mescal session failure and media token encoding failure.
+The bounded before/after IOKit snapshots matched and were not saturated.
+The operating system denied the helper's optional task inspection, so the
+test gives no direct evidence about which endpoint handled either request.
+The tablet returned to TWRP.
+
 ## Clock and FairPlay restart control (2026-11-19)
 
 The signed-out original boot first initialized FairPlay at calendar time zero

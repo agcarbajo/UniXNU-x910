@@ -55,6 +55,17 @@ static void report(NSString *fmt,...) { va_list args;va_start(args,fmt);NSString
 @implementation AMSMediaTokenService
 + (id)createBagForSubProfile { return [TokenProfileBag new]; }
 @end
+@interface AMSMescalFairPlay : NSObject
+- (instancetype)initWithMescalType:(NSUInteger)type logKey:(NSString *)key error:(NSError **)error;
+@end
+@implementation AMSMescalFairPlay
+- (instancetype)initWithMescalType:(NSUInteger)type logKey:(NSString *)key error:(NSError **)error {
+ assert(type==0);
+ if (error) *error=[NSError errorWithDomain:@"AMSErrorDomain" code:12
+  userInfo:@{@"AMSFailureReason":@"Failed to fetch hardware info. UNECHOED_VALUE"}];
+ return nil;
+}
+@end
 #include "HEADER"
 static int badReader(id self,SEL sel,NSError **error) { abort(); }
 static void pump(void) {
@@ -74,6 +85,13 @@ int main(void) { @autoreleasepool {
  assert([[lines componentsJoinedByString:@"\n"] rangeOfString:@"PRIVATE_COMPONENT_DO_NOT_LOG"].location==NSNotFound);
 
  assert([[lines componentsJoinedByString:@"\n"] rangeOfString:@"SECRET_NOT_LOGGED"].location==NSNotFound);
+ amsMescalInitStart();
+ NSDate *mescalLimit=[NSDate dateWithTimeIntervalSinceNow:3];
+ while (__atomic_load_n(&gAMSMescalInitActive,__ATOMIC_ACQUIRE) && mescalLimit.timeIntervalSinceNow>0)
+   CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.01,true);
+ amsMescalInitState();
+ assert([lines.lastObject containsString:@"failed stage=hardware_info domain=AMSErrorDomain code=12"]);
+ assert([[lines componentsJoinedByString:@"\n"] rangeOfString:@"UNECHOED_VALUE"].location==NSNotFound);
  amsBagProbeStartWithSigningConfig(YES);pump();amsBagProbeState();
  assert([gAMSBagProbe[@"phase"] isEqual:@"finished_value"]);
  assert([[lines componentsJoinedByString:@"\n"] rangeOfString:@"SECRET_NOT_LOGGED"].location==NSNotFound);
