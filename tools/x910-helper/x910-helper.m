@@ -2071,6 +2071,7 @@ static void machLookup(NSString *name) {
             @"com.apple.fairplayd",
             @"com.apple.fairplayd.versioned",
             @"com.apple.fairplayd.xpc",
+            @"com.apple.fairplaydeviceidentityd",
             @"com.apple.unfreed",
             @"com.apple.xpc.amsengagementd"
         ];
@@ -3233,6 +3234,15 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"amsbag-signing-start"] && w.count==1) { amsBagProbeStartWithSigningConfig(YES);
         } else if ([cmd isEqualToString:@"amsmescal-init"] && w.count==1) { amsMescalInitStart();
         } else if ([cmd isEqualToString:@"amsmescal-state"] && w.count==1) { amsMescalInitState();
+        } else if ([cmd isEqualToString:@"amsmescal-log"] && w.count==1) {
+            if (!__sync_bool_compare_and_swap(&gAmsDiagActive,0,1)) {
+                report(@"amsdiag capture already active");
+            } else if (!oslogFor(20,@"x910-helper",0x180,128,true,true,getpid())) {
+                __atomic_store_n(&gAmsDiagActive,0,__ATOMIC_RELEASE);
+                report(@"amsmescal log unavailable");
+            } else {
+                report(@"amsmescal log started own_process_only");
+            }
         } else if ([cmd isEqualToString:@"amsbag-state"] && w.count==1) { amsBagProbeState();
         } else if ([cmd isEqualToString:@"amsapp-start"] && w.count==3 && ( [w[1] isEqualToString:@"Music"] || [w[1] isEqualToString:@"AppStore"])) {
             unsigned seconds=(unsigned)[w[2] intValue];pid_t selected=pidByName(w[1].UTF8String);

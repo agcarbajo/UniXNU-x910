@@ -19,6 +19,29 @@ static uint32_t x910_io_allocation_failed;
 static uint32_t x910_io_count;
 static uint32_t x910_io_full;
 static uint32_t x910_io_init_succeeded;
+static uint64_t x910_mescal_probe_thread;
+static uint32_t x910_mescal_probe_count;
+static uint32_t x910_mescal_send_count;
+static void x910_io_record(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+extern "C" bool x910_mescal_trace_active(void);
+extern "C" void x910_mescal_trace_receiver(int receiver);
+bool x910_mescal_trace_active(void) {
+    const uint64_t target = __atomic_load_n(&x910_mescal_probe_thread, __ATOMIC_ACQUIRE);
+    return target && thread_tid(current_thread()) == target;
+}
+void x910_mescal_trace_receiver(int receiver) {
+    if (!x910_mescal_trace_active() ||
+        __atomic_fetch_add(&x910_mescal_send_count, 1, __ATOMIC_RELAXED) >= 48) { return; }
+    auto proc = receiver > 0 ? proc_find(receiver) : nullptr;
+    const char *name = proc ? proc_best_name(proc) : "";
+    const uint32_t category = !strcmp(name, "fairplayd.A2") ? 1 :
+        !strcmp(name, "fairplaydeviceidentityd") ? 2 : receiver == 1 ? 3 :
+        !strcmp(name, "securityd") ? 4 : !strcmp(name, "mobilegestaltd") ? 5 :
+        !strcmp(name, "adid") ? 6 : receiver <= 0 ? 7 : 0;
+    if (proc) { proc_rele(proc); }
+    x910_io_record((uint32_t)proc_selfpid(), 25, 0, category, 0, 0, 1);
+}
 
 static void
 x910_io_record(uint32_t pid, uint32_t operation, uint32_t phase,
@@ -141,6 +164,35 @@ x910_io_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, x910_iokit_observer,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 0, x910_io_read, "A", "Bounded port IOKit diagnostic, no payloads");
+
+// The diagnostic helper arms only its current thread around its own call to
+// the stock initializer. No kernel port, registers or messages are inspected.
+static int x910_mescal_trace_control SYSCTL_HANDLER_ARGS {
+    if (!req->newptr) { return EPERM; }
+    char name[17] = {};
+    proc_selfname(name, sizeof(name));
+    if (strcmp(name, "x910-helper")) { return EPERM; }
+    uint32_t command = 0;
+    int error = SYSCTL_IN(req, &command, sizeof(command));
+    if (error) { return error; }
+    uint64_t thread = thread_tid(current_thread());
+    if (command == 1) {
+        uint64_t empty = 0;
+        if (!__atomic_compare_exchange_n(&x910_mescal_probe_thread, &empty, thread,
+                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { return EBUSY; }
+        __atomic_store_n(&x910_mescal_probe_count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&x910_mescal_send_count, 0, __ATOMIC_RELAXED);
+    } else if (command == 0) {
+        if (!__atomic_compare_exchange_n(&x910_mescal_probe_thread, &thread, 0,
+                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { return EPERM; }
+    } else {
+        return EINVAL;
+    }
+    return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, x910_mescal_trace_control,
+    CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
+    nullptr, 0, x910_mescal_trace_control, "I", "Own helper Mach transport observation");
 
 // Scope numeric internal-call results to the IOKit initialization calls of
 // two original-daemon lifetimes, on the SAME thread. No arguments are read.
@@ -285,6 +337,13 @@ extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
     uint32_t number, uint32_t status);
 extern "C" void x910_post_event(uint32_t operation, uint32_t phase,
     uint32_t number, uint32_t status) {
+    if (operation == 4 && phase == 9 && (number == 31 || number == 32 || number == 47)) {
+        uint64_t target = __atomic_load_n(&x910_mescal_probe_thread, __ATOMIC_ACQUIRE);
+        if (target && thread_tid(current_thread()) == target) {
+            uint32_t count = __atomic_fetch_add(&x910_mescal_probe_count, 1, __ATOMIC_RELAXED);
+            if (count < 48) { x910_io_record((uint32_t)proc_selfpid(), 24, 9, number, status, 0, 1); }
+        }
+    }
     // A healthy daemon keeps running and otherwise fills the buffer with
     // ordinary traps before a later IOKit request or launchd replacement.
     if (operation != 5 && __atomic_load_n(&x910_io_init_succeeded, __ATOMIC_ACQUIRE)) { return; }

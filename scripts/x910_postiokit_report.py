@@ -59,6 +59,12 @@ def analyze(text, names=None,traps=None,errors=None):
     out={'status':'COMPLETE_SNAPSHOT' if [x['seq'] for x in rows]==list(range(int(header[1]))) else 'INCOMPLETE_SNAPSHOT',
          'events':int(header[1]),'full':header[2]=='1','allocation_failed':header[3]=='1',
          'raw_identifiers_exported':False,'processes':[],'boot_dependencies':analyze_boot(text),'software_aes':analyze_software_aes(text)}
+    recipient_classes = {0:'other_user_process', 1:'fairplayd.A2', 2:'fairplaydeviceidentityd',
+                         3:'launchd', 4:'securityd', 5:'mobilegestaltd', 6:'adid', 7:'no_user_receiver'}
+    out['helper_mescal_transport'] = [
+        {'sequence':x['seq'], 'trap':x['number'], 'return_status':hex(x['status'])}
+        if x['op']==24 else {'sequence':x['seq'], 'receiver_class':recipient_classes.get(x['number'],'unknown')}
+        for x in rows if x['op'] in (24,25) and x['valid']]
     for pid,events in groups.items():
         if not any(x['op'] in (8,12,14,15,16,17,18,19,20) for x in events):continue
         tids={};trace=[];failures=Counter()

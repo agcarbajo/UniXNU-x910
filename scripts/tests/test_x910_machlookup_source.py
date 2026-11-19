@@ -22,7 +22,7 @@ class MachLookupSourceTests(unittest.TestCase):
         self.assertEqual(names,{
             "com.apple.fairplayd", "com.apple.fairplayd.xpc",
             "com.apple.fairplayd.versioned", "com.apple.unfreed",
-            "com.apple.xpc.amsengagementd",
+            "com.apple.xpc.amsengagementd", "com.apple.fairplaydeviceidentityd",
         })
         self.assertIn("containsObject:name",self.block)
         self.assertIn("disallowed service",self.block)

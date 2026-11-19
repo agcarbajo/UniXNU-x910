@@ -17,6 +17,36 @@ which device attribute or dependency failed or prove that every storefront
 request follows the same branch. The original apps remain unqualified
 for catalog loading or use with a real account.
 
+A capture limited to the helper process identified the original
+hardware-information return as **-42053** in that process. The previous
+Music request had reported **-42184**. These statuses are observations
+from different caller contexts.
+
+A bounded kernel observer captured four completed `mach_msg2_trap` calls
+with return 0 on the helper thread during its original initializer call.
+HTTPS returned 200 and the same hardware-information error remained.
+The trace inspects only the Mach trap number and transport status. It
+does not identify the destination or the application-level reply.
+The observer reported no overflow and recovery was confirmed.
+
+In the next signed-out control, the original `fairplaydeviceidentityd`
+process was already running and the helper obtained its registered Mach
+service. There was no matching entry in the disabled-jobs list. The
+native helper initializer returned -42053 both before and after that
+read-only lookup, with HTTP 200 from the public bag. This rules out the
+simple missing-or-disabled-service explanation. It does not demonstrate
+that the initializer sent to that service.
+
+The receiver observation then saw ten successful-copyin send paths
+during the same helper initializer call. Two ports belonged to
+`fairplayd.A2`, two to launchd, four to other user processes, and two
+had no identifiable user receiver. There was no matched
+`fairplaydeviceidentityd` receiver in that span. Four Mach traps returned
+zero, the trace was unsaturated, and the caller still logged -42053.
+A resolved destination is a routing observation. It does not expose
+the reply status or distinguish a daemon rejection from a subsequent
+client-side interpretation.
+
 ## Original raw Mach service declaration control
 
 The test replaced only the signed port cache and its detached signature

@@ -101,7 +101,12 @@ static void proc_selfname(char *b, int n) { snprintf(b,n,"%s",test_name); }
 static int test_pid = 42;
 static int proc_selfpid() { return test_pid; }
 static void *current_thread() { return nullptr; }
-static uint64_t thread_tid(void *) { return 123; }
+static uint64_t test_tid=123;
+static uint64_t thread_tid(void *) { return test_tid; }
+static int test_receiver;
+static int *proc_find(int pid) { test_receiver=pid; return &test_receiver; }
+static const char *proc_best_name(int *pid) { return *pid==44?"fairplaydeviceidentityd":"opaque"; }
+static void proc_rele(int *) {}
 static uint64_t mach_absolute_time() { return 1234; }
 extern "C" int x910_software_aes_metadata(char *p, size_t n) { return snprintf(p,n,"software_aes_v1 kat=1\\n"); }
 extern "C" { uintptr_t vm_kernel_slide=0; }
@@ -118,6 +123,7 @@ struct sysctl_req { void *newptr = nullptr; std::string out; };
 static int copy_out(sysctl_req *r, const void *p, int n) { r->out.append((const char*)p,n); return 0; }
 #define SYSCTL_HANDLER_ARGS (sysctl_req *req)
 #define SYSCTL_OUT(r,p,n) copy_out(r,p,n)
+#define SYSCTL_IN(r,p,n) (memcpy(p,(r)->newptr,n),0)
 #define SYSCTL_PROC(...)
 #include "OBSERVER_HEADER"
 int main() {
@@ -257,6 +263,29 @@ int main() {
     assert(x910_io_count>before+2);
   }
   test_pid=42;
+  {
+    uint32_t command=1;
+    sysctl_req control; control.newptr=&command;
+    assert(x910_mescal_trace_control(&control)==EPERM);
+    test_name="x910-helper";
+    assert(x910_mescal_trace_control(&control)==0);
+    before=x910_io_count;
+    test_tid=124;
+    x910_post_event(4,9,47,0x10000003);
+    assert(x910_io_count==before);
+    test_tid=123;
+    x910_post_event(4,9,47,0x10000003);
+    assert(x910_io_count==before+1 && x910_io_events[before].operation==24 &&
+           x910_io_events[before].transport==0x10000003);
+    x910_mescal_trace_receiver(44);
+    assert(x910_io_count==before+2 && x910_io_events[before+1].operation==25 &&
+           x910_io_events[before+1].argument==2 && x910_io_events[before+1].result==0);
+    command=0;
+    assert(x910_mescal_trace_control(&control)==0);
+    x910_post_event(4,9,47,0);
+    assert(x910_io_count==before+2);
+    test_name="fairplayd.A2";
+  }
   std::vector<std::thread> writers;
   for(int i=0;i<8;++i) writers.emplace_back([] { for(int j=0;j<200;++j) {
     X910IOTrace t(2,3); assert(t.finish(-1)==-1);

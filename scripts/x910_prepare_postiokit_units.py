@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile COPIES of three kernel boundary units. No arguments/payloads traced."""
+"""Compile copies of kernel boundary units. No message payloads are traced."""
 import argparse
 import hashlib
 import json
@@ -22,6 +22,15 @@ def instrument(name, text):
         text = one(text, 'skip_machcall:\n', 'skip_machcall:\n\tx910_post_event(mach_trap_table[call_number].mach_trap_returns_port ? 7 : 4, 9,\n\t    call_number, mach_trap_table[call_number].mach_trap_returns_port ? (retval != 0) : (unsigned int)retval);\n')
     elif name == 'kern_exit.c':
         text = one(text, '\nint\nexit1(proc_t p, int rv, int *retval)\n{', DECL+'\nint\nexit1(proc_t p, int rv, int *retval)\n{\n\tx910_post_event(5, 9, 1, (unsigned int)rv);')
+    elif name == 'mach_msg.c':
+        send = '\tmr = ipc_kmsg_send(kmsg, options, msg_timeout);'
+        text = one(text, send, '''	extern bool x910_mescal_trace_active(void);
+	extern void x910_mescal_trace_receiver(int receiver);
+	if (__improbable(x910_mescal_trace_active())) {
+		x910_mescal_trace_receiver(ipc_port_get_receiver_task(
+		    ikm_header(kmsg)->msgh_remote_port, NULL));
+	}
+'''+send)
     else:
         raise ValueError('unsupported unit')
     return text
@@ -31,12 +40,16 @@ def main():
     p.add_argument('--source-root', type=Path, required=True)
     p.add_argument('--objects', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--mescal-recipient', action='store_true',
+                   help='Compile only the Mach send receiver classification unit')
     a=p.parse_args()
     a.out.mkdir(parents=True,exist_ok=False)
     report={}
     units={'systemcalls.c':('bsd/dev/arm/systemcalls.c','bsd/DEVELOPMENT/systemcalls.o.json'),
            'bsd_arm64.c':('osfmk/arm64/bsd_arm64.c','osfmk/DEVELOPMENT/bsd_arm64.o.json'),
            'kern_exit.c':('bsd/kern/kern_exit.c','bsd/DEVELOPMENT/kern_exit.o.json')}
+    if a.mescal_recipient:
+        units={'mach_msg.c':('osfmk/ipc/mach_msg.c','osfmk/DEVELOPMENT/mach_msg.o.json')}
     for name,(source,db) in units.items():
         src=a.source_root/source
         before=src.read_bytes()
@@ -46,7 +59,8 @@ def main():
         config=json.JSONDecoder().raw_decode((a.objects/db).read_text())[0]
         assert Path(config['file']).resolve()==src.resolve()
         argv=[str(candidate) if x==config['file'] else x for x in config['arguments']]
-        argv[argv.index('-o')+1]=str(a.out.resolve()/(name+'.o'))
+        output='mach_msg.o' if name=='mach_msg.c' else name+'.o'
+        argv[argv.index('-o')+1]=str(a.out.resolve()/output)
         argv+=['-iquote',str(src.parent)]
         (a.out/(name+'.command.json')).write_text(json.dumps(argv,indent=2))
         with (a.out/(name+'.log')).open('w') as log:
@@ -56,6 +70,6 @@ def main():
         if rc:
             (a.out/'report.json').write_text(json.dumps(report,indent=2));raise SystemExit(name+' compile failed')
     (a.out/'report.json').write_text(json.dumps(report,indent=2))
-    print('three copied boundary units compiled; source unchanged')
+    print(f'{len(units)} copied boundary units compiled; source unchanged')
 
 if __name__=='__main__':main()

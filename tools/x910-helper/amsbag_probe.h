@@ -3,6 +3,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <mach/mach_time.h>
+#include <sys/sysctl.h>
 
 static NSMutableDictionary *gAMSBagProbe;
 static int gAMSBagProbeActive;
@@ -158,7 +159,19 @@ static void amsMescalInitStart(void) {
                 amsProbeType([sig getArgumentTypeAtIndex:3])[0]=='@' &&
                 !strcmp(amsProbeType([sig getArgumentTypeAtIndex:4]),"^@")) {
                 NSError *error=nil;
-                id object=[(id<X910MescalInitializer>)[cls alloc] initWithMescalType:0 logKey:@"X910 diagnostic" error:&error];
+                const char *scope="kern.x910_mescal_trace_control";
+                uint32_t flag=1;
+                BOOL armed=sysctlbyname(scope,NULL,NULL,&flag,sizeof(flag))==0;
+                id object=nil;
+                @try {
+                    object=[(id<X910MescalInitializer>)[cls alloc] initWithMescalType:0 logKey:@"X910 diagnostic" error:&error];
+                } @finally {
+                    if (armed) {
+                        flag=0;
+                        const int stop=sysctlbyname(scope,NULL,NULL,&flag,sizeof(flag));
+                        report(@"amsmescal transport_scope=%d",stop==0);
+                    }
+                }
                 if (object) result=@"initialized";
                 else if (!error) result=@"nil_without_error";
                 else {
