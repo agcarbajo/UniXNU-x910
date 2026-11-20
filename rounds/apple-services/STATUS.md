@@ -1,5 +1,21 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Paired USB comparison with iPhone 11 (2026-11-20)
+
+The owner's iPhone 11 reported iOS 16.1.2 (20B110) over its existing USB
+pairing. Its active service was `fairplayd.H2`; the X910 runs
+`fairplayd.A2`. A temporary Apple developer image let the Mac bring up
+both original apps. The App Store view contained an app offer. The Music
+capture showed the library view, so it did not validate the public
+Music catalog.
+
+A bounded log sample collected events from both apps and fairplayd.H2.
+The fixed-label classifier recorded none of the tested hardware-info or
+Mescal errors. This does not establish that iOS 16 ran the same request as
+iPadOS 27 or that the corresponding signing operation succeeded. Only
+process counts and fixed error labels were retained in metadata. The
+developer image was unmounted and no account state was changed.
+
 ## Native Mescal initialization fails before SAP
 
 A signed-out test called the stock `AMSMescalFairPlay` initializer through
