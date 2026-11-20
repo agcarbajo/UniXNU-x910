@@ -73,6 +73,10 @@ def analyze(text, names=None,traps=None,errors=None):
          'receive_status':hex(x['status']),
          'envelope':{0:'unavailable',1:'header_only',2:'short_simple',3:'longer_simple',4:'complex'}.get(x['aux'],'unknown')}
         for x in rows if x['op']==27 and x['valid']]
+    out['mescal_virtualization_queries'] = [
+        {'sequence':x['seq'], 'role':{1:'helper',2:'fairplayd.A2',3:'mobilegestaltd'}.get(x['number'],'unknown'),
+         'returned_virtual':bool(x['aux']) if x['valid'] else None, 'return_status':hex(x['status'])}
+        for x in rows if x['op']==28]
     for pid,events in groups.items():
         if not any(x['op'] in (8,12,14,15,16,17,18,19,20) for x in events):continue
         tids={};trace=[];failures=Counter()

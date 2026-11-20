@@ -9,6 +9,13 @@ both original apps. The App Store view contained an app offer. The Music
 capture showed the library view, so it did not validate the public
 Music catalog.
 
+The owner subsequently confirmed that Music showed personalized
+recommendations with their existing account. The account remained
+signed in, and the follow-up did not read account values. A short USB
+log sample showed Music activity but no matching hardware-info, bag or
+media-token stage. This is a working signed-in iPhone control, not a
+matched capture of the failing signed-out X910 request.
+
 A bounded log sample collected events from both apps and fairplayd.H2.
 The fixed-label classifier recorded none of the tested hardware-info or
 Mescal errors. This does not establish that iOS 16 ran the same request as
@@ -86,6 +93,14 @@ simple reply and a complex request with a short simple reply. All four
 deliveries succeeded and the original device-info status was still
 -42053 with HTTP 200. The reply classes do not establish the semantics
 of either reply. No payload, descriptor, port value, or token was logged.
+
+The port can expose different virtualization values to userspace
+processes. A scoped observer of the existing `kern.hv_vmm_present`
+return path reproduced -42053 with HTTPS 200 and no fresh query by the
+helper's request thread, fairplayd.A2, or mobilegestaltd during the
+window. A standalone helper read returned 1. The negative observation
+does not exclude cached state or other callers, so the experiment
+does not justify changing the value returned to any application.
 
 ## Original raw Mach service declaration control
 

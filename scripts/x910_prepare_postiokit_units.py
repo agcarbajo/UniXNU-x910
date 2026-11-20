@@ -58,6 +58,12 @@ def instrument(name, text):
 		x910_mescal_delivery_result(diagnostic_delivery, (uint32_t)mr, diagnostic_envelope);
 	}
 '''+done)
+    elif name == 'hvg_sysctl.c':
+        text = one(text, '\treturn SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));',
+                   '''	extern void x910_mescal_vmm_result(int value, int status);
+	int result = SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+	x910_mescal_vmm_result(vmm_present, result);
+	return result;''')
     else:
         raise ValueError('unsupported unit')
     return text
@@ -69,7 +75,11 @@ def main():
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--mescal-recipient', action='store_true',
                    help='Compile only the Mach send receiver classification unit')
+    p.add_argument('--mescal-vmm', action='store_true',
+                   help='Compile only the virtualization sysctl observation unit')
     a=p.parse_args()
+    if a.mescal_recipient and a.mescal_vmm:
+        p.error('select one optional observer')
     a.out.mkdir(parents=True,exist_ok=False)
     report={}
     units={'systemcalls.c':('bsd/dev/arm/systemcalls.c','bsd/DEVELOPMENT/systemcalls.o.json'),
@@ -77,6 +87,8 @@ def main():
            'kern_exit.c':('bsd/kern/kern_exit.c','bsd/DEVELOPMENT/kern_exit.o.json')}
     if a.mescal_recipient:
         units={'mach_msg.c':('osfmk/ipc/mach_msg.c','osfmk/DEVELOPMENT/mach_msg.o.json')}
+    if a.mescal_vmm:
+        units={'hvg_sysctl.c':('bsd/kern/hvg_sysctl.c','bsd/DEVELOPMENT/hvg_sysctl.o.json')}
     for name,(source,db) in units.items():
         src=a.source_root/source
         before=src.read_bytes()
@@ -86,7 +98,7 @@ def main():
         config=json.JSONDecoder().raw_decode((a.objects/db).read_text())[0]
         assert Path(config['file']).resolve()==src.resolve()
         argv=[str(candidate) if x==config['file'] else x for x in config['arguments']]
-        output='mach_msg.o' if name=='mach_msg.c' else name+'.o'
+        output=Path(name).with_suffix('.o').name if name in ('mach_msg.c','hvg_sysctl.c') else name+'.o'
         argv[argv.index('-o')+1]=str(a.out.resolve()/output)
         argv+=['-iquote',str(src.parent)]
         (a.out/(name+'.command.json')).write_text(json.dumps(argv,indent=2))

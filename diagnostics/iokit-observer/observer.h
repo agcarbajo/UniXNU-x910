@@ -24,6 +24,7 @@ static uint32_t x910_mescal_probe_count;
 static uint32_t x910_mescal_send_count;
 static uint32_t x910_mescal_daemon_failures;
 static uint32_t x910_mescal_probe_pid, x910_mescal_delivery_count;
+static uint32_t x910_mescal_vmm_count;
 static void x910_io_record(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
 extern "C" bool x910_mescal_trace_active(void);
@@ -50,6 +51,18 @@ uint32_t x910_mescal_delivery_class(uint32_t sender) {
 void x910_mescal_delivery_result(uint32_t category, uint32_t status, uint32_t envelope) {
     if (category && __atomic_fetch_add(&x910_mescal_delivery_count, 1, __ATOMIC_RELAXED) < 48) {
         x910_io_record((uint32_t)proc_selfpid(), 27, 9, category, status, envelope, 1);
+    }
+}
+extern "C" void x910_mescal_vmm_result(int value, int status);
+void x910_mescal_vmm_result(int value, int status) {
+    if (!x910_mescal_delivery_window()) { return; }
+    char name[17] = {};
+    proc_selfname(name, sizeof(name));
+    const uint32_t role = x910_mescal_trace_active() ? 1 :
+        !strcmp(name, "fairplayd.A2") ? 2 :
+        !strcmp(name, "mobilegestaltd") ? 3 : 0;
+    if (role && __atomic_fetch_add(&x910_mescal_vmm_count, 1, __ATOMIC_RELAXED) < 24) {
+        x910_io_record((uint32_t)proc_selfpid(), 28, 9, role, (uint32_t)status, value != 0, status == 0);
     }
 }
 bool x910_mescal_trace_active(void) {
@@ -210,6 +223,7 @@ static int x910_mescal_trace_control SYSCTL_HANDLER_ARGS {
         __atomic_store_n(&x910_mescal_send_count, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&x910_mescal_daemon_failures, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&x910_mescal_delivery_count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&x910_mescal_vmm_count, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&x910_mescal_probe_pid, (uint32_t)proc_selfpid(), __ATOMIC_RELEASE);
     } else if (command == 0) {
         if (!__atomic_compare_exchange_n(&x910_mescal_probe_thread, &thread, 0,

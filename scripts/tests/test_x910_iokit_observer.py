@@ -284,15 +284,21 @@ int main() {
     assert(x910_mescal_delivery_class(42)==1);
     assert(x910_mescal_delivery_class(0)==0);
     x910_mescal_delivery_result(1,0,3);
+    test_tid=124;
+    x910_mescal_vmm_result(1,0);
+    test_tid=123;
     x910_post_event(3,9,5,ENOENT);
-    assert(x910_io_count==before+4 && x910_io_events[before+2].operation==27 &&
+    assert(x910_io_count==before+5 && x910_io_events[before+2].operation==27 &&
            x910_io_events[before+2].result==3 &&
-           x910_io_events[before+3].operation==26 && x910_io_events[before+3].transport==ENOENT);
+           x910_io_events[before+3].operation==28 && x910_io_events[before+3].argument==2 &&
+           x910_io_events[before+3].result==1 &&
+           x910_io_events[before+4].operation==26 && x910_io_events[before+4].transport==ENOENT);
     test_name="x910-helper";
     command=0;
     assert(x910_mescal_trace_control(&control)==0);
     x910_post_event(4,9,47,0);
-    assert(x910_mescal_delivery_class(42)==0 && x910_io_count==before+4);
+    x910_mescal_vmm_result(1,0);
+    assert(x910_mescal_delivery_class(42)==0 && x910_io_count==before+5);
     test_name="fairplayd.A2";
   }
   std::vector<std::thread> writers;
