@@ -15,8 +15,11 @@ The same daemon suffix on authentic hardware makes this a closer control
 than the H2 iPhones for interpreting those messages. Different iPadOS
 builds still leave protocol and implementation differences. The trace
 does not establish that the original iPad executed an identical
-hardware-information call, and catalog rendering was not independently
-verified from the logs.
+hardware-information call. The owner confirmed that the Apple Books
+listing and Johann Sebastian Bach artist page both rendered on the iPad.
+The native storefront control therefore succeeded on a physical A2 iPad
+despite the signature-absence messages. A matched X910 round will use
+those same two catalog items. Prior X910 App Store rounds used Numbers.
 
 ## Non-jailbroken iPhone SE reference (2026-11-20)
 
