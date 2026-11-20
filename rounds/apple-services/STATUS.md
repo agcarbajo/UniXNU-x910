@@ -1,5 +1,24 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Non-jailbroken iPhone SE reference (2026-11-20)
+
+The paired iPhone SE (2nd generation, iPhone12,8) reported iOS 26.1 build
+23B85 and no configured supervision. The read-only USB log relay sampled
+both original apps and the original `fairplayd.H2` without installing a
+developer image, changing profiles, updating, or altering account state.
+The fixed classifier saw 13 App Store and six Music occurrences of
+“No Mescal signature was generated.” It saw neither the hardware-info
+error nor the token encoding failure labels in the sampled logs. The
+signature-absence phrase alone is therefore insufficient to identify the
+X910 failure. There was no visual catalog qualification in this sample.
+
+Apple's managed software lookup catalogue lists iOS 27.0.1 build 24A446
+for iPhone12,8 with an asset expiration of 2027-01-24. Its public set did
+not offer that build, and the published restore IPSW is unsigned. The
+managed catalogue establishes eligibility metadata, not an observed
+Settings offer or a successful upgrade for this phone. No supervised
+enrolment or update was attempted.
+
 ## Paired USB comparison with iPhone 11 (2026-11-20)
 
 The owner's iPhone 11 reported iOS 16.1.2 (20B110) over its existing USB
