@@ -1,5 +1,23 @@
 # Native Apple services on iPadOS 27 (X910) — Apple Music first
 
+## Physical iPad Pro 2018 reference with A2 (2026-11-20)
+
+The paired USB reference reported iPad8,1, iPadOS 18.0 (22A3354), and an
+active `fairplayd.A2` in the process list. No developer image, jailbreak,
+account change, or profile change was needed for the reference
+capture. The trace included both original apps and fixed bag and
+media-token labels in each. App Store and Music recorded 28 and 15
+occurrences of “No Mescal signature was generated,” respectively. The
+fixed classifier detected neither a hardware-info error nor media-token
+encoding failure in the sample.
+
+The same daemon suffix on authentic hardware makes this a closer control
+than the H2 iPhones for interpreting those messages. Different iPadOS
+builds still leave protocol and implementation differences. The trace
+does not establish that the original iPad executed an identical
+hardware-information call, and catalog rendering was not independently
+verified from the logs.
+
 ## Non-jailbroken iPhone SE reference (2026-11-20)
 
 The paired iPhone SE (2nd generation, iPhone12,8) reported iOS 26.1 build
