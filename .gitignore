@@ -17,3 +17,8 @@ __pycache__/
 *.logarchive/
 *.pem
 *.key
+/tools/x910-apple-compat/*.dylib
+/tools/x910-anisetted/x910-anisetted
+/tools/x910-anisetted/x910-anisetted-host
+/tools/x910-sapd/x910-sapd
+/tools/x910-sapd/x910-sapd-host
