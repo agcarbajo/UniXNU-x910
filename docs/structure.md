@@ -16,8 +16,11 @@
 | `drivers/` | Device forks of ShengUfs and RamBlock, Ath12kWifi integration |
 | `scripts/` | Device build scripts (storage archive, legacy display, GMU votes, hexfs pack) |
 | `tools/x910-helper/` | Userland test and maintenance helper (remote control, app sync, log reader, decode tests) |
+| `tools/x910-apple-compat/` | Injected arm64e compatibility dylib for Apple Services (AMS/Store/AuthKit hooks, sandboxed Mesa shader cache) |
+| `tools/x910-anisetted/` | Native arm64e loopback (`127.0.0.1:6969`) ADI/Anisette daemon built against external clean-room `apple-auth` + MbedTLS |
+| `tools/x910-sapd/` | Native arm64e loopback (`127.0.0.1:8099`) SAP 200 HTTP request signer built against external clean-room `apple-auth` + MbedTLS |
 | `tools/x910-vtdecoder/` | VideoToolbox `H8.videodecoder` plug-in for the Iris driver |
-| `tools/host/` | Host tools: TWRP/ADB transport, ESP and root installers, ADT preparation, log and report readers |
+| `tools/host/` | Host tools: TWRP/ADB transport (`gb_runner.py` for GalaxyBoot), ESP and root installers, ADT preparation, log and report readers |
 | `menus/` | DarwinBoot menu configurations (`unixnu.toml`), one per test round and use state |
 | `loader/` | DarwinBoot arm64e build variants (`q1`-`q3` quiet, RAM window) |
 | `uefi/` | X910 sources and patches for the Mu-Silicium UEFI (UFS boot, clocks, SMMU, menus) |

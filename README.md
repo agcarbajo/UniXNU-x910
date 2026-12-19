@@ -26,9 +26,9 @@ and is used day to day; see [Hardware compatibility](#hardware-compatibility) fo
 | Speakers | ✅ | Speaker output through the sheng audio plug-in |
 | Battery telemetry | ✅ | SM5714 battery level in the status bar |
 | Charging | 🟡 | Charging works, but speed and power delivery need further testing |
-| Rotation | ✅ | Accelerometer through FastRPC, hexagonrpcd and SSC |
+| Rotation | ✅ | Accelerometer through FastRPC, hexagonrpcd and SSC (`com.apple.locationd` enabled in persistent `BootWatchdogPolicy`) |
 | Video decoding | 🟡 | Iris H.264 decoding supports Safari YouTube 1080p60; 4K, HEVC, VP9 and AV1 are not yet supported |
-| Apple services | 🟡 | Software keychain and anisette work; native App Store and Music catalogs remain blocked |
+| Apple services | 🟡 | Apple Account 2FA sign-in with persistent session (`sheng-data-persist=2`), App Store & Apple Music catalog browsing, free app license acquisition, and first-tap App Store `.ipa` download & installation verified on hardware (`ChatGPT` 374.1 MB, `TikTok` 1.17 GB). FairPlay hardware DRM boundaries are preserved without bypass (`EBADEXEC=85` launching `cryptid=1` apps; `5116`/`5115` and `FairPlayIOKit -42651` on encrypted Apple Music playback). See [Apple services status](rounds/apple-services/STATUS.md) and [2026-12-19 report](docs/history/appstore-applemusic-20261219.md) |
 | Power and volume buttons | ✅ | Physical button controls work |
 | USB host | ❌ | Not yet validated on iPadOS |
 | USB-C DisplayPort | ❌ | External video not yet validated on iPadOS |
@@ -51,8 +51,12 @@ These results describe the development SM-X910 and individual test builds;
 see the [subsystem notes](docs/notes/) and [latest handoff](rounds/HANDOFF-20261111.md)
 for evidence and limitations.
 
-The use configuration at the time of this snapshot is **use28**: kernel r106,
-menu v193, ADT bl13, addon `iris10a` (see
+The current hardware-verified GalaxyBoot configuration is tracked in
+[menus/galaxyboot-xnu-ipados27-round4.toml](menus/galaxyboot-xnu-ipados27-round4.toml)
+(`EFI/GalaxyBoot/xnu.toml`, default entry `ipados27-test`, `sheng-data-persist=2`,
+with `x910-sapd`, `x910-anisetted`, and `libx910-apple-compat.dylib`). The earlier
+DarwinBoot use configuration was **use28**: kernel r106, menu v193, ADT bl13,
+addon `iris10a` (see
 [docs/notes/x910-menu-default-rule.md](docs/notes/x910-menu-default-rule.md)).
 
 ## Build

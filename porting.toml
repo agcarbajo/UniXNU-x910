@@ -33,3 +33,10 @@ status = "in_progress"
 paths = ["package/X910Iris.cpp", "tools/x910-vtdecoder/**", "rounds/video/**"]
 findings = ["Experimental Iris H.264 decoding was observed on hardware; see video notes for limitations."]
 criteria = ["Expand codec coverage and verify stability."]
+
+[[area]]
+id = "apple-services"
+status = "in_progress"
+paths = ["tools/x910-apple-compat/**", "tools/x910-anisetted/**", "tools/x910-sapd/**", "tools/host/gb_runner.py", "rounds/apple-services/**"]
+findings = ["Hardware verified on SM-X910 (2026-12-19): Apple Account 2FA sign-in, persistent session, App Store & Apple Music catalog browsing, free app acquisition, and first-tap App Store .ipa download/install (ChatGPT 374.1 MB, TikTok 1.17 GB). FairPlay hardware DRM boundaries preserved without bypass (EBADEXEC=85 on cryptid=1 app launch; 5116/5115 and FairPlayIOKit -42651 on encrypted Apple Music playback)."]
+criteria = ["Add unencrypted (cryptid=0) .ipa installer workflow and optional v1 X-Apple-MD provisioning without DRM circumvention."]
