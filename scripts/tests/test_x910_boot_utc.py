@@ -1,11 +1,22 @@
 from pathlib import Path
 import shutil,struct,subprocess,sys,tempfile,unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from x910_boot_utc_adt import candidate
+from x910_boot_utc_adt import candidate,refresh
 from x910_product_profile_candidate import parse_dt
 from test_x910_product_profile_candidate import node
 ROOT=Path(__file__).resolve().parents[2]
 class BootUTCTests(unittest.TestCase):
+ def test_refresh_requires_exact_template_and_changes_only_utc(self):
+  old=1794621088
+  # The same bytes elsewhere in the tree are unrelated to the UTC property.
+  template=node('root',[('serial-number',b'X910-LOCAL\0'),('mlb-serial-number',b'X910-LOCAL\0')],
+                [node('chosen',[('other',struct.pack('<Q',old))]),node('product',[])])
+  previous=candidate(template,old)
+  self.assertEqual(refresh(template,previous,old+1),candidate(template,old+1))
+  for invalid in [template,previous.replace(b'other',b'OTHER'),previous.replace(b'X910-LOCAL',b'NOT-LOCAL!'),
+                  previous.replace(b'unixnu-utc-seconds',b'unixnu-utc-invalid'),previous[:-8]]:
+   with self.assertRaises(ValueError):refresh(template,invalid,old+1)
+  with self.assertRaises(ValueError):refresh(template,previous,0)
  def test_real_utc_property_only(self):
   raw=node('root',[('serial-number',b'X910-LOCAL\0'),('mlb-serial-number',b'X910-LOCAL\0')],[node('chosen',[('other',b'unchanged')]),node('product',[])])
   out=candidate(raw,1794621088);a=parse_dt(raw);b=parse_dt(out)

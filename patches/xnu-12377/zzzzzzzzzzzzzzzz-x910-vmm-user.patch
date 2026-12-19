@@ -12,7 +12,7 @@ panel backlight service instead of running VMBLControl for a VM host; AMFI (kern
  
  /* Translate hypercall error code to syscall error code */
  static int
-@@ -147,6 +149,32 @@
+@@ -147,6 +149,36 @@
  #endif
  
  	vmm_present = !!vmm_present;
@@ -34,9 +34,13 @@ panel backlight service instead of running VMBLControl for a VM host; AMFI (kern
 +			x910_vmm_user = mode;
 +		}
 +		const char *x910_name = proc_best_name(req->p);
-+		/* X910 fp3: FairPlay's daemons too; told "virtual", fairplayd.A2 exits at once (the paravirtual AvpFairPlay path?). */
-+		bool x910_real = !strcmp(x910_name, "backboardd") || !strcmp(x910_name, "fairplayd.A2") || !strcmp(x910_name, "adid") ||
-+		    !strcmp(x910_name, "fairplaydeviceidentityd");
++		static const char *const x910_vmm_hide[] = {
++			"backboardd", "mobilegestaltd", "adid", "fairplayd", "fairplayd.A2", "fairplaydeviceidentityd", "lskdd", "lskdP7d", "fpassetmanagerd", "mediamlxpc", "akd", "absd", "apsd", "Preferences", "AppStore", "Music", "MobileStore", "MusicKitUI", "StoreKitUISceneService", "musicd", "mediaplaybackd", "mediaserverd", "audiomxd", "AudioConverterService", "medialibraryd", "itunescloudd", "appstored", "itunesstored", "storekitd", "amsaccountsd", "amsengagementd", "jetpackassetd", "accountsd", "appleaccountd", "appleidsetupd", "cdpd", "followupd", "cloudd", "nsurlsessiond", "dasd", "installcoordinationd", "installd", "StreamingUnzipService", "containermanagerd"
++		};
++		bool x910_real = false;
++		for (size_t i = 0; i < sizeof(x910_vmm_hide) / sizeof(x910_vmm_hide[0]); i++) {
++			if (!strcmp(x910_name, x910_vmm_hide[i])) { x910_real = true; break; }
++		}
 +		if (x910_vmm_user == 1 || (x910_vmm_user == 2 && x910_real)) {
 +			vmm_present = 0;
 +		}

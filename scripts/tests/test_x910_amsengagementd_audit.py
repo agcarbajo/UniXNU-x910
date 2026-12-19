@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import plistlib
+import re
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,16 @@ from x910_amsengagementd_audit import inspect_plist, scan_source
 
 
 class LaunchdAuditTests(unittest.TestCase):
+    def test_clean_data_lite_policy_preserves_media_jobs(self):
+        source = Path(__file__).resolve().parents[2] / "storage/BootWatchdogPolicy.c"
+        policy = re.sub(r"//[^\n]*", "", source.read_text())
+        definition = re.search(r'\blite_jobs\s*\[\s*\]\s*=\s*([^;]+);', policy)
+        self.assertIsNotNone(definition)
+        labels = "".join(re.findall(r'"([^"]*)"', definition[1])).split(",")
+        self.assertIn("com.apple.photoanalysisd", labels)
+        for job in ("com.apple.amsengagementd", "com.apple.adid", "com.apple.fairplayd.A2"):
+            self.assertNotIn(job, labels)
+
     def test_read_exact_machservice_from_binary_launchagent(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

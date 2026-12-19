@@ -1,28 +1,8 @@
 diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
-index 7d45791..218d3a6 100644
+index 7d45791..0c6a9f4 100644
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
-@@ -577,18 +577,7 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);
- static bool fencePending(uint64_t fence)
- {
-     uint32_t submitted=0,retired=0;
--    if(!fence || fence>UINT32_MAX || g.ring->poisoned())return false;
--    /* perf11: with two rings the fence is checked against the ring that issued it. native_adreno_fences answers the newest fence below
--     * which every job of BOTH rings is done, so a finished job of the high ring read as pending while any older job of the apps' ring ran,
--     * and this lock-free loop never took the locked path until the caller's slice (up to 100 ms) was over. */
--    if(g.submit) {
--        const int index=g.submit->fenceRingUnlocked(uint32_t(fence));
--        if(index>=0) {
--            const int passed=g.submit->fencePassed(uint32_t(fence),unsigned(index),nullptr);
--            if(passed>=0)return passed==0;
--        }
--    }
--    if(!native_adreno_fences(&submitted,&retired))return false;
-+    if(!fence || fence>UINT32_MAX || !native_adreno_fences(&submitted,&retired) || g.ring->poisoned())return false;
-     return fence<=submitted && retired<fence;
- }
- static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
-@@ -1151,9 +1140,7 @@ extern "C" bool native_adreno_preempt_irq()
+@@ -1151,9 +1151,7 @@ extern "C" bool native_adreno_preempt_irq()
      /* The interrupt's handler may run where a thread holds the lock: the switch's completion is taken here when the lock is free,
       * and otherwise by the next submission's or retirement's pass (NativeAdrenoSubmit::driveSwitch completes a switch in flight
       * before it starts another), so nothing waits on the lock from this path. */

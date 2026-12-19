@@ -17,6 +17,8 @@ import subprocess
 import sys
 import time
 
+from x910_services_preflight import ESP_FILENAMES, capture_photo, recovery_details
+
 HOME = Path.home()
 ROOT = HOME / "x910-build/27"
 P = ROOT / "x910-payload"
@@ -84,34 +86,15 @@ def adb_state(binary):
     return states[0] if len(states) == 1 else None
 
 def twrp_report(binary):
-    checks = {}
-    for key, args in {
-        "version": ["shell", "getprop", "ro.twrp.version"],
-        "battery": ["shell", "cat", "/sys/class/power_supply/battery/capacity"],
-    }.items():
-        p = run([binary, *args], timeout=18)
-        s = p.stdout.decode(errors="replace").strip() if p and p.returncode == 0 else ""
-        checks[key] = s[:30] if re.fullmatch(r"[a-zA-Z0-9_.-]{1,30}", s) else None
-    script = """set -eu
-P=/tmp/x910-gh-verify
-mkdir -p "$P"
-mount -t vfat -o ro /dev/block/sda36 "$P"
-trap 'umount "$P" >/dev/null 2>&1 || true' EXIT
-sha256sum "$P/EFI/UniXNU/X910/kernel-ipados27.macho"
-sha256sum "$P/EFI/UniXNU/X910/kernel-ipados27.macho.adt"
-sha256sum "$P/EFI/UniXNU/unixnu.toml"
-sha256sum "$P/EFI/UniXNU/X910/kernel-ipados27.macho.gpuaddon"
-sha256sum "$P/EFI/UniXNU/X910/kernel-ipados27.macho.trustcache"
-"""
-    r = run([binary, "shell", "sh", "-c", script], timeout=110)
-    order = ["kernel", "adt", "menu", "addon", "trust"]
-    got = []
-    if r is not None and r.returncode == 0:
-        got = [m.group(1) for ln in r.stdout.decode(errors="replace").splitlines()
-               if (m := re.match(r"^([0-9a-f]{64})\s", ln))]
-    checks["esp_all_match"] = len(got) == len(order) and all(
-        got[i] == EXPECTED[order[i]] for i in range(len(order)))
-    return checks
+    details = recovery_details(binary)
+    expected = {ESP_FILENAMES[role]: digest for role, digest in EXPECTED.items()}
+    return {
+        "version": details.get("twrp_version"),
+        "battery": details.get("battery_percent"),
+        "esp_all_match": details.get("state") == "recovery"
+        and details.get("esp_probe") == "ok"
+        and details.get("esp_hashes") == expected,
+    }
 
 def other_round_active():
     p = run(["/bin/ps", "-axo", "command"], timeout=15)
@@ -122,16 +105,7 @@ def other_round_active():
     return any(needle.search(x) for x in names if "x910_services_live.py" not in x)
 
 def photo(name, report):
-    photo_path = OUT / (name + ".png")
-    exe = CAM / ".venv/bin/python"
-    script = CAM / "obs_shot.py"
-    if not exe.is_file() or not script.is_file():
-        report["photos"][name] = False
-        return
-    p = run([str(exe), str(script), str(photo_path)], cwd=CAM, timeout=25)
-    report["photos"][name] = bool(
-        p is not None and p.returncode == 0 and photo_path.is_file()
-        and photo_path.stat().st_size > 100)
+    report["photos"][name] = capture_photo(OUT / (name + ".png"), camera=CAM)
 
 def remote_call(command, *, host=None, timeout=35):
     argv = ["/usr/bin/python3", str(REMOTE)]

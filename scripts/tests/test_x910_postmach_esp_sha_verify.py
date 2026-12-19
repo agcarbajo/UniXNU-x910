@@ -2,9 +2,10 @@
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from x910_postmach_esp_sha_verify import assess, MAP
-from x910_services_live import EXPECTED
+from x910_services_live import EXPECTED, twrp_report
 
 class PostMachShaTests(unittest.TestCase):
     def test_all_five_approved(self):
@@ -28,6 +29,24 @@ class PostMachShaTests(unittest.TestCase):
                                 {k:True for k in MAP})["exact_use28_restored"])
         self.assertFalse(assess({"state":"device","esp_probe":"ok"},
                                 {k:True for k in MAP})["exact_use28_restored"])
+
+    @patch("x910_services_live.recovery_details")
+    def test_live_check_uses_shared_readonly_probe_and_requires_approved_hashes(self, probe):
+        probe.return_value = {
+            "state": "recovery", "esp_probe": "ok", "battery_percent": "45",
+            "twrp_version": "3.7.1_12-0",
+            "esp_hashes": {MAP[role]: digest for role, digest in EXPECTED.items()},
+        }
+        self.assertEqual(twrp_report("adb"), {
+            "esp_all_match": True, "battery": "45", "version": "3.7.1_12-0",
+        })
+        probe.assert_called_once_with("adb")
+        probe.return_value["esp_hashes"][MAP["adt"]] = "0" * 64
+        self.assertFalse(twrp_report("adb")["esp_all_match"])
+        probe.return_value.update(state="unexpected_recovery_device", esp_hashes={
+            MAP[role]: digest for role, digest in EXPECTED.items()
+        })
+        self.assertFalse(twrp_report("adb")["esp_all_match"])
 
 if __name__=="__main__":
     unittest.main()

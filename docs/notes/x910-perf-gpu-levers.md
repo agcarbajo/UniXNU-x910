@@ -2,6 +2,68 @@
 
 > Where compositor GPU time goes on the X910 iPadOS 27 port and the levers built 2026-11-08 night (surface twin, slim GMEM, translator 0034), with their measured effect
 
+## Maps on the installed 24A446 test build (2026-12-10)
+
+The native Maps app rendered the Madrid base map and visibly changed the
+viewport during the pan, spread and pinch sequence. The first run used an
+inactive compositor trace. A diagnostic retry exported the kernel swap ring
+after three pan and three zoom windows with Maps in the foreground. An
+earlier set of lock-screen gestures was discarded.
+
+| Variant | Pan latches/s | Zoom latches/s | Longest in-gesture gap |
+| --- | ---: | ---: | ---: |
+| Installed reference | 23.7 | 19.7 | 392 ms |
+| Skip unused damage tracking | 21.7 | 27.0 | 125 ms |
+| Per-ring kernel fence check | 23.2 | 27.5 | 84 ms |
+
+Each row is one boot with the same panel mode, Turnip library and
+diagnostic menu. The frontend and kernel changes ran separately. Rates
+use the full duration of each gesture group. The frontend variant gave a
+mixed result. The five original ESP hashes were verified after each boot.
+
+In the reference, Maps used GPU ring 1 and `backboardd` used ring 0. GPU
+submissions in the measured gesture windows were all at level 8. During
+the 392 ms gap, one swap spent 364 ms waiting for its GPU fence and about
+2 ms from flip to latch. Roughly 302 ms of the wait had no stamped GPU job
+running. The source change retains the existing per-ring fence check in
+Adreno740. It allows a completed high-ring job to enter the normal
+retirement path while an older job on the other ring is pending. A host
+fixture reproduced the wrong pending state with the old function and passed
+with the restored per-ring check, including the unknown-fence fallback. The
+arm64e unit compiled, the previous kernel link was reproduced except for its
+UUID, and the candidate passed prelink, sealing and loader simulation.
+
+The per-ring kernel reduced the longest gap inside the gestures in this
+sample. The new trace still recorded a 335 ms fence wait between zoom-out
+and the next swipe. Roughly 290 ms had pending work and no stamped GPU job
+running. Both rings had jobs whose submission samples showed a switch in
+flight. Timing CP switch completion and write-pointer restoration can
+distinguish that delay from ordinary GPU execution in the next trace.
+
+`rounds/prof/swaps.py` now takes `--gesture-us START END` in the kernel swap
+ring's microseconds. Use explicit pan and zoom windows when comparing a
+candidate so gaps of 50 ms or more remain in the interval distribution.
+The helper reports those bounds for `swipe` and for the new two-contact
+`pinch` command. Run pan, spread and pinch on the same cached map view.
+The candidate helper passed signing and the host loader simulation.
+
+The carried AdrenoMetal changes now skip per-command-buffer damage tracking
+when partial surface copy-back is disabled. Normal surface copies still use
+the existing path. The patched arm64e frontend compiled and linked into a
+signed bundle with the existing bridge and was exercised in the comparison above.
+
+The closest public rendering reference is `sheng` on SM8550/Adreno 740.
+Its newer frontend documents zero-copy host texture imports and scheduling
+changes, with the published validation performed on its own hardware.
+[Sheng port](https://github.com/UniXNU/UniXNU-sheng),
+[AdrenoMetal validation](https://github.com/UniXNU/AdrenoMetal).
+
+HakiOS reported that a QuartzCore heartbeat setting raised app cadence on
+its iOS 16.5 Redmi `renoir` port. The X910's own iPadOS 27 diagnostics
+already saw a 120 Hz display mode. Future cadence tests should distinguish
+the app's selected display-link rate from renderer throughput and the
+panel's latch rate. [HakiOS heartbeat comparison](https://github.com/oosexgang/hakios-xnu-kernel/issues/40).
+
 Facts measured 2026-11-08 (perf18c/perf19/perf19b, rounds/prof/ab.py, frames1-style listings):
 - App-open frame ≈ 18.5 ms GPU: one 1850x2962 offscreen pass (fs tu hash 6cfb0de8, 344 instr, 11 draws) ≈ 7 ms in EVERY frame of some animations (8 to 151 times per run), the rest are 2960x1848 c3 screen passes (surface + memoryless RGBA16F + R32F) 0.3-2.5 ms each, wallpaper 3744x3024 ≈ 1.6 ms. Frames 40-90 ms apart; compositor commit→complete p90 ≈ 56 ms (GPU queue backs up behind its own frames).
 - Compositor CPU (bbd.sshot, rounds/prof/waits.py FILE SYMS TID): CA render thread idle 84 % (waits vsync), 9 % in commitAndWaitUntilSubmitted → encodeDrain. Shader `prime::run` thread burns a core walking the cache dir (fts) during opens.

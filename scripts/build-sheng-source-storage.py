@@ -184,6 +184,11 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                package / 'BootWatchdogPolicy.c', package / 'BootDiagExport.c', package / 'WifiFirmware.c',
                package / 'BootLatencyTrace.c']
     objects, inputs = [], {}
+    # The scratch seed ownership policy is compiled into BootWatchdogPolicy.o.
+    # Record the included header as an input of the archive as well.
+    seed_policy = package / 'X910SeedOwners.h'
+    if seed_policy.is_file():
+        inputs[str(seed_policy)] = build.sha(seed_policy)
     objcopy = shutil.which('llvm-objcopy') or '/opt/homebrew/opt/llvm/bin/llvm-objcopy'
     for source in sources:
         record = (bsd if source.name.replace('Defaults.c', '.c') in bsd_sources else c) if source.suffix == '.c' else cpp

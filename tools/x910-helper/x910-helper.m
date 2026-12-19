@@ -14,6 +14,7 @@
 //   bksset <0..1>             BKSDisplayBrightnessSet, as the Control Center slider does
 //   bkswatch <s> [forward]    poll BKSDisplayBrightnessGetCurrent for <s> seconds, report changes; with 'forward', set the panel level too
 //   swipe <x1> <y1> <x2> <y2> <ms>   a finger drag over <ms> milliseconds (16 steps per 100 ms)
+//   pinch <x> <y> <start-radius> <end-radius> <ms>   horizontal two-finger zoom around a normalized point
 //   oslog <s> <names> [flags] [max]  live unified-log lines of the processes named (comma list, image name contains), flags hex (0x100)
 //   orient <n>                BKSHIDServicesSetDeviceOrientationForAutomation(n): 1 portrait, 3/4 landscape (rot1)
 //   orientwait <n> [s]        orient <n> every 2 s until BKHIDServicesGetCurrentDeviceOrientation() == n (rot2)
@@ -32,7 +33,9 @@
 #import <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
+#include <time.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
 extern int reboot(int);   /* fast1: <sys/reboot.h> is not in the iOS SDK */
@@ -50,6 +53,7 @@ extern int reboot(int);   /* fast1: <sys/reboot.h> is not in the iOS SDK */
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <grp.h>
 extern char **environ;
 
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
@@ -160,11 +164,16 @@ static void stationary(float x, float y);
 // on older kernels, where the write fails and nothing changes).
 extern int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 static void touchBoost(void) { uint32_t one = 1; sysctlbyname("kern.x910_boost", NULL, NULL, &one, sizeof one); }
+static void rotateTouch(float *x, float *y) {
+    const float u = *x, v = *y;
+    if (gTouchRot == 1) { *x = v; *y = 1 - u; }
+    else if (gTouchRot == 2) { *x = 1 - v; *y = u; }
+    else if (gTouchRot == 3) { *x = 1 - u; *y = 1 - v; }
+}
 static void finger(float x, float y, bool down, bool moving) {
     if (!ensureClient()) return;
     touchBoost();
-    {const float u = x, v = y;
-     if (gTouchRot == 1) {x = v; y = 1 - u;} else if (gTouchRot == 2) {x = 1 - v; y = u;} else if (gTouchRot == 3) {x = 1 - u; y = 1 - v;}}
+    rotateTouch(&x, &y);
     const uint64_t now = mach_absolute_time();
     // touch2: digitizer event mask = what changed (1 range, 2 touch, 4 position): touch down and lift both change range and touch (3),
     // a move only the position (4). The old masks (move 7, lift 2) left the contact in range and the lock screen never took the swipe.
@@ -184,8 +193,7 @@ static void finger(float x, float y, bool down, bool moving) {
 // One frame of a contact that stays where it was: touch and range held, no change bits (what the controller sends before a lift).
 static void stationary(float x, float y) {
     if (!ensureClient()) return;
-    {const float u = x, v = y;
-     if (gTouchRot == 1) {x = v; y = 1 - u;} else if (gTouchRot == 2) {x = 1 - v; y = u;} else if (gTouchRot == 3) {x = 1 - u; y = 1 - v;}}
+    rotateTouch(&x, &y);
     const uint64_t now = mach_absolute_time();
     IOHIDEventRef parent = pCreateDigitizerEvent(kCFAllocatorDefault, now, 3, 0, 0, gEdgeMask, 0, x, y, 0, 0, 0, true, true, 0);
     IOHIDEventRef child = pCreateFingerEvent(kCFAllocatorDefault, now, 1, 2, gEdgeMask, x, y, 0, 0, 0, true, true, 0);
@@ -223,7 +231,9 @@ static void drag(float x1, float y1, float x2, float y2, unsigned holdMs, unsign
     report(@"drag %.3f %.3f -> %.3f %.3f hold %u move %u ms (events %u)", x1, y1, x2, y2, holdMs, moveMs, gTouchCount);
 }
 static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
+    if (!ensureClient()) return;
     const unsigned steps = ms / 6 + 1;
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
     finger(x1, y1, true, false);
     for (unsigned i = 1; i <= steps; ++i) {
         const float t = (float)i / steps;
@@ -232,7 +242,61 @@ static void swipe(float x1, float y1, float x2, float y2, unsigned ms) {
     }
     for (unsigned i = 0; i < gLiftLag; ++i) {stationary(x2, y2); usleep(8000);}
     finger(x2, y2, false, false);
+    report(@"gesture swipe start_us=%llu end_us=%llu", start, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000);
     report(@"swipe %.3f %.3f -> %.3f %.3f %u ms liftlag %u (events %u)", x1, y1, x2, y2, ms, gLiftLag, gTouchCount);
+}
+
+static bool pinchFrame(float x, float y, float radius, bool down, uint32_t mask) {
+    float leftX = x - radius, leftY = y, rightX = x + radius, rightY = y;
+    rotateTouch(&x, &y);
+    rotateTouch(&leftX, &leftY);
+    rotateTouch(&rightX, &rightY);
+    const uint64_t now = mach_absolute_time();
+    IOHIDEventRef hand = pCreateDigitizerEvent(kCFAllocatorDefault, now, 3, 0, 0, mask, 0, x, y, 0, 0, 0, down, down, 0);
+    IOHIDEventRef left = pCreateFingerEvent(kCFAllocatorDefault, now, 1, 2, mask, leftX, leftY, 0, 0, 0, down, down, 0);
+    IOHIDEventRef right = pCreateFingerEvent(kCFAllocatorDefault, now, 2, 3, mask, rightX, rightY, 0, 0, 0, down, down, 0);
+    const bool ready = hand && left && right;
+    if (ready) {
+        touchBoost();
+        pSetIntegerValue(hand, (11u << 16) | 0x19, 1);
+        if (pSetSenderID) pSetSenderID(hand, touchSender());
+        pAppendEvent(hand, left, 0);
+        pAppendEvent(hand, right, 0);
+        pDispatchEvent(gClient, hand);
+        ++gTouchCount;
+    }
+    if (left) CFRelease(left);
+    if (right) CFRelease(right);
+    if (hand) CFRelease(hand);
+    return ready;
+}
+
+static void pinch(float x, float y, float from, float to, int ms) {
+    const float radius = from > to ? from : to;
+    if (!(from > 0 && to > 0 && from != to && x - radius >= 0 && x + radius <= 1 && y >= 0 && y <= 1)
+            || ms < 50 || ms > 3000) {
+        report(@"pinch invalid coordinates, radii, or duration");
+        return;
+    }
+    if (!ensureClient()) return;
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+    if (!pinchFrame(x, y, from, true, 3)) {
+        report(@"pinch could not create touch-down event");
+        return;
+    }
+    const int steps = ms / 8 + 1;
+    float last = from;
+    bool moved = true;
+    for (int step = 1; step <= steps; ++step) {
+        usleep(ms * 1000 / steps);
+        const float next = from + (to - from) * (float)step / steps;
+        moved = pinchFrame(x, y, next, true, 4);
+        if (!moved) break;
+        last = next;
+    }
+    const bool lifted = pinchFrame(x, y, last, false, 3);
+    report(@"gesture pinch start_us=%llu end_us=%llu complete=%d",
+           start, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000, moved && lifted);
 }
 
 // gest1: touchlog <s> <path>: every digitizer event the HID system receives (the kernel driver's and anyone else's) for <s> seconds, one
@@ -299,6 +363,8 @@ static void touchLog(unsigned seconds, NSString *path) {
 #include <stddef.h>
 #include <sys/time.h>
 #include <time.h>
+#include <os/activity.h>
+#include <os/log.h>
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 static void iokitObserverRead(void);
 static void sysctlInt(NSString *name, NSString *value);   // below main's helpers: vm.freeze_enabled off at start, `sysctl`
@@ -441,8 +507,55 @@ static void amsDiagGet(void) {
 }
 
 #include "ams_error_metadata.h"
+#include "ams_catalog_metadata.h"
+
+static NSString *catalogActivityOrdinal(uint64_t activity, NSMutableDictionary<NSNumber *, NSNumber *> *groups) {
+    if (!activity) return @"none";
+    @synchronized (groups) {
+        NSNumber *key = @(activity);
+        NSNumber *group = groups[key];
+        if (!group && groups.count < 128) {
+            group = @(groups.count + 1);
+            groups[key] = group;
+        }
+        return group.stringValue ?: @"unavailable";
+    }
+}
+
+static NSString *catalogActivityFields(const void *entry, size_t pathAt, size_t messageAt,
+                                       NSMutableDictionary<NSNumber *, NSNumber *> *groups) {
+    // Restrict this read to the packed 24A446 entry layout. A missing image path
+    // does not independently establish the location of the outer activity fields.
+    uint64_t ids[2] = {};
+    if (pathAt != 28 || messageAt != 52 ||
+        !copyTaskBytes((const char *)entry + pathAt + sizeof(void *), ids, sizeof ids))
+        return @"activity=unavailable parent=unavailable";
+    NSString *activity = catalogActivityOrdinal(ids[0], groups);
+    NSString *parent = catalogActivityOrdinal(ids[1], groups);
+    return [NSString stringWithFormat:@"activity=%@ parent=%@", activity, parent];
+}
+
+static void catalogActivityControl(void) {
+    os_log_t log = os_log_create("org.unixnu.x910.activity-control", "catalog");
+    os_activity_t first = os_activity_create("x910 catalog control A", OS_ACTIVITY_NONE, OS_ACTIVITY_FLAG_DEFAULT);
+    os_activity_t second = os_activity_create("x910 catalog control B", OS_ACTIVITY_NONE, OS_ACTIVITY_FLAG_DEFAULT);
+    os_activity_t child = os_activity_create("x910 catalog control child", first, OS_ACTIVITY_FLAG_DEFAULT);
+    os_activity_apply(OS_ACTIVITY_NONE, ^{ os_log(log, "outside"); });
+    os_activity_apply(first, ^{
+        os_log(log, "group_a1");
+        os_log(log, "group_a2");
+    });
+    os_activity_apply(second, ^{ os_log(log, "group_b"); });
+    os_activity_apply(child, ^{ os_log(log, "child_a"); });
+}
+
 static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most, bool background, bool metadataOnly, pid_t specificPID) {
     __block int metadataClosed = 0;
+    const bool storefrontTrace = metadataOnly && [names containsString:@"jetpackassetd"];
+    const bool ownTrace = metadataOnly && specificPID == getpid() && [names isEqualToString:@"x910-helper"];
+    const bool catalogTrace = storefrontTrace || ownTrace ||
+        (metadataOnly && ([names containsString:@"musicd"] || [names containsString:@"Podcasts"] ||
+                          [names containsString:@"iBooks"] || [names containsString:@"MobileStore"]));
     NSMutableArray<NSString *> *metadataRecords = metadataOnly ? [NSMutableArray array] : nil;
     if (metadataOnly) { gAmsDiagRecords = metadataRecords; amsDiagStore(metadataRecords,@"amsdiag started"); }
     dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);   // the SPI lives there on 27
@@ -459,6 +572,16 @@ static bool oslogFor(unsigned seconds, NSString *names, uint32_t flags, int most
     __block uint64_t invalidTimestamp = 0, decodeError = 0, unknownSampled = 0, unknownSuppressed = 0, nameMismatch = 0;
     NSMutableDictionary<NSString *, NSNumber *> *amsTasks = [NSMutableDictionary dictionary];
     NSRegularExpression *amsTaskRE = metadataOnly ? [NSRegularExpression regularExpressionWithPattern:@"AMSBagNetworkTask\\s*\\[([A-Fa-f0-9]{6,16})\\]" options:0 error:nil] : nil;
+    NSRegularExpression *httpResponseRE = catalogTrace ? [NSRegularExpression
+        regularExpressionWithPattern:@"\\breceived response, status ([1-5][0-9]{2})\\b" options:0 error:nil] : nil;
+    NSRegularExpression *httpSummaryRE = catalogTrace ? [NSRegularExpression
+        regularExpressionWithPattern:@"\\bresponse_status=([1-5][0-9]{2}|0)(?=[,}])" options:0 error:nil] : nil;
+    NSRegularExpression *httpConnectionRE = catalogTrace ? [NSRegularExpression
+        regularExpressionWithPattern:@"\\bconnection=([1-9][0-9]{0,9})(?=[,}])" options:0 error:nil] : nil;
+    NSMutableDictionary<NSString *, NSNumber *> *httpTasks = catalogTrace ? [NSMutableDictionary dictionary] : nil;
+    NSMutableDictionary<NSNumber *, NSNumber *> *activityGroups = catalogTrace ? [NSMutableDictionary dictionary] : nil;
+    NSMutableDictionary<NSString *, NSString *> *connectionHosts = catalogTrace ? [NSMutableDictionary dictionary] : nil;
+    NSMutableSet<NSString *> *ambiguousConnections = catalogTrace ? [NSMutableSet set] : nil;
 NSRegularExpression *errorRE=[NSRegularExpression regularExpressionWithPattern:@"(NSURLErrorDomain|AMSErrorDomain|ASDErrorDomain|SSHTTPErrorDomain|NSOSStatusErrorDomain|kCFErrorDomainOSStatus|NSPOSIXErrorDomain)[^\\r\\n]{0,24}?[Cc]ode[ =:]+(-?[0-9]+)" options:0 error:nil];
     XStream stream = forPid(specificPID, flags, ^bool(void *entry, int error) {
         if (metadataOnly && __atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) return true;
@@ -566,6 +689,14 @@ NSRegularExpression *errorRE=[NSRegularExpression regularExpressionWithPattern:@
             }
         }
         if (__sync_fetch_and_add(&lines, 0) >= (uint64_t)most) return true;
+        const bool catalogNetwork = catalogTrace &&
+            ([subsystem caseInsensitiveCompare:@"com.apple.CFNetwork"] == NSOrderedSame ||
+             [subsystem caseInsensitiveCompare:@"com.apple.network"] == NSOrderedSame);
+        if (catalogNetwork) {
+            NSString *formatText = stringFromTaskPointer(messagePrefix.format);
+            if ([formatText containsString:@"Request Headers"] || [formatText containsString:@"Request Body"] ||
+                [formatText containsString:@"response with headers"] || [formatText containsString:@"response body"]) return true;
+        }
         X910OSLogMessagePrefix publicMessage = messagePrefix;
         publicMessage.private_data = NULL;
         publicMessage.private_data_size = 0;
@@ -577,6 +708,15 @@ NSRegularExpression *errorRE=[NSRegularExpression regularExpressionWithPattern:@
             free(message);
             if (!text.length) { __sync_fetch_and_add(&decodeError, 1); return true; }
             if (metadataOnly) {
+                const bool catalogProcess = catalogTrace && processName.length && [want containsObject:processName];
+                if (ownTrace && pid == getpid() && [subsystem isEqualToString:@"org.unixnu.x910.activity-control"] &&
+                    [@[@"outside", @"group_a1", @"group_a2", @"group_b", @"child_a"] containsObject:text]) {
+                    NSString *fields = catalogActivityFields(entry, pathAt, messageAt, activityGroups);
+                    @synchronized(metadataRecords) {
+                        if (!__atomic_load_n(&metadataClosed, __ATOMIC_ACQUIRE))
+                            amsDiagStore(metadataRecords, [NSString stringWithFormat:@"catalogactivitycontrol marker=%@ %@", text, fields]);
+                    }
+                }
                 for(NSTextCheckingResult *match in [errorRE matchesInString:text options:0 range:NSMakeRange(0,text.length)]) {
                     NSString *domain=[text substringWithRange:[match rangeAtIndex:1]];
                     NSInteger code=[[text substringWithRange:[match rangeAtIndex:2]] integerValue];
@@ -590,7 +730,120 @@ NSRegularExpression *errorRE=[NSRegularExpression regularExpressionWithPattern:@
                         amsDiagStore(metadataRecords,[NSString stringWithFormat:@"amserror domain=%@ code=%ld",domain,(long)code]); }
                 }
                 for (NSString *record in x910AMSFailureMetadata(text)) {
-                    @synchronized(metadataRecords) { if(!__atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) amsDiagStore(metadataRecords,record); }
+                    NSString *attributed = record;
+                    if (catalogProcess) {
+                        NSString *fields = catalogActivityFields(entry, pathAt, messageAt, activityGroups);
+                        attributed = [record stringByAppendingFormat:@" process=%@ event_us=%lld %@",
+                            processName, (long long)(eventSeconds * 1000000 + eventMicroseconds), fields];
+                    }
+                    @synchronized(metadataRecords) {
+                        if (!__atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) amsDiagStore(metadataRecords, attributed);
+                    }
+                }
+                if (catalogProcess && catalogNetwork && [subsystem caseInsensitiveCompare:@"com.apple.network"] == NSOrderedSame) {
+                    NSArray<NSString *> *connection = catalogConnectionStart(text);
+                    if (connection) {
+                        NSString *key = [NSString stringWithFormat:@"%d:%@", pid, connection[0]];
+                        @synchronized (connectionHosts) {
+                            NSString *known = connectionHosts[key];
+                            if (known && ![known isEqualToString:connection[1]]) [ambiguousConnections addObject:key];
+                            if (!known && connectionHosts.count < 128) connectionHosts[key] = connection[1];
+                        }
+                    }
+                }
+                if (catalogProcess) {
+                    struct x910_catalog_status status = x910AMSCatalogStatus(text);
+                    if (status.status) {
+                        NSString *fields = catalogActivityFields(entry, pathAt, messageAt, activityGroups);
+                        @synchronized(metadataRecords) {
+                            if (!__atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) {
+                                amsDiagStore(metadataRecords, [NSString stringWithFormat:@"catalogstatus process=%@ service=%@ status=%ld route=%@ origin=%@ endpoint=%lu published_origin=%d published_path=%d %@ peer=%lu punctuation_candidate=%lu",
+                                    processName, status.service, (long)status.status, status.route, status.origin,
+                                    (unsigned long)status.endpoint, status.publishedOrigin, status.publishedPath, fields,
+                                    (unsigned long)status.peer, (unsigned long)status.punctuationCandidate]);
+                            }
+                        }
+                    }
+                }
+                if (catalogProcess && catalogNetwork &&
+                    ([text hasPrefix:@"Task <"] || [text hasPrefix:@"AppSSO will manage "])) {
+                    NSTextCheckingResult *response = [httpResponseRE firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+                    NSString *event = nil;
+                    if (response.numberOfRanges == 2) {
+                        event = [NSString stringWithFormat:@"http_response status=%@", [text substringWithRange:[response rangeAtIndex:1]]];
+                    } else if ([text containsString:@" summary for "]) {
+                        NSTextCheckingResult *summary = [httpSummaryRE firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+                        if (summary.numberOfRanges == 2) {
+                            NSString *source = @"unknown";
+                            if ([text containsString:@"cache_hit=true"] || [text containsString:@"cache_hit=1"]) source = @"cache";
+                            else if ([text containsString:@"cache_hit=false"] || [text containsString:@"cache_hit=0"]) source = @"network";
+                            event = [NSString stringWithFormat:@"summary status=%@ source=%@", [text substringWithRange:[summary rangeAtIndex:1]], source];
+                            if ([source isEqualToString:@"network"]) {
+                                NSTextCheckingResult *connection = [httpConnectionRE firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+                                if (connection) {
+                                    NSString *key = [NSString stringWithFormat:@"%d:%@", pid, [text substringWithRange:[connection rangeAtIndex:1]]];
+                                    @synchronized (connectionHosts) {
+                                        NSString *host = connectionHosts[key];
+                                        if (host.length && ![ambiguousConnections containsObject:key]) {
+                                            event = [event stringByAppendingFormat:@" connection_service=%@", catalogServiceForHost(host)];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if ([text containsString:@" resuming, timeouts("]) {
+                        event = @"resumed";
+                    } else if ([text containsString:@" upload started"]) {
+                        event = @"upload_started";
+                    } else if ([text containsString:@" finished successfully"]) {
+                        event = @"finished_successfully";
+                    } else {
+                        event = catalogTransportChallenge(text);
+                        if (!event && [text containsString:@" finished with error"]) event = @"finished_with_error";
+                    }
+                    if (event) {
+                        @synchronized(metadataRecords) {
+                            if (!__atomic_load_n(&metadataClosed,__ATOMIC_ACQUIRE)) {
+                                NSString *task = catalogTransportTaskKey(text);
+                                NSNumber *ordinal = nil;
+                                if (task) {
+                                    NSString *key = [NSString stringWithFormat:@"%d:%@", pid, task];
+                                    ordinal = httpTasks[key];
+                                    if (!ordinal && httpTasks.count < 64) {
+                                        ordinal = @(httpTasks.count + 1);
+                                        httpTasks[key] = ordinal;
+                                    }
+                                }
+                                NSString *fields = catalogActivityFields(entry, pathAt, messageAt, activityGroups);
+                                amsDiagStore(metadataRecords, [NSString stringWithFormat:@"catalogtransport process=%@ stage=%@ task=%lu event_us=%lld %@",
+                                    processName, event, (unsigned long)ordinal.unsignedIntegerValue,
+                                    (long long)(eventSeconds * 1000000 + eventMicroseconds), fields]);
+                            }
+                        }
+                    }
+                }
+                if (catalogProcess && (storefrontTrace || [processName isEqualToString:@"itunesstored"] ||
+                    [processName isEqualToString:@"Music"] || [processName isEqualToString:@"itunescloudd"] ||
+                    [processName isEqualToString:@"musicd"])) {
+                    NSString *lower = text.lowercaseString;
+                    NSString *storeState = catalogStorefrontMarker(lower);
+                    if (!storeState && [lower containsString:@"guid"] &&
+                        ([lower containsString:@"bag was not provided"] || [lower containsString:@"no bag provided"] ||
+                         [lower containsString:@"bag is missing"])) storeState = @"guid_bag_absent";
+                    else if (!storeState && [lower containsString:@"guid"] &&
+                             ([lower containsString:@"skipping"] || [lower containsString:@"failed"])) storeState = @"guid_not_added";
+                    else if (!storeState && [lower containsString:@"prewarm"]) storeState =
+                        [lower containsString:@"cancel"] ? @"prewarm_cancel" : @"prewarm";
+                    else if (!storeState && [lower containsString:@"appsso"]) storeState = @"app_sso";
+                    if (storeState) {
+                        NSString *fields = catalogActivityFields(entry, pathAt, messageAt, activityGroups);
+                        @synchronized (metadataRecords) {
+                            if (!__atomic_load_n(&metadataClosed, __ATOMIC_ACQUIRE)) {
+                                amsDiagStore(metadataRecords, [NSString stringWithFormat:@"storetrace process=%@ stage=%@ event_us=%lld %@",
+                                    processName, storeState, (long long)(eventSeconds * 1000000 + eventMicroseconds), fields]);
+                            }
+                        }
+                    }
                 }
                 unsigned state = x910_ams_state(text.UTF8String);
                 if (!state) return true;
@@ -1661,10 +1914,184 @@ static NSString *dlRate(int fps, int seconds) {
 }
 
 static void rebootNow(void) {
-    report(@"reboot now");
-    sync(); sleep(1);
-    int rc = reboot(0);
+    report(@"reboot now (RB_QUICK)");
+    sync(); usleep(300000);
+    int rc = reboot(0x404); /* RB_AUTOBOOT | RB_NOSYNC | RB_QUICK */
+    if (rc != 0) rc = reboot(0);
     report(@"reboot returned %d errno %d", rc, errno);
+}
+
+static void grabPngNow(void) {
+    @autoreleasepool {
+        Class D = NSClassFromString(@"CADisplay");
+        id main = D ? ((id (*)(id, SEL))objc_msgSend)(D, sel_registerName("mainDisplay")) : nil;
+        NSString *name = main ? ((id (*)(id, SEL))objc_msgSend)(main, sel_registerName("name")) : nil;
+        if (!name) name = @"LCD";
+        CGRect bounds = main ? ((CGRect (*)(id, SEL))objc_msgSend)(main, sel_registerName("bounds")) : CGRectMake(0, 0, 2960, 1848);
+        size_t W = bounds.size.width > 0 ? (size_t)bounds.size.width : 2960;
+        size_t H = bounds.size.height > 0 ? (size_t)bounds.size.height : 1848;
+        size_t tw = W / 2, th = H / 2;
+        void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
+        bool (*snapshot)(mach_port_t, CFDictionaryRef) = qc ? dlsym(qc, "CARenderServerSnapshot") : NULL;
+        int (*renderDisplay)(mach_port_t, CFStringRef, IOSurfaceRef, int, int) = qc ? dlsym(qc, "CARenderServerRenderDisplay") : NULL;
+        CFStringRef *kMode = qc ? dlsym(qc, "kCASnapshotMode") : NULL;
+        CFStringRef *kModeDisplay = qc ? dlsym(qc, "kCASnapshotModeDisplay") : NULL;
+        CFStringRef *kDest = qc ? dlsym(qc, "kCASnapshotDestination") : NULL;
+        CFStringRef *kName = qc ? dlsym(qc, "kCASnapshotDisplayName") : NULL;
+        CFStringRef *kTransform = qc ? dlsym(qc, "kCASnapshotTransform") : NULL;
+        IOSurfaceRef sf = NULL;
+        bool ok = false;
+        if (snapshot && kMode && kModeDisplay && kDest && kName && kTransform) {
+            sf = snapSurface(tw, th);
+            if (sf) {
+                CATransform3D t = CATransform3DMakeScale(0.5, 0.5, 1.0);
+                NSDictionary *o = @{(__bridge id)*kMode: (__bridge id)*kModeDisplay,
+                                    (__bridge id)*kDest: (__bridge id)sf,
+                                    (__bridge id)*kName: name,
+                                    (__bridge id)*kTransform: [NSValue valueWithCATransform3D:t]};
+                ok = snapshot(0, (__bridge CFDictionaryRef)o);
+            }
+        }
+        if (!ok && renderDisplay) {
+            if (sf) { CFRelease(sf); sf = NULL; }
+            tw = W; th = H;
+            sf = snapSurface(tw, th);
+            if (sf) ok = (renderDisplay(0, (__bridge CFStringRef)name, sf, 0, 0) == 0);
+        }
+        if (!ok || !sf) {
+            if (sf) CFRelease(sf);
+            report(@"grabpng failed");
+            return;
+        }
+        IOSurfaceLock(sf, kIOSurfaceLockReadOnly, NULL);
+        void *base = IOSurfaceGetBaseAddress(sf);
+        size_t bpr = IOSurfaceGetBytesPerRow(sf);
+        size_t sw = IOSurfaceGetWidth(sf), sh = IOSurfaceGetHeight(sf);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(base, sw, sh, 8, bpr, cs,
+            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+        NSMutableData *png = [NSMutableData data];
+        if (img) {
+            CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)png, CFSTR("public.png"), 1, NULL);
+            if (dst) {
+                CGImageDestinationAddImage(dst, img, NULL);
+                CGImageDestinationFinalize(dst);
+                CFRelease(dst);
+            }
+            CGImageRelease(img);
+        }
+        if (ctx) CGContextRelease(ctx);
+        if (cs) CGColorSpaceRelease(cs);
+        IOSurfaceUnlock(sf, kIOSurfaceLockReadOnly, NULL);
+        CFRelease(sf);
+        if (png.length < 64) { report(@"grabpng encode_failed"); return; }
+        NSString *b64 = [png base64EncodedStringWithOptions:0];
+        report(@"grabpng ok %lux%lu bytes=%lu", (unsigned long)sw, (unsigned long)sh, (unsigned long)png.length);
+        report(@"PNG_B64_START %@ PNG_B64_END", b64);
+    }
+}
+
+static void authProbeNow(void) {
+    @autoreleasepool {
+        // 1. Directory ownership audit (metadata only)
+        const char *dirs[] = {
+            "/private/var/Keychains", "/private/var/installd", "/private/var/networkd",
+            "/private/var/wireless", "/private/var/db/fpsd", "/private/var/db/adi",
+            "/private/var/mobile/Library/FairPlay", "/private/var/db/com.apple.xpc.launchd"
+        };
+        for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); i++) {
+            struct stat st;
+            if (lstat(dirs[i], &st) == 0)
+                report(@"authprobe dir %s uid=%u gid=%u mode=%04o", dirs[i], st.st_uid, st.st_gid, (unsigned)(st.st_mode & 07777));
+            else
+                report(@"authprobe dir %s errno=%d", dirs[i], errno);
+        }
+        // 2. AKDevice BAA & Anisette (zero credentials, anonymous device provisioning check)
+        dlopen("/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit", RTLD_NOW);
+        Class akDevCls = NSClassFromString(@"AKDevice");
+        if (akDevCls) {
+            id dev = ((id (*)(id, SEL))objc_msgSend)(akDevCls, sel_registerName("currentDevice"));
+            BOOL baa = (dev && [dev respondsToSelector:sel_registerName("isStrongDeviceIdentitySupported")])
+                ? ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("isStrongDeviceIdentitySupported")) : -1;
+            BOOL virtualDev = (dev && [dev respondsToSelector:sel_registerName("isVirtualMachine")])
+                ? ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("isVirtualMachine")) : -1;
+            report(@"authprobe AKDevice strongIdentity=%d virtualMachine=%d", (int)baa, (int)virtualDev);
+        } else {
+            report(@"authprobe AKDevice class_missing");
+        }
+        Class aniCls = NSClassFromString(@"AKAnisetteProvisioningController");
+        if (aniCls) {
+            id ctrl = [[aniCls alloc] init];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSString *aniSummary = @"timeout";
+            if ([ctrl respondsToSelector:sel_registerName("anisetteDataWithCompletion:")]) {
+                void (^cb)(id, NSError *) = ^(id data, NSError *err) {
+                    if (data) {
+                        NSString *mid = [data respondsToSelector:sel_registerName("machineID")] ? ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("machineID")) : nil;
+                        NSString *otp = [data respondsToSelector:sel_registerName("oneTimePassword")] ? ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("oneTimePassword")) : nil;
+                        aniSummary = [NSString stringWithFormat:@"ok mid_len=%lu otp_len=%lu", (unsigned long)mid.length, (unsigned long)otp.length];
+                    } else {
+                        aniSummary = [NSString stringWithFormat:@"err domain=%@ code=%ld", err.domain ?: @"nil", (long)err.code];
+                    }
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id))objc_msgSend)(ctrl, sel_registerName("anisetteDataWithCompletion:"), cb);
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+            } else {
+                aniSummary = @"selector_missing";
+            }
+            report(@"authprobe AKAnisette %@", aniSummary);
+        } else {
+            report(@"authprobe AKAnisette class_missing");
+        }
+        // 3. ACAccountStore account types
+        dlopen("/System/Library/Frameworks/Accounts.framework/Accounts", RTLD_NOW);
+        Class acCls = NSClassFromString(@"ACAccountStore");
+        if (acCls) {
+            id store = [[acCls alloc] init];
+            for (NSString *tid in @[@"com.apple.account.AppleAccount", @"com.apple.account.iTunesStore", @"com.apple.account.idms"]) {
+                id at = ((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("accountTypeWithAccountTypeIdentifier:"), tid);
+                report(@"authprobe ACAccountType %@ present=%d", tid, at != nil);
+            }
+        }
+        // 4. Synthetic SecAccessControl Keychain tests (immediately deleted)
+        NSData *dummy = [@"x910-acl-dummy" dataUsingEncoding:NSUTF8StringEncoding];
+        struct { const char *name; CFTypeRef prot; SecAccessControlCreateFlags flags; } cases[] = {
+            {"cku_plain", kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, 0},
+            {"akpu_plain", kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, 0},
+            {"akpu_passcode", kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, kSecAccessControlDevicePasscode},
+            {"cku_userpres", kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, kSecAccessControlUserPresence},
+        };
+        for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
+            NSString *acct = [NSString stringWithFormat:@"acltest-%s", cases[i].name];
+            NSDictionary *delQ = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                                   (__bridge id)kSecAttrService: @"com.unixnu.x910.acltest",
+                                   (__bridge id)kSecAttrAccount: acct};
+            SecItemDelete((__bridge CFDictionaryRef)delQ);
+            NSMutableDictionary *addQ = [delQ mutableCopy];
+            addQ[(__bridge id)kSecValueData] = dummy;
+            SecAccessControlRef acl = NULL;
+            CFErrorRef cfErr = NULL;
+            if (cases[i].flags != 0) {
+                acl = SecAccessControlCreateWithFlags(NULL, cases[i].prot, cases[i].flags, &cfErr);
+                if (acl) addQ[(__bridge id)kSecAttrAccessControl] = (__bridge id)acl;
+            } else {
+                addQ[(__bridge id)kSecAttrAccessible] = (__bridge id)cases[i].prot;
+            }
+            OSStatus stAdd = SecItemAdd((__bridge CFDictionaryRef)addQ, NULL);
+            NSMutableDictionary *getQ = [delQ mutableCopy];
+            getQ[(__bridge id)kSecReturnData] = @YES;
+            CFTypeRef outRef = NULL;
+            OSStatus stGet = (stAdd == errSecSuccess) ? SecItemCopyMatching((__bridge CFDictionaryRef)getQ, &outRef) : -1;
+            BOOL matched = (stGet == errSecSuccess && outRef && [(__bridge NSData *)outRef isEqualToData:dummy]);
+            if (outRef) CFRelease(outRef);
+            SecItemDelete((__bridge CFDictionaryRef)delQ);
+            if (acl) CFRelease(acl);
+            if (cfErr) CFRelease(cfErr);
+            report(@"authprobe kc %s acl=%d add=%d get=%d match=%d", cases[i].name, acl != NULL, (int)stAdd, (int)stGet, matched);
+        }
+    }
 }
 
 // ci6: the Home button as a keyboard event (consumer page 0x0c, Menu 0x40): rotation does not touch buttons, so it reaches the Home
@@ -1991,9 +2418,9 @@ static void enableLaunchdJob(NSString *label) {
     NSMutableDictionary *m = d ? [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListMutableContainers format:NULL error:nil] : nil;
     if (![m isKindOfClass:[NSMutableDictionary class]]) { report(@"enablejob %@: %@ unreadable", label, path); return; }
     struct stat st0 = {0}; stat(path.fileSystemRepresentation, &st0);
-    if (!m[label]) {
-        // gest27: keep launchd from writing it back (it rewrote the file from its own state after gest26's edit, chg1 -> chg2)
-        if (!(st0.st_flags & UF_IMMUTABLE)) chflags(path.fileSystemRepresentation, st0.st_flags | UF_IMMUTABLE);
+    if (!m[label] || ![m[label] boolValue]) {
+        // BootWatchdogPolicy already manages disabled.plist on every boot; clear any stale UF_IMMUTABLE lock instead of re-locking.
+        if (st0.st_flags & UF_IMMUTABLE) chflags(path.fileSystemRepresentation, st0.st_flags & ~UF_IMMUTABLE);
         report(@"enablejob %@: not disabled (%lu entries, flags 0x%x)", label, (unsigned long)m.count, st0.st_flags);
         return;
     }
@@ -2073,7 +2500,11 @@ static void machLookup(NSString *name) {
             @"com.apple.fairplayd.xpc",
             @"com.apple.fairplaydeviceidentityd",
             @"com.apple.unfreed",
-            @"com.apple.xpc.amsengagementd"
+            @"com.apple.xpc.amsengagementd",
+            @"com.apple.AppSSO.service-xpc",
+            @"com.apple.cfnetwork.AuthBrokerAgent",
+            @"com.apple.jetpackassetd.xpc",
+            @"com.apple.storekit.configuration.xpc"
         ];
     });
     if (![allowed containsObject:name]) {
@@ -2157,8 +2588,17 @@ static void httpsProbe(NSString *url) {
     [[s dataTaskWithURL:[NSURL URLWithString:url] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         NSHTTPURLResponse *h = (NSHTTPURLResponse *)r;
         if (e) line = [NSString stringWithFormat:@"error %@ %ld %@", e.domain, (long)e.code, e.localizedDescription];
-        else line = [NSString stringWithFormat:@"HTTP %ld, %lu bytes, type %@, storefront %@", (long)h.statusCode, (unsigned long)d.length,
-                     h.allHeaderFields[@"Content-Type"] ?: @"-", h.allHeaderFields[@"x-set-apple-store-front"] ?: @"-"];
+        else {
+            line = [NSString stringWithFormat:@"HTTP %ld, %lu bytes, type %@, storefront %@", (long)h.statusCode, (unsigned long)d.length,
+                    h.allHeaderFields[@"Content-Type"] ?: @"-", h.allHeaderFields[@"x-set-apple-store-front"] ?: @"-"];
+            if (h.statusCode == 200 && [url isEqualToString:@"https://bag.itunes.apple.com/bag.xml"] &&
+                [h.URL.absoluteString isEqualToString:url]) {
+                NSDictionary *bag = catalogPublicBagDictionary(d);
+                NSString *header = [h valueForHTTPHeaderField:@"x-set-apple-store-front"];
+                line = [line stringByAppendingFormat:@" public_bag_urls=%lu %@",
+                        (unsigned long)catalogLoadPublicBag(bag), catalogPublicRegion(bag, header)];
+            }
+        }
         dispatch_semaphore_signal(done);
     }] resume];
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
@@ -2247,6 +2687,127 @@ static void objcClasses(NSString *fw, NSString *sub) {
     report(@"objcls %@ %@ (%u classes): %@", fw, sub, n, out.length > 3400 ? [out substringToIndex:3400] : out);
 }
 #include "amsbag_probe.h"
+static NSArray<NSString *> *storefrontStates(void) {
+    return @[@"available_es", @"available", @"absent", @"framework_unavailable", @"getter_unavailable", @"objc_exception"];
+}
+
+static NSString *legacyStorefrontStatus(void) {
+    @try {
+        dlopen("/System/Library/PrivateFrameworks/StoreServices.framework/StoreServices", RTLD_LAZY);
+        Class deviceClass = NSClassFromString(@"SSDevice");
+        SEL currentDevice = NSSelectorFromString(@"currentDevice");
+        SEL identifier = NSSelectorFromString(@"storeFrontIdentifier");
+        if (!amsProbeObjectMethod(deviceClass, currentDevice, 2)) return @"framework_unavailable";
+        id device = ((id (*)(id, SEL))objc_msgSend)(deviceClass, currentDevice);
+        if (!amsProbeObjectMethod(device, identifier, 2)) return @"getter_unavailable";
+        id storefront = ((id (*)(id, SEL))objc_msgSend)(device, identifier);
+        return [storefront isKindOfClass:NSString.class] && [storefront length] > 0 ? @"available" : @"absent";
+    } @catch (NSException *exception) {
+        return @"objc_exception";
+    }
+}
+
+static NSArray<NSString *> *storeProductStates(void) {
+    return @[@"metadata_loaded", @"framework_unavailable", @"method_unavailable", @"failed_without_error",
+             @"error_storekit", @"error_appstored", @"error_media_services", @"error_network",
+             @"error_cocoa", @"error_other", @"objc_exception", @"callback_timeout"];
+}
+
+// Reserve child exit codes 32–63 for a StoreKit error value in 0–31.
+static const unsigned storeProductErrorBase = 32;
+static const unsigned storeProductErrorCount = 32;
+
+// Fetch the public Apple Books listing through StoreKit without presenting
+// a view controller or starting a purchase. Run UIKit in an isolated child.
+static NSString *storeProductStatus(NSInteger *storeKitCode) {
+    @try {
+        void *framework = dlopen("/System/Library/Frameworks/StoreKit.framework/StoreKit", RTLD_NOW);
+        Class viewClass = NSClassFromString(@"SKStoreProductViewController");
+        NSString *__unsafe_unretained *itemKey = framework ?
+            (NSString *__unsafe_unretained *)dlsym(framework, "SKStoreProductParameterITunesItemIdentifier") : NULL;
+        if (!viewClass || !itemKey || !*itemKey) return @"framework_unavailable";
+        __attribute__((objc_precise_lifetime)) id controller = [viewClass new];
+        SEL load = NSSelectorFromString(@"loadProductWithParameters:completionBlock:");
+        if (![controller respondsToSelector:load]) return @"method_unavailable";
+
+        __block NSString *result;
+        __block NSInteger resultCode = NSNotFound;
+        void (^completion)(BOOL, NSError *) = ^(BOOL loaded, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (loaded) result = @"metadata_loaded";
+                else if (!error) result = @"failed_without_error";
+                else {
+                    NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+                    NSError *reported = [underlying isKindOfClass:NSError.class] ? underlying : error;
+                    NSString *domain = reported.domain;
+                    NSDictionary<NSString *, NSString *> *labels = @{
+                        @"SKErrorDomain": @"error_storekit",
+                        @"ASDErrorDomain": @"error_appstored",
+                        @"ASDServerErrorDomain": @"error_appstored",
+                        @"AMSErrorDomain": @"error_media_services",
+                        NSURLErrorDomain: @"error_network",
+                        NSCocoaErrorDomain: @"error_cocoa"
+                    };
+                    result = labels[domain] ?: @"error_other";
+                    if ([domain isEqualToString:@"SKErrorDomain"]) resultCode = reported.code;
+                }
+            });
+        };
+        ((void (*)(id, SEL, NSDictionary *, void (^)(BOOL, NSError *)))objc_msgSend)(
+            controller, load, @{*itemKey: @364709193}, completion);
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 12;
+        while (!result && NSProcessInfo.processInfo.systemUptime < deadline) {
+            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true) == kCFRunLoopRunFinished) usleep(20000);
+        }
+        *storeKitCode = resultCode;
+        return result ?: @"callback_timeout";
+    } @catch (NSException *exception) {
+        return @"objc_exception";
+    }
+}
+
+static void storefrontUIDProbe(NSString *kind) {
+    const bool legacy = [kind isEqualToString:@"legacy"];
+    const bool product = [kind isEqualToString:@"product"];
+    const bool initialize = [kind isEqualToString:@"initializer"];
+    NSString *label = initialize ? @"ams_init_uid" : product ? @"store_product" : legacy ? @"storefront_legacy" : @"storefront_uid";
+    char executable[PATH_MAX];
+    uint32_t size = sizeof executable;
+    if (_NSGetExecutablePath(executable, &size) != 0 || getuid() != 0 || geteuid() != 0) {
+        report(@"%@ unavailable", label);
+        return;
+    }
+    NSArray<NSString *> *states = initialize ? amsInitializerStates() : product ? storeProductStates() : storefrontStates();
+    for (NSString *context in @[@"root", @"mobile"]) {
+        const bool mobile = [context isEqualToString:@"mobile"];
+        char *arguments[] = { executable, mobile ? "--storefront-mobile" : "--storefront-root",
+            initialize ? "initializer" : product ? "product" : legacy ? "legacy" : NULL, NULL };
+        pid_t child;
+        int rc = posix_spawn(&child, executable, NULL, NULL, arguments, environ);
+        int status = 0;
+        if (rc) {
+            report(@"%@ context=%@ state=spawn_failed", label, context);
+            continue;
+        }
+        pid_t waited;
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+        NSString *state = @"child_failed";
+        if (waited == child && WIFEXITED(status)) {
+            unsigned result = WEXITSTATUS(status);
+            if (product && result >= storeProductErrorBase && result < storeProductErrorBase + storeProductErrorCount) {
+                report(@"%@ context=%@ state=error_storekit code=%u", label, context, result - storeProductErrorBase);
+                continue;
+            }
+            if (result < states.count) state = states[result];
+            else if (result == 12) state = @"uid_unavailable";
+        } else if (waited == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) {
+            state = @"timeout";
+        }
+        report(@"%@ context=%@ state=%@", label, context, state);
+    }
+}
 #include "app_crash_probe.h"
 
 static void anisetteProbe(BOOL provision) {
@@ -2721,6 +3282,19 @@ static pid_t pidByName(const char *want) {
     free(procs);
     return found;
 }
+static void storeCodeSigningStatus(void) {
+    // CS_OPS_STATUS only. Do not fetch signing material or modify process flags.
+    int (*status)(pid_t, unsigned int, void *, size_t) = dlsym(RTLD_DEFAULT, "csops");
+    if (!status) { report(@"store_cs status_api_unavailable"); return; }
+    for (NSString *name in @[@"AppStore", @"jetpackassetd", @"storekitd", @"appstored", @"amsaccountsd", @"fairplayd.A2", @"SpringBoard"]) {
+        pid_t pid = pidByName(name.UTF8String);
+        uint32_t flags = 0;
+        if (!pid) report(@"store_cs process=%@ absent", name);
+        else if (status(pid, 0, &flags, sizeof flags)) report(@"store_cs process=%@ errno=%d", name, errno);
+        else report(@"store_cs process=%@ valid=%d platform=%d signed=%d", name,
+                    !!(flags & UINT32_C(0x00000001)), !!(flags & UINT32_C(0x04000000)), !!(flags & UINT32_C(0x20000000)));
+    }
+}
 static bool readRemote(mach_port_t task, uint64_t at, void *out, size_t size) {
     vm_size_t got = 0;
     return vm_read_overwrite(task, (vm_address_t)at, size, (vm_address_t)out, &got) == KERN_SUCCESS && got == size;
@@ -3173,6 +3747,160 @@ static void syncOwnerApps(bool force) {   // force (remote `syncapps force`): al
         report(@"syncapps register %@ -> %d", url.path, ok);
     }
 }
+static void catalogRegistration(void) {
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    SEL findProxy = NSSelectorFromString(@"applicationProxyForIdentifier:");
+    if (![proxyClass respondsToSelector:findProxy]) {
+        (void)workspace();
+        proxyClass = NSClassFromString(@"LSApplicationProxy");
+    }
+    if (![proxyClass respondsToSelector:findProxy]) {
+        report(@"catalog_registration unavailable");
+        return;
+    }
+    for (NSString *app in @[@"AppStore", @"Music", @"Preferences"]) {
+        NSString *identifier = [@"com.apple." stringByAppendingString:app];
+        NSString *expected = [NSString stringWithFormat:@"/Applications/%@.app", app];
+        @try {
+            id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyClass, findProxy, identifier);
+            BOOL installed = [[proxy valueForKey:@"isInstalled"] boolValue];
+            BOOL system = [[proxy valueForKey:@"applicationType"] isEqualToString:@"System"];
+            NSURL *url = [proxy valueForKey:@"bundleURL"];
+            NSString *path = url.isFileURL ? url.path : nil;
+            BOOL canonical = [path isEqualToString:expected];
+            struct stat actual, target;
+            BOOL sameNode = path && !stat(path.fileSystemRepresentation, &actual) &&
+                            !stat(expected.fileSystemRepresentation, &target) &&
+                            actual.st_dev == target.st_dev && actual.st_ino == target.st_ino;
+            report(@"catalog_registration app=%@ installed=%d system=%d canonical=%d same_node=%d",
+                   app, installed, system, canonical, sameNode);
+        } @catch (NSException *exception) {
+            report(@"catalog_registration app=%@ query_failed", app);
+        }
+    }
+}
+
+static void catalogExtensionRegistration(void) {
+    id ws = workspace();
+    SEL query = NSSelectorFromString(@"pluginsWithIdentifiers:protocols:version:");
+    if (![ws respondsToSelector:query]) {
+        report(@"catalog_extensions unavailable");
+        return;
+    }
+    NSDictionary<NSString *, NSString *> *extensions = @{
+        @"settings_control": @"com.apple.Preferences.SettingsImportExtension",
+        @"appstore_widgets": @"com.apple.AppStore.Widgets",
+        @"appstore_event": @"com.apple.AppStoreDaemon.AppStoreEventServiceExtension",
+        @"music_widgets": @"com.apple.Music.MusicWidgets",
+        @"music_cloud_setup": @"com.apple.Music.StoreFlowExtension",
+        @"ams_followup": @"com.apple.AppleMediaServices.FollowUpExtension"
+    };
+    for (NSString *label in [extensions.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        @try {
+            NSString *identifier = extensions[label];
+            id plugins = ((id (*)(id, SEL, id, id, id))objc_msgSend)(ws, query, @[identifier], @[], nil);
+            if (![plugins isKindOfClass:NSArray.class]) {
+                report(@"catalog_extension kind=%@ state=unavailable", label);
+                continue;
+            }
+            NSUInteger matches = 0;
+            for (id plugin in plugins) {
+                if ([[plugin valueForKey:@"bundleIdentifier"] isEqualToString:identifier]) matches++;
+            }
+            NSString *state = matches == 0 ? @"absent" : matches == 1 ? @"present" : @"multiple";
+            report(@"catalog_extension kind=%@ state=%@", label, state);
+        } @catch (NSException *exception) {
+            report(@"catalog_extension kind=%@ state=query_failed", label);
+        }
+    }
+}
+
+static NSArray<NSString *> *catalogBootArguments(void) {
+    char arguments[4096] = {};
+    size_t size = sizeof(arguments) - 1;
+    if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) return nil;
+    return [@(arguments) componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+}
+
+static void catalogBootLayout(void) {
+    NSArray<NSString *> *tokens = catalogBootArguments();
+    if (!tokens) {
+        report(@"catalog_boot unavailable");
+        return;
+    }
+    report(@"catalog_boot volatile=%d disk_log_off=%d apps4=%d",
+           [tokens containsObject:@"sheng-data-persist=0"], [tokens containsObject:@"sheng-log=0"],
+           [tokens containsObject:@"x910-apps=4"]);
+    NSFileManager *files = NSFileManager.defaultManager;
+    for (NSString *app in @[@"AppStore", @"Music"]) {
+        NSString *bundle = [app stringByAppendingPathExtension:@"app"];
+        NSString *plist = [bundle stringByAppendingPathComponent:@"Info.plist"];
+        report(@"catalog_boot app=%@ canonical=%d copied=%d",
+               app, [files fileExistsAtPath:[@"/Applications" stringByAppendingPathComponent:plist]],
+               [files fileExistsAtPath:[@"/private/var/ngpu/apps4" stringByAppendingPathComponent:plist]]);
+    }
+}
+
+// Fixed public system files only. No account data or caller-supplied paths.
+static void catalogBuildDigest(NSString *label, const void *data, size_t length) {
+    if (!data || !length || length > 128 * 1024 * 1024) {
+        report(@"catalog_build item=%@ sha256=unavailable", label);
+        return;
+    }
+    unsigned char sha[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data, (CC_LONG)length, sha);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:sizeof(sha) * 2];
+    for (size_t i = 0; i < sizeof(sha); i++) [hex appendFormat:@"%02x", sha[i]];
+    report(@"catalog_build item=%@ sha256=%@", label, hex);
+}
+
+static void catalogBuildCheck(void) {
+    NSDictionary<NSString *, NSString *> *paths = @{
+        @"appstore_binary": @"/Applications/AppStore.app/AppStore",
+        @"appstore_info": @"/Applications/AppStore.app/Info.plist",
+        @"appstore_resources": @"/Applications/AppStore.app/_CodeSignature/CodeResources",
+        @"music_binary": @"/Applications/Music.app/Music",
+        @"music_info": @"/Applications/Music.app/Info.plist",
+        @"music_resources": @"/Applications/Music.app/_CodeSignature/CodeResources",
+        @"cache_index": @"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"
+    };
+    for (NSString *label in paths) {
+        @autoreleasepool {
+            NSData *data = [NSData dataWithContentsOfFile:paths[label] options:NSDataReadingMappedIfSafe error:nil];
+            catalogBuildDigest(label, data.bytes, data.length);
+        }
+    }
+    // The helper's own mapped cache, independent of the file visible on disk.
+    bool (*getUUID)(unsigned char *) = dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_uuid");
+    unsigned char uuid[16] = {};
+    catalogBuildDigest(@"cache_uuid_sha256", uuid, getUUID && getUUID(uuid) ? sizeof(uuid) : 0);
+}
+
+static void catalogClockSync(NSString *seconds) {
+    NSArray<NSString *> *tokens = catalogBootArguments();
+    if (![tokens containsObject:@"sheng-data-persist=0"] || [tokens containsObject:@"sheng-data-persist=2"]) {
+        report(@"catalog_clock state=not_volatile");
+        return;
+    }
+    NSCharacterSet *digits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"];
+    long long hostUTC = seconds.longLongValue;
+    if (seconds.length != 10 || [seconds rangeOfCharacterFromSet:digits.invertedSet].location != NSNotFound ||
+        hostUTC < 1577836800 || hostUTC >= 4102444800) {
+        report(@"catalog_clock state=invalid_time");
+        return;
+    }
+    if (llabs((long long)time(NULL) - hostUTC) < 60) {
+        report(@"catalog_clock state=already_current");
+        return;
+    }
+    struct timeval actual = { .tv_sec = (time_t)hostUTC };
+    int status = settimeofday(&actual, NULL);
+    int error = status ? errno : 0;
+    report(@"catalog_clock state=%@ errno=%d", status == 0 ? @"updated" : @"failed", error);
+}
+
+static void acctStatusReport(void);
+static void autorotStatusReport(void);
 static bool runLine(NSString *line) {
         NSArray<NSString *> *w = [line componentsSeparatedByString:@" "];
         NSString *cmd = w[0];
@@ -3230,8 +3958,35 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"amsua-start"] && w.count==1) { amsUAProbeStart();
         } else if ([cmd isEqualToString:@"amsua-state"] && w.count==1) { amsUAProbeState();
         } else if ([cmd isEqualToString:@"amsbag-meta"] && w.count==1) { amsBagProbeMetadata();
-        } else if ([cmd isEqualToString:@"amsbag-start"] && w.count==1) { amsBagProbeStart();
-        } else if ([cmd isEqualToString:@"amsbag-signing-start"] && w.count==1) { amsBagProbeStartWithSigningConfig(YES);
+        } else if ([cmd isEqualToString:@"amsbag-start"] && w.count==1) { amsBagProbeStart(X910BagMusicConfig);
+        } else if ([cmd isEqualToString:@"storefront-start"] && w.count == 1) { storefrontProbeStart();
+        } else if ([cmd isEqualToString:@"storefront-state"] && w.count == 1) { storefrontProbeState();
+        } else if ([cmd isEqualToString:@"storefront-uid"] && w.count == 1) { storefrontUIDProbe(nil);
+        } else if ([cmd isEqualToString:@"storefront-legacy"] && w.count == 1) { storefrontUIDProbe(@"legacy");
+        } else if ([cmd isEqualToString:@"store-product"] && w.count == 1) { storefrontUIDProbe(@"product");
+        } else if ([cmd isEqualToString:@"catalog-registration"] && w.count == 1) { catalogRegistration();
+        } else if ([cmd isEqualToString:@"catalog-extensions"] && w.count == 1) { catalogExtensionRegistration();
+        } else if ([cmd isEqualToString:@"catalog-boot"] && w.count == 1) { catalogBootLayout();
+        } else if ([cmd isEqualToString:@"catalog-build"] && w.count == 1) { catalogBuildCheck();
+        } else if ([cmd isEqualToString:@"catalog-clock-sync"] && w.count == 2) { catalogClockSync(w[1]);
+        } else if ([cmd isEqualToString:@"store-account-types-start"] && w.count == 1) { storeAccountTypesStart();
+        } else if ([cmd isEqualToString:@"store-account-types-state"] && w.count == 1) { storeAccountTypesState();
+        } else if ([cmd isEqualToString:@"store-codesigning"] && w.count == 1) { storeCodeSigningStatus();
+        } else if ([cmd isEqualToString:@"amsbag-token-setup-start"] && w.count==1) { amsBagProbeStart(X910BagTokenSetup);
+        } else if ([cmd isEqualToString:@"amsbag-mescal-cert-start"] && w.count==1) { amsBagProbeStart(X910BagMescalCertificate);
+        } else if ([cmd isEqualToString:@"amsbag-mescal-setup-start"] && w.count==1) { amsBagProbeStart(X910BagMescalSetup);
+        } else if ([cmd isEqualToString:@"amsbag-signing-start"] && w.count==1) { amsBagProbeStart(X910BagSigningConfig);
+        } else if ([cmd isEqualToString:@"appstore-bag-start"] && w.count == 1) { amsBagProbeStart(X910BagAppStoreRegion);
+        } else if ([cmd isEqualToString:@"appstore-directory-start"] && w.count == 1) { amsBagProbeStart(X910BagAppStoreDirectory);
+        } else if ([cmd isEqualToString:@"appstore-region-start"] && w.count == 1) { amsBagProbeStart(X910BagAppStoreIdentifier);
+        } else if ([cmd isEqualToString:@"music-directory-start"] && w.count == 1) { amsBagProbeStart(X910BagMusicDirectory);
+        } else if ([cmd isEqualToString:@"music-region-start"] && w.count == 1) { amsBagProbeStart(X910BagMusicIdentifier);
+        } else if ([cmd isEqualToString:@"ams-init-uid"] && w.count==1) {
+            NSArray<NSString *> *args = catalogBootArguments();
+            if ([args containsObject:@"sheng-data-persist=0"] && [args containsObject:@"sheng-log=0"] &&
+                ![args containsObject:@"sheng-data-persist=1"] && ![args containsObject:@"sheng-data-persist=2"]) {
+                storefrontUIDProbe(@"initializer");
+            } else report(@"ams_init_uid unavailable");
         } else if ([cmd isEqualToString:@"amsmescal-init"] && w.count==1) { amsMescalInitStart();
         } else if ([cmd isEqualToString:@"amsmescal-state"] && w.count==1) { amsMescalInitState();
         } else if ([cmd isEqualToString:@"amsmescal-log"] && w.count==1) {
@@ -3251,7 +4006,36 @@ static bool runLine(NSString *line) {
             else if(!oslogFor(seconds,w[1],0x180,512,true,true,selected)) {
                 __atomic_store_n(&gAmsDiagActive,0,__ATOMIC_RELEASE);report(@"amsapp stream unavailable");
             } else report(@"amsapp started target=%@",w[1]);
+        } else if ([cmd isEqualToString:@"catalog-activity-control"] && w.count == 1) {
+            if (!__sync_bool_compare_and_swap(&gAmsDiagActive, 0, 1)) {
+                report(@"amsdiag capture already active");
+            } else if (!oslogFor(15, @"x910-helper", 0x1a0, 128, true, true, getpid())) {
+                __atomic_store_n(&gAmsDiagActive, 0, __ATOMIC_RELEASE);
+                report(@"catalog-activity-control unavailable");
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC),
+                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ catalogActivityControl(); });
+                report(@"catalog-activity-control started");
+            }
         } else if ([cmd isEqualToString:@"amsdiag-fresh-apps"] && w.count == 1) { amsDiagFreshApps();
+        } else if (([cmd isEqualToString:@"storetrace-start"] || [cmd isEqualToString:@"musictrace-start"] ||
+                    [cmd isEqualToString:@"bookstrace-start"] || [cmd isEqualToString:@"podcaststrace-start"] ||
+                    [cmd isEqualToString:@"itunestrace-start"]) && w.count == 2) {
+            NSString *trace = [cmd substringToIndex:cmd.length - @"-start".length];
+            NSDictionary<NSString *, NSString *> *scopes = @{
+                @"musictrace": @"Music,musicd,itunescloudd,mediaplaybackd,amsaccountsd,itunesstored,fairplayd.A2",
+                @"storetrace": @"AppStore,jetpackassetd,storekitd,appstored,amsaccountsd,accountsd,itunesstored,fairplayd.A2",
+                @"bookstrace": @"Books,iBooks,bookassetd,amsaccountsd,itunesstored,fairplayd.A2",
+                @"podcaststrace": @"Podcasts,podcastsd,amsaccountsd,itunesstored,fairplayd.A2",
+                @"itunestrace": @"MobileStore,Store,storekitd,appstored,amsaccountsd,itunesstored,fairplayd.A2"
+            };
+            unsigned seconds = (unsigned)[w[1] intValue];
+            if (seconds < 10 || seconds > 120) { report(@"%@ invalid duration", trace); }
+            else if (!__sync_bool_compare_and_swap(&gAmsDiagActive, 0, 1)) { report(@"amsdiag capture already active"); }
+            else if (!oslogFor(seconds, scopes[trace], 0x1a0, 512, true, true, -1)) {
+                __atomic_store_n(&gAmsDiagActive, 0, __ATOMIC_RELEASE);
+                report(@"%@ stream unavailable", trace);
+            } else report(@"%@ started", trace);
         } else if ([cmd isEqualToString:@"amsdiag"] && w.count == 2) {
             unsigned seconds = (unsigned)[w[1] intValue];
             if (seconds < 10 || seconds > 120) { report(@"amsdiag invalid duration"); }
@@ -3307,6 +4091,8 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"top"]) { topReport(w.count > 1 ? [w[1] intValue] : 5, w.count > 2 ? [w[2] intValue] : 20);
         } else if ([cmd isEqualToString:@"waitready"]) { waitReady(w.count > 1 ? (unsigned)[w[1] intValue] : 300);
         } else if ([cmd isEqualToString:@"reboot"]) { rebootNow();
+        } else if ([cmd isEqualToString:@"grabpng"]) { grabPngNow();
+        } else if ([cmd isEqualToString:@"auth-probe"]) { spawnReport(@"authprobe", @[@"--auth-probe"]);
         } else if ([cmd isEqualToString:@"dispinfo"]) { dispInfo();
         } else if ([cmd isEqualToString:@"dlrate"]) { spawnReport(@"dlrate", @[@"--dlrate", w.count > 1 ? w[1] : @"120", w.count > 2 ? w[2] : @"3"]);
         } else if ([cmd isEqualToString:@"a11y"]) { a11ySet(w.count > 2 ? w[1] : nil, w.count > 2 ? [w[2] intValue] : -1);
@@ -3386,6 +4172,9 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"swipe"] && w.count > 5) {
             if (!gHid) gHid = loadHid();
             if (gHid) swipe([w[1] floatValue], [w[2] floatValue], [w[3] floatValue], [w[4] floatValue], (unsigned)[w[5] intValue]);
+        } else if ([cmd isEqualToString:@"pinch"] && w.count == 6) {
+            if (!gHid) gHid = loadHid();
+            if (gHid) pinch([w[1] floatValue], [w[2] floatValue], [w[3] floatValue], [w[4] floatValue], [w[5] intValue]);
         } else if ([cmd isEqualToString:@"citest"] && w.count > 2) { ciTest(w[1], w[2]);
         } else if ([cmd isEqualToString:@"icontest"] && w.count > 1) { iconTest(w[1]);
         } else if ([cmd isEqualToString:@"envof"] && w.count > 1) { envOf(w[1]);
@@ -3416,6 +4205,7 @@ static bool runLine(NSString *line) {
         } else if ([cmd isEqualToString:@"kctest"] && w.count > 1) { kcTest(w[1]);
         } else if ([cmd isEqualToString:@"mg"] && w.count > 1) { mgProbe([w subarrayWithRange:NSMakeRange(1, w.count - 1)]);
         } else if ([cmd isEqualToString:@"public-net"] && w.count == 1) { publicNetworkProbe();
+        } else if ([cmd isEqualToString:@"public-proxy"] && w.count == 1) { publicProxyProbe();
         } else if ([cmd isEqualToString:@"public-net-renew"] && w.count == 1) { publicNetworkRenew();
         } else if ([cmd isEqualToString:@"https"] && w.count > 1) { httpsProbe(w[1]);
         } else if ([cmd isEqualToString:@"urlapps"] && w.count > 1) {
@@ -3434,6 +4224,8 @@ static bool runLine(NSString *line) {
             report(@"autorotturn %d (saved)", gAutorotTurn);
         } else if ([cmd isEqualToString:@"runbg"] && w.count > 2) { runBg(w);
         } else if ([cmd isEqualToString:@"filetail"] && w.count > 1) { fileTail(w[1], w.count > 2 ? (unsigned)[w[2] intValue] : 0);
+        } else if ([cmd isEqualToString:@"acct-status"]) { acctStatusReport();
+        } else if ([cmd isEqualToString:@"autorot-status"]) { autorotStatusReport();
         } else report(@"unknown: %@", line);
     return true;
 }
@@ -3455,6 +4247,360 @@ static NSString *ipList(void) {
 }
 static void sendAll(int fd, const void *p, size_t n) { const char *c = p; while (n) { ssize_t w = write(fd, c, n); if (w <= 0) return; c += w; n -= (size_t)w; } }
 static void sendText(int fd, NSString *t) { NSData *d = [t dataUsingEncoding:NSUTF8StringEncoding]; sendAll(fd, d.bytes, d.length); }
+static void acctStatusReport(void) {
+    @autoreleasepool {
+        dlopen("/System/Library/Frameworks/Accounts.framework/Accounts", RTLD_NOW);
+        dlopen("/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices", RTLD_NOW);
+        Class acCls = NSClassFromString(@"ACAccountStore");
+        if (!acCls) { report(@"acct-status: ACAccountStore missing"); return; }
+        id store = [[acCls alloc] init];
+        NSMutableArray *parts = [NSMutableArray array];
+        for (NSString *tid in @[@"com.apple.account.AppleAccount", @"com.apple.account.iTunesStore", @"com.apple.account.idms"]) {
+            id at = ((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("accountTypeWithAccountTypeIdentifier:"), tid);
+            NSArray *accts = at ? ((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("accountsWithAccountType:"), at) : nil;
+            unsigned activeCnt = 0;
+            unsigned nonLocalCnt = 0;
+            NSString *sf = @"-";
+            for (id a in accts ?: @[]) {
+                BOOL isLocal = [a respondsToSelector:sel_registerName("ams_isLocalAccount")]
+                    ? ((BOOL (*)(id, SEL))objc_msgSend)(a, sel_registerName("ams_isLocalAccount")) : NO;
+                if (!isLocal) nonLocalCnt++;
+                BOOL act = [a respondsToSelector:sel_registerName("isActive")]
+                    ? ((BOOL (*)(id, SEL))objc_msgSend)(a, sel_registerName("isActive")) : NO;
+                if (act && !isLocal) activeCnt++;
+                if (!isLocal && [sf isEqualToString:@"-"] && [a respondsToSelector:sel_registerName("ams_storefront")]) {
+                    id s = ((id (*)(id, SEL))objc_msgSend)(a, sel_registerName("ams_storefront"));
+                    if ([s isKindOfClass:NSString.class] && [(NSString *)s length] > 0) sf = s;
+                }
+            }
+            NSString *shortTid = [[tid componentsSeparatedByString:@"."] lastObject] ?: tid;
+            [parts addObject:[NSString stringWithFormat:@"%@:total=%lu,nonlocal=%u,active=%u,sf=%@",
+                              shortTid, (unsigned long)accts.count, nonLocalCnt, activeCnt, sf]];
+        }
+        // Also check active iTunes account via AMS helper if available
+        BOOL amsActivePresent = NO;
+        NSString *amsSf = @"-";
+        if ([store respondsToSelector:sel_registerName("ams_activeiTunesAccount")]) {
+            id a = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("ams_activeiTunesAccount"));
+            if (a) {
+                amsActivePresent = YES;
+                if ([a respondsToSelector:sel_registerName("ams_storefront")]) {
+                    id s = ((id (*)(id, SEL))objc_msgSend)(a, sel_registerName("ams_storefront"));
+                    if ([s isKindOfClass:NSString.class] && [(NSString *)s length] > 0) amsSf = s;
+                }
+            }
+        }
+        report(@"acct-status %@ | ams_active=%d ams_sf=%@", [parts componentsJoinedByString:@" ; "], amsActivePresent, amsSf);
+    }
+}
+
+static void autorotStatusReport(void) {
+    @autoreleasepool {
+        void *h = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+        int (*getOrientation)(void) = h ? (int (*)(void))dlsym(h, "BKHIDServicesGetCurrentDeviceOrientation") : NULL;
+        int curOrient = getOrientation ? getOrientation() : -1;
+        int mib[8]; size_t n = 8;
+        BOOL hasSsc = (sysctlnametomib("kern.x910_ssc", mib, &n) == 0);
+        report(@"autorot-status gAutorot=%d orient=%d ssc=%d flip=%d turn=%d hidSent=%u hidAsked=%u",
+               (int)gAutorot, curOrient, hasSsc ? 1 : 0, (int)gAutorotFlip, (int)gAutorotTurn, gHidSent, gHidAsked);
+        alive(@"hexagonrpcd");
+        alive(@"locationd");
+        fileTail(@"/private/var/mobile/Library/Logs/x910-helper.out", 1800);
+        fileTail(@"/private/var/mobile/Library/Logs/x910-rpcd.log", 800);
+    }
+}
+
+static NSString *matchProcsSubstr(NSArray<NSString *> *needles) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL}; size_t len = 0;
+    if (sysctl(mib, 3, NULL, &len, NULL, 0)) return @"none";
+    len += 32 * sizeof(struct kinfo_proc);
+    struct kinfo_proc *procs = malloc(len);
+    if (!procs || sysctl(mib, 3, procs, &len, NULL, 0)) { free(procs); return @"none"; }
+    NSMutableArray *hits = [NSMutableArray array];
+    for (size_t i = 0; i < len / sizeof(struct kinfo_proc); ++i) {
+        NSString *comm = [NSString stringWithUTF8String:procs[i].kp_proc.p_comm];
+        for (NSString *n in needles) {
+            if ([comm rangeOfString:n options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                [hits addObject:[NSString stringWithFormat:@"%@:%d", comm, procs[i].kp_proc.p_pid]];
+                break;
+            }
+        }
+    }
+    free(procs);
+    return hits.count ? [hits componentsJoinedByString:@","] : @"none";
+}
+
+static void akSigninEphemeral(int c, FILE *in, NSInteger serviceType) {
+    char *uBuf = NULL, *pBuf = NULL; size_t uCap = 0, pCap = 0;
+    ssize_t uGot = getline(&uBuf, &uCap, in);
+    ssize_t pGot = getline(&pBuf, &pCap, in);
+    if (uGot <= 0 || pGot <= 0) {
+        if (uBuf) { memset(uBuf, 0, uCap); free(uBuf); }
+        if (pBuf) { memset(pBuf, 0, pCap); free(pBuf); }
+        sendText(c, @"AK_SIGNIN_RESULT status=bad_input\nEND\n");
+        return;
+    }
+    NSString *email = [[[NSString alloc] initWithBytes:uBuf length:(NSUInteger)uGot encoding:NSUTF8StringEncoding]
+                       stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSString *pwd = [[[NSString alloc] initWithBytes:pBuf length:(NSUInteger)pGot encoding:NSUTF8StringEncoding]
+                     stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    memset(uBuf, 0, uCap); free(uBuf);
+    memset(pBuf, 0, pCap); free(pBuf);
+
+    dlopen("/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit", RTLD_NOW);
+    Class ctxCls = NSClassFromString(@"AKAppleIDAuthenticationContext");
+    Class ctrlCls = NSClassFromString(@"AKAppleIDAuthenticationController");
+    if (!ctxCls || !ctrlCls) {
+        sendText(c, @"AK_SIGNIN_RESULT status=class_missing\nEND\n");
+        return;
+    }
+    id ctx = [[ctxCls alloc] init];
+    id ctrl = [[ctrlCls alloc] init];
+    if ([ctx respondsToSelector:sel_registerName("setUsername:")])
+        ((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setUsername:"), email);
+    if ([ctx respondsToSelector:sel_registerName("_setPassword:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("_setPassword:"), pwd);
+    } else {
+        @try { [ctx setValue:pwd forKey:@"_password"]; } @catch (NSException *e) {}
+    }
+    if ([ctx respondsToSelector:sel_registerName("setIsUsernameEditable:")])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setIsUsernameEditable:"), NO);
+    if (serviceType > 0 && [ctx respondsToSelector:sel_registerName("setServiceType:")])
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(ctx, sel_registerName("setServiceType:"), serviceType);
+    if ([ctx respondsToSelector:sel_registerName("setAuthenticationType:")])
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(ctx, sel_registerName("setAuthenticationType:"), 2);
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSString *resultLine = nil;
+    void (^done)(NSDictionary *, NSError *) = ^(NSDictionary *res, NSError *err) {
+        if (err) {
+            NSError *u = [err.userInfo[NSUnderlyingErrorKey] isKindOfClass:NSError.class] ? err.userInfo[NSUnderlyingErrorKey] : nil;
+            resultLine = [NSString stringWithFormat:@"AK_SIGNIN_RESULT status=error domain=%@ code=%ld underlying=%@:%ld\n",
+                          err.domain ?: @"nil", (long)err.code, u.domain ?: @"none", (long)(u ? u.code : 0)];
+        } else {
+            resultLine = [NSString stringWithFormat:@"AK_SIGNIN_RESULT status=authenticated count=%lu\n", (unsigned long)res.count];
+        }
+        dispatch_semaphore_signal(sem);
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        ((void (*)(id, SEL, id, id))objc_msgSend)(ctrl, sel_registerName("authenticateWithContext:completion:"), ctx, done);
+    });
+    long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 22LL * NSEC_PER_SEC));
+    if (waited == 0 && resultLine) {
+        sendText(c, [resultLine stringByAppendingString:@"END\n"]);
+    } else {
+        NSString *alerts = matchProcsSubstr(@[@"AKSecondFactor", @"AKAppSSO", @"AuthKit", @"UserNotification"]);
+        sendText(c, [NSString stringWithFormat:@"AK_SIGNIN_RESULT status=pending_2fa_or_ui alerts=%@\nEND\n", alerts]);
+    }
+}
+
+static void hidSendKey(IOHIDEventRef (*createKey)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t),
+                       uint32_t usage, uint32_t modUsage) {
+    if (modUsage) {
+        IOHIDEventRef md = createKey(kCFAllocatorDefault, mach_absolute_time(), 0x07, modUsage, true, 0);
+        if (md) { if (pSetSenderID) pSetSenderID(md, 0x8000000817319376ULL); pDispatchEvent(gClient, md); CFRelease(md); }
+        usleep(20000);
+    }
+    for (int down = 1; down >= 0; --down) {
+        IOHIDEventRef e = createKey(kCFAllocatorDefault, mach_absolute_time(), 0x07, usage, (Boolean)down, 0);
+        if (e) { if (pSetSenderID) pSetSenderID(e, 0x8000000817319376ULL); pDispatchEvent(gClient, e); CFRelease(e); }
+        usleep(25000);
+    }
+    if (modUsage) {
+        IOHIDEventRef mu = createKey(kCFAllocatorDefault, mach_absolute_time(), 0x07, modUsage, false, 0);
+        if (mu) { if (pSetSenderID) pSetSenderID(mu, 0x8000000817319376ULL); pDispatchEvent(gClient, mu); CFRelease(mu); }
+        usleep(20000);
+    }
+}
+
+static void hidTypeEphemeral(int c, FILE *in, BOOL spanishLayout) {
+    char *tBuf = NULL; size_t tCap = 0;
+    ssize_t got = getline(&tBuf, &tCap, in);
+    if (got <= 0) {
+        if (tBuf) { memset(tBuf, 0, tCap); free(tBuf); }
+        sendText(c, @"HIDTYPE_RESULT ok=0\nEND\n");
+        return;
+    }
+    while (got > 0 && (tBuf[got - 1] == '\n' || tBuf[got - 1] == '\r')) tBuf[--got] = '\0';
+    if (!loadHid() || !ensureClient()) {
+        memset(tBuf, 0, tCap); free(tBuf);
+        sendText(c, @"HIDTYPE_RESULT ok=0 err=no_hid\nEND\n");
+        return;
+    }
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    IOHIDEventRef (*createKey)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t) =
+        h ? (IOHIDEventRef (*)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t))dlsym(h, "IOHIDEventCreateKeyboardEvent") : NULL;
+    if (!createKey) {
+        memset(tBuf, 0, tCap); free(tBuf);
+        sendText(c, @"HIDTYPE_RESULT ok=0 err=no_sym\nEND\n");
+        return;
+    }
+    unsigned sent = 0;
+    for (ssize_t i = 0; i < got; ++i) {
+        unsigned char ch = (unsigned char)tBuf[i];
+        uint32_t usage = 0, mod = 0;
+        if (ch >= 'a' && ch <= 'z') { usage = 0x04 + (ch - 'a'); }
+        else if (ch >= 'A' && ch <= 'Z') { usage = 0x04 + (ch - 'A'); mod = 0xE1; }
+        else if (ch >= '1' && ch <= '9') { usage = 0x1E + (ch - '1'); }
+        else if (ch == '0') { usage = 0x27; }
+        else if (ch == '.') { usage = 0x37; }
+        else if (ch == '-') { usage = spanishLayout ? 0x38 : 0x2D; }
+        else if (ch == '_') { usage = spanishLayout ? 0x38 : 0x2D; mod = 0xE1; }
+        else if (ch == '@') { usage = 0x1F; mod = spanishLayout ? 0xE6 : 0xE1; }
+        else if (ch == '\t') { usage = 0x2B; }
+        else if (ch == '\\' && i + 1 < got && tBuf[i + 1] == 'n') { usage = 0x28; ++i; }
+        if (usage) { hidSendKey(createKey, usage, mod); ++sent; }
+    }
+    memset(tBuf, 0, tCap); free(tBuf);
+    sendText(c, [NSString stringWithFormat:@"HIDTYPE_RESULT ok=1 sent=%u\nEND\n", sent]);
+}
+
+#include <os/lock.h>
+
+typedef struct {
+    char proc[32];
+    char action[32];
+    uint64_t itemID;
+    NSInteger svc;
+    char *uBuf;
+    size_t uCap;
+    char *pBuf;
+    size_t pCap;
+    bool pending;
+} X910InAppQueue;
+
+static os_unfair_lock gInAppLock = OS_UNFAIR_LOCK_INIT;
+static X910InAppQueue gInAppQ = {};
+
+static void inAppQueueClearLocked(void) {
+    if (gInAppQ.uBuf) { memset(gInAppQ.uBuf, 0, gInAppQ.uCap); free(gInAppQ.uBuf); gInAppQ.uBuf = NULL; gInAppQ.uCap = 0; }
+    if (gInAppQ.pBuf) { memset(gInAppQ.pBuf, 0, gInAppQ.pCap); free(gInAppQ.pBuf); gInAppQ.pBuf = NULL; gInAppQ.pCap = 0; }
+    memset(gInAppQ.proc, 0, sizeof(gInAppQ.proc));
+    memset(gInAppQ.action, 0, sizeof(gInAppQ.action));
+    gInAppQ.itemID = 0;
+    gInAppQ.svc = 0;
+    gInAppQ.pending = false;
+}
+
+static void inAppActionQueue(int c, NSString *procName, NSString *actionName, uint64_t itemID) {
+    if (!procName.length || !actionName.length) {
+        sendText(c, @"INAPP_ACTION ok=0\nEND\n");
+        return;
+    }
+    os_unfair_lock_lock(&gInAppLock);
+    inAppQueueClearLocked();
+    strlcpy(gInAppQ.proc, procName.UTF8String, sizeof(gInAppQ.proc));
+    strlcpy(gInAppQ.action, actionName.UTF8String, sizeof(gInAppQ.action));
+    gInAppQ.itemID = itemID;
+    gInAppQ.pending = true;
+    os_unfair_lock_unlock(&gInAppLock);
+    sendText(c, [NSString stringWithFormat:@"INAPP_ACTION ok=1 proc=%@ action=%@ item=%llu\nEND\n", procName, actionName, (unsigned long long)itemID]);
+}
+
+static void inAppSigninQueue(int c, FILE *in, NSString *procName, NSInteger svc) {
+    char *uBuf = NULL, *pBuf = NULL; size_t uCap = 0, pCap = 0;
+    ssize_t uGot = getline(&uBuf, &uCap, in);
+    ssize_t pGot = getline(&pBuf, &pCap, in);
+    if (uGot <= 0 || pGot <= 0 || !procName.length) {
+        if (uBuf) { memset(uBuf, 0, uCap); free(uBuf); }
+        if (pBuf) { memset(pBuf, 0, pCap); free(pBuf); }
+        sendText(c, @"INAPP_QUEUED ok=0\nEND\n");
+        return;
+    }
+    while (uGot > 0 && (uBuf[uGot - 1] == '\n' || uBuf[uGot - 1] == '\r')) uBuf[--uGot] = '\0';
+    while (pGot > 0 && (pBuf[pGot - 1] == '\n' || pBuf[pGot - 1] == '\r')) pBuf[--pGot] = '\0';
+    os_unfair_lock_lock(&gInAppLock);
+    inAppQueueClearLocked();
+    strlcpy(gInAppQ.proc, procName.UTF8String, sizeof(gInAppQ.proc));
+    gInAppQ.svc = svc;
+    gInAppQ.uBuf = uBuf; gInAppQ.uCap = uCap;
+    gInAppQ.pBuf = pBuf; gInAppQ.pCap = pCap;
+    gInAppQ.pending = true;
+    os_unfair_lock_unlock(&gInAppLock);
+    sendText(c, @"INAPP_QUEUED ok=1\nEND\n");
+}
+
+static void fetchAnisettedDiag(int c, BOOL clearAfter) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { sendText(c, @"{\"ok\":false,\"error\":\"socket\"}\nEND\n"); return; }
+    struct timeval tv = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in a = {};
+    a.sin_len = sizeof(a); a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(6969);
+    if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        close(fd);
+        sendText(c, @"{\"ok\":false,\"error\":\"connect\"}\nEND\n");
+        return;
+    }
+    const char *req = clearAfter
+        ? "GET /diag?clear=1 HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n"
+        : "GET /diag HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n";
+    (void)send(fd, req, strlen(req), 0);
+    NSMutableData *resp = [NSMutableData data];
+    char buf[2048]; ssize_t n;
+    while ((n = recv(fd, buf, sizeof(buf), 0)) > 0 && resp.length < 131072) {
+        [resp appendBytes:buf length:(NSUInteger)n];
+    }
+    close(fd);
+    NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
+    NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
+    NSData *body = (r.location != NSNotFound)
+        ? [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))]
+        : nil;
+    NSString *bodyStr = body.length ? [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] : nil;
+    sendText(c, [(bodyStr ?: @"{\"ok\":false,\"error\":\"empty\"}") stringByAppendingString:@"\nEND\n"]);
+}
+
+static void handleInAppPollClient(int fd) {
+    struct timeval tv = {3, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    char req[512] = {};
+    ssize_t n = recv(fd, req, sizeof(req) - 1, 0);
+    if (n <= 0) { close(fd); return; }
+    char wantProc[32] = {};
+    const char *p = strstr(req, "proc=");
+    if (p) {
+        p += 5;
+        size_t i = 0;
+        while (i < sizeof(wantProc) - 1 && p[i] && p[i] != ' ' && p[i] != '&' && p[i] != '\r' && p[i] != '\n') {
+            wantProc[i] = p[i];
+            ++i;
+        }
+        wantProc[i] = '\0';
+    }
+    NSData *json = nil;
+    os_unfair_lock_lock(&gInAppLock);
+    if (gInAppQ.pending && wantProc[0] && strcmp(gInAppQ.proc, wantProc) == 0 && gInAppQ.action[0] != '\0') {
+        NSString *actStr = [NSString stringWithUTF8String:gInAppQ.action] ?: @"";
+        uint64_t itemID = gInAppQ.itemID;
+        inAppQueueClearLocked();
+        os_unfair_lock_unlock(&gInAppLock);
+        json = [NSJSONSerialization dataWithJSONObject:@{@"pending": @YES, @"action": actStr, @"item_id": @(itemID)} options:0 error:nil];
+    } else if (gInAppQ.pending && wantProc[0] && strcmp(gInAppQ.proc, wantProc) == 0 && gInAppQ.uBuf && gInAppQ.pBuf) {
+        NSString *uStr = [NSString stringWithUTF8String:gInAppQ.uBuf] ?: @"";
+        NSString *pStr = [NSString stringWithUTF8String:gInAppQ.pBuf] ?: @"";
+        NSInteger svc = gInAppQ.svc;
+        inAppQueueClearLocked();
+        os_unfair_lock_unlock(&gInAppLock);
+        json = [NSJSONSerialization dataWithJSONObject:@{@"pending": @YES, @"service_type": @(svc), @"u": uStr, @"p": pStr} options:0 error:nil];
+    } else {
+        os_unfair_lock_unlock(&gInAppLock);
+        json = [@"{\"pending\":false}" dataUsingEncoding:NSUTF8StringEncoding];
+    }
+    if (!json) json = [@"{\"pending\":false}" dataUsingEncoding:NSUTF8StringEncoding];
+    char hdr[192];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                      (unsigned long)json.length);
+    (void)send(fd, hdr, (size_t)hl, 0);
+    if (json.length) (void)send(fd, json.bytes, json.length, 0);
+    close(fd);
+}
+
 static void remoteClient(int c, NSString *token) {
     FILE *in = fdopen(dup(c), "r");
     if (!in) return;
@@ -3471,7 +4617,29 @@ static void remoteClient(int c, NSString *token) {
         if (!line.length) continue;
         if ([line isEqualToString:@"quit"]) break;
         @autoreleasepool {
-            if ([line hasPrefix:@"cat "]) {
+            if ([line hasPrefix:@"ak-signin-ephemeral"]) {
+                NSArray<NSString *> *parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                NSInteger svc = (parts.count > 1) ? [parts[1] integerValue] : 2;
+                akSigninEphemeral(c, in, svc);
+            } else if ([line hasPrefix:@"inapp-signin-ephemeral"]) {
+                NSArray<NSString *> *parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                NSString *proc = (parts.count > 1) ? parts[1] : @"AppStore";
+                NSInteger svc = (parts.count > 2) ? [parts[2] integerValue] : 2;
+                inAppSigninQueue(c, in, proc, svc);
+            } else if ([line hasPrefix:@"inapp-action "]) {
+                NSArray<NSString *> *parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                NSString *proc = (parts.count > 1) ? parts[1] : @"AppStore";
+                NSString *act = (parts.count > 2) ? parts[2] : @"";
+                uint64_t itemID = (parts.count > 3) ? strtoull(parts[3].UTF8String, NULL, 10) : 0ULL;
+                inAppActionQueue(c, proc, act, itemID);
+            } else if ([line isEqualToString:@"anidiag"]) {
+                fetchAnisettedDiag(c, NO);
+            } else if ([line isEqualToString:@"anidiag-clear"]) {
+                fetchAnisettedDiag(c, YES);
+            } else if ([line hasPrefix:@"hidtype-ephemeral"]) {
+                BOOL isEs = ([line rangeOfString:@"es"].location != NSNotFound);
+                hidTypeEphemeral(c, in, isEs);
+            } else if ([line hasPrefix:@"cat "]) {
                 NSData *d = [NSData dataWithContentsOfFile:[line substringFromIndex:4] options:NSDataReadingMappedAlways error:nil];
                 if (d && d.length <= 256u * 1024 * 1024) { sendText(c, [NSString stringWithFormat:@"OK %lu\n", (unsigned long)d.length]); sendAll(c, d.bytes, d.length); }
                 else sendText(c, @"ERR cannot read\n");
@@ -3517,23 +4685,43 @@ static bool startRemote(void) {
                 [[lines[1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] isEqualToString:@"reboot"];
             (void)write(c, ok ? "REBOOTING\n" : "DENIED\n", ok ? 10 : 7);
             close(c);
-            if (ok) { sync(); reboot(0); }
+            if (ok) { sync(); usleep(300000); if (reboot(0x404) != 0) reboot(0); }
         }
     });
     dispatch_async(dispatch_queue_create("x910.remote", DISPATCH_QUEUE_SERIAL), ^{
         int s = socket(AF_INET, SOCK_STREAM, 0); int one = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         struct sockaddr_in a = {0}; a.sin_len = sizeof a; a.sin_family = AF_INET; a.sin_port = htons(7910); a.sin_addr.s_addr = htonl(INADDR_ANY);
-        if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4)) { report(@"remote: socket/bind/listen errno %d", errno); if (s >= 0) close(s); return; }
+        if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { report(@"remote: socket/bind/listen errno %d", errno); if (s >= 0) close(s); return; }
         report(@"remote: listening on 7910 (%@)", ipList());
         for (;;) {
             int c = accept(s, NULL, NULL);
             if (c < 0) { if (errno != EINTR) sleep(1); continue; }
-            int on = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+            int on = 1;
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+            setsockopt(c, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+            struct timeval tv = {15, 0};
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
             remoteClient(c, token);
             close(c);
         }
     });
+    if (bootArgHas("x910-loader-misc=1")) {
+        dispatch_async(dispatch_queue_create("x910.inappq", DISPATCH_QUEUE_SERIAL), ^{
+            int s = socket(AF_INET, SOCK_STREAM, 0); int one = 1;
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            struct sockaddr_in a = {0}; a.sin_len = sizeof a; a.sin_family = AF_INET;
+            a.sin_port = htons(7912); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 8)) { if (s >= 0) close(s); return; }
+            for (;;) {
+                int c = accept(s, NULL, NULL);
+                if (c < 0) { if (errno != EINTR) sleep(1); continue; }
+                int on = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+                @autoreleasepool { handleInAppPollClient(c); }
+            }
+        });
+    }
     return true;
 }
 
@@ -3640,6 +4828,40 @@ static void lsKeepBoot(void) {
 }
 
 int main(int argc, char **argv) {
+    const bool legacyStorefront = argc == 3 && !strcmp(argv[2], "legacy");
+    const bool storeProduct = argc == 3 && !strcmp(argv[2], "product");
+    const bool initializeAMS = argc == 3 && !strcmp(argv[2], "initializer");
+    const bool storefrontChild = argc == 2 || legacyStorefront || storeProduct || initializeAMS;
+    if (storefrontChild && !strcmp(argv[1], "--storefront-mobile")) {
+        alarm(5);
+        if (getuid() != 0 || geteuid() != 0 || setgroups(0, NULL) != 0 || setgid(501) != 0 || setuid(501) != 0 ||
+            setenv("HOME", "/private/var/mobile", 1) != 0 || unsetenv("CFFIXED_USER_HOME") != 0) return 12;
+        char *arguments[] = { argv[0], "--storefront-user", initializeAMS ? "initializer" : storeProduct ? "product" : legacyStorefront ? "legacy" : NULL, NULL };
+        execv(argv[0], arguments);
+        return 12;
+    }
+    if (storefrontChild && (!strcmp(argv[1], "--storefront-user") || !strcmp(argv[1], "--storefront-root"))) {
+        uid_t expected = !strcmp(argv[1], "--storefront-user") ? 501 : 0;
+        if (getuid() != expected || geteuid() != expected) return 12;
+        alarm(storeProduct ? 16 : 10);
+        @autoreleasepool {
+            NSInteger storeKitCode = NSNotFound;
+            NSString *status = initializeAMS ? amsInitializerChild() : storeProduct ? storeProductStatus(&storeKitCode) : legacyStorefront ? legacyStorefrontStatus() : storefrontStatus();
+            if (storeProduct && storeKitCode >= 0 && storeKitCode < storeProductErrorCount)
+                return (int)(storeProductErrorBase + storeKitCode);
+            NSArray<NSString *> *states = initializeAMS ? amsInitializerStates() : storeProduct ? storeProductStates() : storefrontStates();
+            NSUInteger result = [states indexOfObject:status];
+            return result == NSNotFound ? 12 : (int)result;
+        }
+    }
+    if (argc > 1 && !strcmp(argv[1], "--auth-probe")) {
+        @autoreleasepool {
+            alarm(25);
+            gReport = [NSFileHandle fileHandleWithStandardOutput];
+            authProbeNow();
+        }
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--oslog-once")) {
         @autoreleasepool {
             gReport = [NSFileHandle fileHandleWithStandardOutput];

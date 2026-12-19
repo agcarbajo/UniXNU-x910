@@ -1,0 +1,189 @@
+X910 Apple Services compat dylib injection (x910-no-apple-compat=1 kill-switch)
+and scoped AMFI platform-check call-90 hook for injected platform binaries.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2046,7 +2046,88 @@
+ 		imgp->ip_flags |= IMGPF_NOJOP;
+ 	}
+ #endif
++
+ 
++	/* X910 Apple Services compat dylib injection (kill-switch: x910-no-apple-compat=1) */
++	{
++		static int x910_compat_off = -1;
++		int off = __atomic_load_n(&x910_compat_off, __ATOMIC_RELAXED);
++		if (off < 0) {
++			uint32_t v = 0;
++			off = (PE_parse_boot_argn("x910-no-apple-compat", &v, sizeof(v)) && v != 0) ? 1 : 0;
++			__atomic_store_n(&x910_compat_off, off, __ATOMIC_RELAXED);
++		}
++		imgp->ip_flags2 &= ~0x40000000U;
++		if (!off && imgp->ip_vp != NULL &&
++		    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))) {
++			char *fpath = zalloc(ZV_NAMEI);
++			int flen = MAXPATHLEN;
++			if (fpath != NULL) {
++				if (vn_getpath(imgp->ip_vp, fpath, &flen) == 0) {
++					static const char *const x910_exact[] = {
++						"/usr/libexec/mobileactivationd",
++						"/usr/libexec/appleaccountd",
++						"/usr/libexec/mediaplaybackd",
++						"/System/Library/PrivateFrameworks/MediaPlaybackCore.framework/Support/mediaplaybackd",
++						"/System/Library/PrivateFrameworks/AuthKit.framework/akd",
++						"/System/Library/Frameworks/Accounts.framework/accountsd",
++						"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
++						"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
++						"/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd",
++						"/System/Library/Frameworks/MusicKit.framework/Support/musicd",
++						"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
++						"/System/Library/PrivateFrameworks/AppleMediaServicesUI.framework/amsengagementd",
++						"/System/Library/Frameworks/StoreKit.framework/Support/storekitd",
++						"/System/Library/PrivateFrameworks/JetPack.framework/Support/jetpackassetd",
++						"/System/Library/PrivateFrameworks/CoreCDP.framework/cdpd",
++						"/System/Library/PrivateFrameworks/iCloudNotification.framework/ind",
++						"/System/Library/PrivateFrameworks/FamilyCircle.framework/familycircled",
++						"/System/Library/CoreServices/MusicKitUI.app/MusicKitUI",
++						"/Applications/StoreKitUISceneService.app/StoreKitUISceneService",
++						"/Applications/Preferences.app/Preferences",
++						"/System/Applications/Preferences.app/Preferences",
++						"/Applications/AppStore.app/AppStore",
++						"/Applications/Music.app/Music",
++					};
++					bool hit = false;
++					for (size_t i = 0; i < sizeof(x910_exact) / sizeof(x910_exact[0]); ++i) {
++						if (strcmp(fpath, x910_exact[i]) == 0) { hit = true; break; }
++					}
++					if (!hit) {
++						static const char *const x910_suffixes[] = {
++							"/AppStore.app/AppStore",
++							"/Music.app/Music",
++							"/Preferences.app/Preferences",
++							"/StoreKitUISceneService.app/StoreKitUISceneService",
++							"/MusicKitUI.app/MusicKitUI",
++							"/AKAppSSOExtension.appex/AKAppSSOExtension",
++							"/AKSecondFactorEntryAlert.appex/AKSecondFactorEntryAlert",
++							"/AKSecondFactorAlert.appex/AKSecondFactorAlert",
++							"/AMSEngagementViewExtension.appex/AMSEngagementViewExtension",
++							"/AMSProductPageExtension.appex/AMSProductPageExtension",
++							"/itunescloudd",
++							"/musicd",
++							"/mediaplaybackd",
++							"/storekitd",
++							"/jetpackassetd",
++						};
++						size_t nlen = strlen(fpath);
++						for (size_t i = 0; i < sizeof(x910_suffixes) / sizeof(x910_suffixes[0]); ++i) {
++							size_t slen = strlen(x910_suffixes[i]);
++							if (nlen >= slen && strcmp(fpath + nlen - slen, x910_suffixes[i]) == 0) {
++								hit = true;
++								break;
++							}
++						}
++					}
++					if (hit) {
++						imgp->ip_flags2 |= 0x40000000U;
++					}
++				}
++				zfree(ZV_NAMEI, fpath);
++			}
++		}
++	}
+ 	/* Copy in arguments/environment from the old process */
+ 	error = exec_extract_strings(imgp);
+ 	if (error) {
+@@ -6943,6 +7024,50 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++
++	if ((imgp->ip_flags2 & 0x40000000U) != 0) {
++		static const char library[] = "/System/Library/Extensions/libx910-apple-compat.dylib";
++		static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
++		const size_t capacity = (size_t)(imgp->ip_strendp - imgp->ip_endargv) + sizeof(prefix) + sizeof(library) + 2;
++		char *value = kalloc_data(capacity, Z_WAITOK);
++		if (value == NULL) {
++			error = ENOMEM;
++			goto bad;
++		}
++		memcpy(value, prefix, sizeof(prefix));
++		char *entry = imgp->ip_endargv;
++		while (entry < imgp->ip_strendp) {
++			const size_t size = strlen(entry) + 1;
++			if (strncmp(entry, prefix, sizeof(prefix) - 1) != 0) {
++				entry += size;
++				continue;
++			}
++			if (value[sizeof(prefix) - 1] && entry[sizeof(prefix) - 1]) {
++				strlcat(value, ":", capacity);
++			}
++			strlcat(value, entry + sizeof(prefix) - 1, capacity);
++			memmove(entry, entry + size, (size_t)(imgp->ip_strendp - entry) - size);
++			imgp->ip_strendp -= size;
++			imgp->ip_strspace += size;
++			imgp->ip_argspace += size + new_ptr_size;
++			imgp->ip_envc--;
++		}
++		if (value[sizeof(prefix) - 1]) {
++			strlcat(value, ":", capacity);
++		}
++		strlcat(value, library, capacity);
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(value), UIO_SYSSPACE, TRUE);
++		kfree_data(value, capacity);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+@@ -10280,6 +10405,17 @@
+ 		}
+ 	}
+ 
++
++	if (0 == error) {
++		const bool x910_compat = (((imgp->ip_flags2 & 0x40000000U) != 0) && csproc_get_platform_binary(p));
++		proc_lock(p);
++		if (x910_compat) {
++			p->p_lflag |= 0x02000000;
++		} else {
++			p->p_lflag &= ~0x02000000;
++		}
++		proc_unlock(p);
++	}
+ 	if (0 == error) {
+ 		/* The process's code signature related properties are
+ 		 * fully set up, so this is an opportune moment to log
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1614,6 +1614,23 @@
+ 	}
+ 
+ done:
++
++	if (error == 0 && p != NULL &&
++	    (__atomic_load_n(&p->p_lflag, __ATOMIC_RELAXED) & 0x02000000) != 0 &&
++	    strcmp(target, "AMFI") == 0 && uap->call == 90) {
++		struct {
++			uint64_t input;
++			user_addr_t output;
++		} req;
++		uint64_t flags = 0;
++		if (copyin(uap->arg, &req, sizeof(req)) == 0 &&
++		    copyin(req.output, &flags, sizeof(flags)) == 0) {
++			flags |= (UINT64_C(1) << 0) | (UINT64_C(1) << 1) | (UINT64_C(1) << 6);
++			if (copyout(&flags, req.output, sizeof(flags)) != 0) {
++				error = EFAULT;
++			}
++		}
++	}
+ 	return error;
+ }
+ 

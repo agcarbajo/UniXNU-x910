@@ -68,4 +68,12 @@ class ReportTests(unittest.TestCase):
   s+='iokitdiag seq=1 tick=2 pid=54321 op=9 phase=7 arg=21 kr=0x228 result=0x0 valid=0 tid=98765\n'
   r=analyze(s);self.assertEqual(r['output_shapes'][0]['reported_inband_bytes'],552)
   self.assertNotIn('54321',json.dumps(r));self.assertEqual(r['processes'],[])
+ def test_mig_category_is_reported_only_after_successful_reply_delivery(self):
+  events=[(2,0,0x202),(1,0,0x202),(2,0x10004002,0x202),(2,0,3)]
+  rows='v1 count=4 full=0 allocation_failed=0\n'+''.join(
+      f'iokitdiag seq={i} tick={i} pid=54321 op=27 phase=9 arg={direction} kr={status:#x} result={envelope:#x} valid=1 tid=98765\n'
+      for i,(direction,status,envelope) in enumerate(events))
+  replies=analyze(rows)['helper_mescal_delivery']
+  self.assertEqual([r['mig_reply'] for r in replies],['bad_id',None,None,None])
+  self.assertEqual([r['envelope'] for r in replies],['short_simple']*3+['longer_simple'])
 if __name__=='__main__':unittest.main()

@@ -71,7 +71,10 @@ def analyze(text, names=None,traps=None,errors=None):
     out['helper_mescal_delivery'] = [
         {'sequence':x['seq'], 'direction':{1:'helper_to_fairplay',2:'fairplay_to_helper'}.get(x['number'],'unknown'),
          'receive_status':hex(x['status']),
-         'envelope':{0:'unavailable',1:'header_only',2:'short_simple',3:'longer_simple',4:'complex'}.get(x['aux'],'unknown')}
+         'envelope':{0:'unavailable',1:'header_only',2:'short_simple',3:'longer_simple',4:'complex'}.get(x['aux'] & 0xFF,'unknown'),
+         'mig_reply':{1:'success',2:'bad_id',3:'bad_arguments',4:'invalid_argument',5:'failure',6:'not_supported',
+                      7:'type_error',8:'remote_error',9:'other'}.get(x['aux'] >> 8)
+                      if x['number']==2 and x['status']==0 and (x['aux'] & 0xFF)==2 else None}
         for x in rows if x['op']==27 and x['valid']]
     out['mescal_virtualization_queries'] = [
         {'sequence':x['seq'], 'role':{1:'helper',2:'fairplayd.A2',3:'mobilegestaltd'}.get(x['number'],'unknown'),

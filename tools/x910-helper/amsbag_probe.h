@@ -4,6 +4,8 @@
 #import <objc/runtime.h>
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
+#include "catalog_reference.h"
 
 static NSMutableDictionary *gAMSBagProbe;
 static int gAMSBagProbeActive;
@@ -12,6 +14,86 @@ static id gAMSBagObject;
 static id gAMSBagValueObject;
 static NSMutableDictionary *gAMSUAProbe;
 static int gAMSUAActive;
+
+static NSString *gStorefrontStatus;
+static int gStorefrontProbeActive;
+static NSString *gStoreAccountTypes;
+static int gStoreAccountTypesActive;
+
+// StoreKit's public storefront getter can run before any transaction or sign-in.
+static NSString *storefrontStatus(void) {
+    @try {
+        dlopen("/System/Library/Frameworks/StoreKit.framework/StoreKit", RTLD_LAZY);
+        Class queueClass = NSClassFromString(@"SKPaymentQueue");
+        SEL defaultQueue = NSSelectorFromString(@"defaultQueue");
+        SEL storefrontSelector = NSSelectorFromString(@"storefront");
+        SEL countryCode = NSSelectorFromString(@"countryCode");
+        if (![queueClass respondsToSelector:defaultQueue]) return @"framework_unavailable";
+        id queue = ((id (*)(id, SEL))objc_msgSend)(queueClass, defaultQueue);
+        if (![queue respondsToSelector:storefrontSelector]) return @"getter_unavailable";
+        id storefront = ((id (*)(id, SEL))objc_msgSend)(queue, storefrontSelector);
+        if (!storefront) return @"absent";
+        if ([storefront respondsToSelector:countryCode]) {
+            NSString *country = ((id (*)(id, SEL))objc_msgSend)(storefront, countryCode);
+            if ([country isEqualToString:@"ESP"]) return @"available_es";
+        }
+        return @"available";
+    } @catch (NSException *exception) {
+        return @"objc_exception";
+    }
+}
+
+static void storefrontProbeStart(void) {
+    if (!__sync_bool_compare_and_swap(&gStorefrontProbeActive, 0, 1)) {
+        report(@"storefront_probe already_active");
+        return;
+    }
+    @synchronized (NSProcessInfo.processInfo) { gStorefrontStatus = @"pending"; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *status = storefrontStatus();
+        @synchronized (NSProcessInfo.processInfo) { gStorefrontStatus = status; }
+        __atomic_store_n(&gStorefrontProbeActive, 0, __ATOMIC_RELEASE);
+    });
+    report(@"storefront_probe started");
+}
+
+static void storefrontProbeState(void) {
+    NSString *status;
+    @synchronized (NSProcessInfo.processInfo) { status = gStorefrontStatus; }
+    report(@"storefront_probe state=%@", status ?: @"not_started");
+}
+
+// Query schema entries only. Never enumerate accounts or read their properties.
+static void storeAccountTypesStart(void) {
+    if (!__sync_bool_compare_and_swap(&gStoreAccountTypesActive, 0, 1)) {
+        report(@"store_account_types already_active");
+        return;
+    }
+    @synchronized (NSProcessInfo.processInfo) { gStoreAccountTypes = @"pending"; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *status = @"framework_unavailable";
+        @try {
+            dlopen("/System/Library/Frameworks/Accounts.framework/Accounts", RTLD_LAZY);
+            id store = [NSClassFromString(@"ACAccountStore") new];
+            SEL typeForIdentifier = NSSelectorFromString(@"accountTypeWithAccountTypeIdentifier:");
+            if ([store respondsToSelector:typeForIdentifier]) {
+                id (*getType)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+                BOOL commerce = getType(store, typeForIdentifier, @"com.apple.account.iTunesStore") != nil;
+                BOOL cloud = getType(store, typeForIdentifier, @"com.apple.account.iCloud") != nil;
+                status = [NSString stringWithFormat:@"complete commerce=%d cloud=%d", commerce, cloud];
+            }
+        } @catch (NSException *exception) { status = @"objc_exception"; }
+        @synchronized (NSProcessInfo.processInfo) { gStoreAccountTypes = status; }
+        __atomic_store_n(&gStoreAccountTypesActive, 0, __ATOMIC_RELEASE);
+    });
+    report(@"store_account_types started");
+}
+
+static void storeAccountTypesState(void) {
+    NSString *status;
+    @synchronized (NSProcessInfo.processInfo) { status = gStoreAccountTypes; }
+    report(@"store_account_types state=%@", status ?: @"not_started");
+}
 
 static const char *amsProbeType(const char *s) {
     while (s && *s && strchr("rnNoORV", *s)) ++s;
@@ -34,6 +116,8 @@ static void amsBagProbeState(void) {
     report(@"amsbag phase=%@ active=%d elapsed=%.1f value=%d error=%d domain=%@ code=%ld",
         copy[@"phase"], __atomic_load_n(&gAMSBagProbeActive,__ATOMIC_ACQUIRE),seconds,
         [copy[@"value"] boolValue],[copy[@"error"] boolValue],copy[@"domain"] ?: @"none",(long)[copy[@"code"] integerValue]);
+    if (copy[@"reference"]) report(@"amsbag reference %@", copy[@"reference"]);
+    if (copy[@"region"]) report(@"amsbag store_region=%@", copy[@"region"]);
 }
 static void amsBagProbeMetadata(void) {
     dlopen("/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices", RTLD_NOW);
@@ -51,7 +135,20 @@ static void amsBagProbeMetadata(void) {
         }
     }
 }
-static void amsBagProbeStartWithSigningConfig(BOOL signingConfig) {
+typedef enum {
+    X910BagMusicConfig,
+    X910BagSigningConfig,
+    X910BagTokenSetup,
+    X910BagMescalCertificate,
+    X910BagMescalSetup,
+    X910BagAppStoreRegion,
+    X910BagAppStoreDirectory,
+    X910BagAppStoreIdentifier,
+    X910BagMusicDirectory,
+    X910BagMusicIdentifier
+} X910BagProbe;
+
+static void amsBagProbeStart(X910BagProbe probe) {
     if (!__sync_bool_compare_and_swap(&gAMSBagProbeActive,0,1)) { report(@"amsbag already active"); return; }
     gAMSBagProbe=[NSMutableDictionary dictionaryWithObject:@"waiting_main_queue" forKey:@"phase"];
     gAMSBagProbeStart=mach_absolute_time();
@@ -64,8 +161,10 @@ static void amsBagProbeStartWithSigningConfig(BOOL signingConfig) {
                 if (!cls) { amsProbePhase(@"framework_unavailable"); goto finish; }
                 id bag=nil; SEL factory=NSSelectorFromString(@"bagForProfile:profileVersion:");
                 amsProbePhase(@"creating_original_bag");
-                if (signingConfig) {
-                    Class tokenService=NSClassFromString(@"AMSMediaTokenService");
+                BOOL mescal = probe == X910BagMescalCertificate || probe == X910BagMescalSetup;
+                BOOL configuration = mescal || probe == X910BagSigningConfig || probe == X910BagTokenSetup;
+                if (configuration) {
+                    Class tokenService=NSClassFromString(mescal ? @"AMSMescal" : @"AMSMediaTokenService");
                     SEL originalFactory=NSSelectorFromString(@"createBagForSubProfile");
                     if (!amsProbeObjectMethod(tokenService,originalFactory,2)) {
                         amsProbePhase(@"token_profile_factory_unavailable"); goto finish;
@@ -76,21 +175,31 @@ static void amsBagProbeStartWithSigningConfig(BOOL signingConfig) {
                     const char *profile=amsProbeType([sig getArgumentTypeAtIndex:2]);
                     const char *version=amsProbeType([sig getArgumentTypeAtIndex:3]);
                     if (profile[0]!='@') { amsProbePhase(@"unsupported_factory_abi"); goto finish; }
-                    if (version[0]=='@') bag=((id(*)(id,SEL,id,id))objc_msgSend)(cls,factory,@"Music",@"1");
-                    else if (version[0]=='Q') bag=((id(*)(id,SEL,id,uint64_t))objc_msgSend)(cls,factory,@"Music",1);
+                    BOOL appStore = probe == X910BagAppStoreRegion || probe == X910BagAppStoreDirectory ||
+                                    probe == X910BagAppStoreIdentifier;
+                    NSString *name = appStore ? @"AppStore" : @"Music";
+                    if (version[0]=='@') bag=((id(*)(id,SEL,id,id))objc_msgSend)(cls,factory,name,@"1");
+                    else if (version[0]=='Q') bag=((id(*)(id,SEL,id,uint64_t))objc_msgSend)(cls,factory,name,1);
                     else { amsProbePhase(@"unsupported_version_abi"); goto finish; }
-                } else if (amsProbeObjectMethod(cls,NSSelectorFromString(@"bag"),2)) {
+                } else if (probe == X910BagMusicConfig && amsProbeObjectMethod(cls,NSSelectorFromString(@"bag"),2)) {
                     bag=((id(*)(id,SEL))objc_msgSend)(cls,NSSelectorFromString(@"bag"));
                 } else { amsProbePhase(@"factory_unavailable"); goto finish; }
                 if (!bag) { amsProbePhase(@"factory_nil"); goto finish; }
                 @synchronized(gAMSBagProbe) { gAMSBagObject=bag; }
                 amsProbePhase(@"original_bag_ready");
-                SEL lookup=NSSelectorFromString(@"URLForKey:");
+                BOOL identifier = probe == X910BagAppStoreIdentifier || probe == X910BagMusicIdentifier;
+                BOOL stringLookup = identifier || probe == X910BagAppStoreRegion;
+                SEL lookup=NSSelectorFromString(stringLookup ? @"stringForKey:" : @"URLForKey:");
                 if (!amsProbeObjectMethod(bag,lookup,3) || amsProbeType([[bag methodSignatureForSelector:lookup] getArgumentTypeAtIndex:2])[0]!='@') {
                     amsProbePhase(@"lookup_abi_unavailable"); goto finish;
                 }
-                // Reads one public configuration value. Its URL is never printed or opened.
-                NSString *key=signingConfig?@"sign-sap-setup-cert":@"bag-url";
+                // Reads one public configuration value under the original bag profile.
+                NSString *key = @"bag-url";
+                if (configuration) key = (probe == X910BagTokenSetup || probe == X910BagMescalSetup)
+                    ? @"sign-sap-setup" : @"sign-sap-setup-cert";
+                if (probe == X910BagAppStoreRegion) key = @"currentStorefrontCountryCodeISO3A";
+                if (probe == X910BagAppStoreDirectory || probe == X910BagMusicDirectory) key = @"available-storefronts";
+                if (identifier) key = @"storeFrontId";
                 id item=((id(*)(id,SEL,id))objc_msgSend)(bag,lookup,key);
                 if (!item) { amsProbePhase(@"bag_value_nil"); goto finish; }
                 @synchronized(gAMSBagProbe) { gAMSBagValueObject=item; }
@@ -118,6 +227,19 @@ static void amsBagProbeStartWithSigningConfig(BOOL signingConfig) {
                 @synchronized(gAMSBagProbe) {
                     gAMSBagProbe[@"value"]=@(value!=nil);gAMSBagProbe[@"error"]=@(error!=nil);
                     gAMSBagProbe[@"domain"]=error?domain:@"none";gAMSBagProbe[@"code"]=@(error.code);
+                    if (configuration && !error) {
+                        NSString *reference = catalogConfigurationReference(value);
+                        if (reference) gAMSBagProbe[@"reference"] = reference;
+                    }
+                    if (identifier && !error && [value isKindOfClass:NSString.class]) {
+                        gAMSBagProbe[@"region"] = [value isEqualToString:@"143454"] ? @"es" :
+                                                 [value isEqualToString:@"143441"] ? @"us" : @"other";
+                    }
+                }
+                if (probe == X910BagAppStoreRegion) {
+                    BOOL isCountry = [value isKindOfClass:NSString.class] && [value length] == 3;
+                    report(@"appstore_bag_region available=%d matches_es=%d", isCountry,
+                           isCountry && [value isEqualToString:@"ESP"]);
                 }
                 amsProbePhase(error?@"finished_error":value?@"finished_value":@"finished_nil");
             } @catch(NSException *exception) { amsProbePhase(@"objc_exception"); }
@@ -126,10 +248,17 @@ finish:
             __atomic_store_n(&gAMSBagProbeActive,0,__ATOMIC_RELEASE);
         });
     });
-    if (signingConfig) report(@"amsbag started profile=native_media_token key=signing_certificate_url");
+    if (probe == X910BagSigningConfig) report(@"amsbag started profile=native_media_token key=signing_certificate_url");
+    else if (probe == X910BagTokenSetup) report(@"amsbag started profile=native_media_token key=setup_url");
+    else if (probe == X910BagMescalCertificate) report(@"amsbag started profile=native_mescal key=signing_certificate_url");
+    else if (probe == X910BagMescalSetup) report(@"amsbag started profile=native_mescal key=setup_url");
+    else if (probe == X910BagAppStoreRegion) report(@"amsbag started profile=AppStore version=1 key=public_country");
+    else if (probe == X910BagAppStoreDirectory) report(@"amsbag started profile=AppStore version=1 key=directory");
+    else if (probe == X910BagAppStoreIdentifier) report(@"amsbag started profile=AppStore version=1 key=store_region");
+    else if (probe == X910BagMusicDirectory) report(@"amsbag started profile=Music version=1 key=directory");
+    else if (probe == X910BagMusicIdentifier) report(@"amsbag started profile=Music version=1 key=store_region");
     else report(@"amsbag started profile=Music version=1 key=public_config");
 }
-static void amsBagProbeStart(void) { amsBagProbeStartWithSigningConfig(NO); }
 
 @protocol X910MescalInitializer
 - (instancetype)initWithMescalType:(NSUInteger)type logKey:(NSString *)key error:(NSError **)error;
@@ -144,7 +273,7 @@ static void amsMescalInitState(void) {
     @synchronized(NSProcessInfo.processInfo) { result=gAMSMescalInitResult; }
     report(@"amsmescal active=%d %@", __atomic_load_n(&gAMSMescalInitActive,__ATOMIC_ACQUIRE), result ?: @"not_started");
 }
-static void amsMescalInitStart(void) {
+static void amsMescalInitStartScoped(BOOL traceTransport) {
     if (!__sync_bool_compare_and_swap(&gAMSMescalInitActive,0,1)) { report(@"amsmescal already_active"); return; }
     @synchronized(NSProcessInfo.processInfo) { gAMSMescalInitResult=@"pending"; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
@@ -161,7 +290,7 @@ static void amsMescalInitStart(void) {
                 NSError *error=nil;
                 const char *scope="kern.x910_mescal_trace_control";
                 uint32_t flag=1;
-                BOOL armed=sysctlbyname(scope,NULL,NULL,&flag,sizeof(flag))==0;
+                BOOL armed=traceTransport && sysctlbyname(scope,NULL,NULL,&flag,sizeof(flag))==0;
                 id object=nil;
                 @try {
                     object=[(id<X910MescalInitializer>)[cls alloc] initWithMescalType:0 logKey:@"X910 diagnostic" error:&error];
@@ -195,6 +324,33 @@ static void amsMescalInitStart(void) {
         __atomic_store_n(&gAMSMescalInitActive,0,__ATOMIC_RELEASE);
     });
     report(@"amsmescal started");
+}
+
+static void amsMescalInitStart(void) {
+    amsMescalInitStartScoped(YES);
+}
+
+// The root and mobile children run the same signed helper in fresh processes.
+// They only initialize the original object. No signing or account API is used.
+// Return a small fixed result via the exit status, without an OSLog observer.
+static NSArray<NSString *> *amsInitializerStates(void) {
+    return @[@"initialized", @"hardware_info_12", @"sap_init", @"unsupported_abi",
+             @"objc_exception", @"nil_without_error", @"other_failure", @"callback_timeout"];
+}
+static NSString *amsInitializerChild(void) {
+    amsMescalInitStartScoped(NO);
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 7;
+    while (__atomic_load_n(&gAMSMescalInitActive, __ATOMIC_ACQUIRE)) {
+        if (NSProcessInfo.processInfo.systemUptime >= deadline) return @"callback_timeout";
+        if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true) == kCFRunLoopRunFinished) usleep(10000);
+    }
+    NSString *result;
+    @synchronized (NSProcessInfo.processInfo) { result=gAMSMescalInitResult; }
+    if ([result isEqualToString:@"failed stage=hardware_info domain=AMSErrorDomain code=12"])
+        return @"hardware_info_12";
+    if ([result hasPrefix:@"failed stage=sap_init "]) return @"sap_init";
+    if (result && [amsInitializerStates() containsObject:result]) return result;
+    return @"other_failure";
 }
 
 static void amsBagProbeDetail(void) {

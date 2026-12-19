@@ -17,8 +17,47 @@ def candidate(raw,seconds):
     if parse_dt(out)['/chosen']['properties'][key]['value']!=struct.pack('<Q',seconds):raise ValueError('UTC round-trip')
     return bytes(out)
 
+def refresh(template: bytes, previous: bytes, seconds: int) -> bytes:
+    """Refresh a previously seeded local tree only if its source is reproducible."""
+    chosen = parse_dt(previous).get("/chosen", {})
+    field = chosen.get("properties", {}).get("unixnu-utc-seconds", {})
+    value = field.get("value", b"")
+    if len(value) != 8:
+        raise ValueError("Expected one 64-bit UTC seed")
+    old, = struct.unpack("<Q", value)
+    if candidate(template, old) != previous:
+        raise ValueError("Previous ADT differs from the local template outside the UTC seed")
+    result = candidate(template, seconds)
+    # candidate appends the 36-byte property header and eight value bytes.
+    start = parse_dt(previous)["/chosen"]["properties_end"] - 8
+    if previous[:start] + struct.pack("<Q", seconds) + previous[start + 8:] != result:
+        raise ValueError("Unexpected change outside the UTC value")
+    return result
+
+
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--adt',type=Path,required=True);p.add_argument('--out',type=Path,required=True);a=p.parse_args()
-    seconds=int(time.time());raw=candidate(a.adt.read_bytes(),seconds);a.out.mkdir(parents=True,exist_ok=False);(a.out/'kernel.macho.adt').write_bytes(raw)
-    (a.out/'report.json').write_text(json.dumps({'real_host_utc_seconds':seconds,'changed_property':'/chosen/unixnu-utc-seconds','unrelated_bytes_preserved':True,'local_unique_identity_preserved':True,'device_touched':False},indent=2));print('real UTC diagnostic handoff prepared; unchanged local identity')
-if __name__=='__main__':main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adt", type=Path, required=True, help="Local unseeded diagnostic ADT")
+    parser.add_argument("--refresh-from", type=Path, help="Require a byte-identical prior seeded build")
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    template = args.adt.read_bytes()
+    seconds = int(time.time())
+    raw = (refresh(template, args.refresh_from.read_bytes(), seconds)
+           if args.refresh_from is not None else candidate(template, seconds))
+    args.out.mkdir(parents=True, exist_ok=False)
+    (args.out / "kernel.macho.adt").write_bytes(raw)
+    report = {
+        "real_host_utc_seconds": seconds,
+        "changed_property": "/chosen/unixnu-utc-seconds",
+        "previous_seed_verified": args.refresh_from is not None,
+        "unrelated_bytes_preserved": True,
+        "local_unique_identity_preserved": True,
+        "device_touched": False,
+    }
+    (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print("Real UTC diagnostic handoff prepared with unchanged local identity")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#import <CFNetwork/CFProxySupport.h>
 #import <Network/Network.h>
 #import <SystemConfiguration/SCDynamicStore.h>
 #import <SystemConfiguration/SCNetworkConfiguration.h>
@@ -7,6 +8,32 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+
+static NSString *publicProxyKind(NSURL *url, NSDictionary *settings) {
+    NSArray *routes = CFBridgingRelease(CFNetworkCopyProxiesForURL(
+        (__bridge CFURLRef)url, (__bridge CFDictionaryRef)settings));
+    NSDictionary *route = routes.firstObject;
+    if (![route isKindOfClass:NSDictionary.class]) return @"unavailable";
+    NSString *type = route[(__bridge NSString *)kCFProxyTypeKey];
+    if ([type isEqualToString:(__bridge NSString *)kCFProxyTypeNone]) return @"direct";
+    if ([type isEqualToString:(__bridge NSString *)kCFProxyTypeAutoConfigurationURL] ||
+        [type isEqualToString:(__bridge NSString *)kCFProxyTypeAutoConfigurationJavaScript]) return @"automatic";
+    return type.length ? @"proxy" : @"unavailable";
+}
+
+// Inspect the primary system route for fixed public URLs without executing
+// a PAC script, opening a connection, or returning proxy addresses.
+static void publicProxyProbe(void) {
+    NSDictionary *settings = CFBridgingRelease(CFNetworkCopySystemProxySettings());
+    if (![settings isKindOfClass:NSDictionary.class]) {
+        report(@"public-proxy settings unavailable");
+        return;
+    }
+    report(@"public-proxy bag=%@ appstore=%@ music=%@",
+        publicProxyKind([NSURL URLWithString:@"https://bag.itunes.apple.com/bag.xml"], settings),
+        publicProxyKind([NSURL URLWithString:@"https://apps.apple.com/es/app/apple-books/id364709193"], settings),
+        publicProxyKind([NSURL URLWithString:@"https://music.apple.com/es/artist/johann-sebastian-bach/11862"], settings));
+}
 
 static int publicTCPConnect(const struct addrinfo *address) {
     int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);

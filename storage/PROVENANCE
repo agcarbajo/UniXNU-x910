@@ -3,8 +3,11 @@ Vendored verbatim from UniXNU-sheng-ipados27 package/ at commit 965460a9ac171563
   SourceRootPolicies.cpp  X910: without /chosen/memory-map/RootPolicies (the X910 DarwinBoot fills none) the policy bundle linked into
                           the kernel (x910_root_policy_bundle, RootPolicyBundle.c) is authenticated instead, with the same checks.
 Not vendored: BootReset.c (sheng SPMI PMIC arbiter mapping and SDAM reboot-reason writes; not X910 hardware values).
-Everything else (BootLog.c, BootWatchdogPolicy.c with its PE_builtin_boot_args, BootDiagExport.c, the process/UI capture, WifiFirmware.c)
-is unchanged. BootLog only writes to UFS through native_ufs_log_*, which the X910 ShengUfs fork refuses unless sheng-data-persist=2.
+BootWatchdogPolicy.c    X910: the lightweight boot policy allows the stock amsengagementd, adid and fairplayd.A2 jobs on fresh Data.
+X910SeedOwners.h        X910: pre-launchd directory ownership for the specific 16 GiB 24A446 RAM seed, checked against the stock
+                          OS and packed APFS metadata. Requires explicit non-persistent mode, no disk logger and matching driver
+                          state. Restores five service directory UID/GID pairs. Preserves modes, files and the original seed.
+BootLog only writes to UFS through native_ufs_log_*, which the X910 ShengUfs fork refuses unless sheng-data-persist=2.
 X910WeakDefaults.c      X910 only: absence defaults for weak imports that sheng's kernel defines in components the X910 kernel does not build.
   BootLog.c               X910: weak import boot_progress_panic_text renamed x910_boot_panic_text (nothing defines it but the weak
                           default), so the entry probe's panic screen is built without the message copy and fits the padding.

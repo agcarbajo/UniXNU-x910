@@ -13,6 +13,7 @@ import platform
 import re
 import shutil
 import subprocess
+import time
 from datetime import datetime, timezone
 
 HOME = Path.home()
@@ -20,6 +21,13 @@ BASE = HOME / "x910-build/27"
 XWORK = HOME / "x910-work/ipados"
 CAMERA = HOME / "Documents/PS4 Camera"
 OUT_ROOT = None
+ESP_FILENAMES = {
+    "kernel": "kernel-ipados27.macho",
+    "adt": "kernel-ipados27.macho.adt",
+    "menu": "unixnu.toml",
+    "addon": "kernel-ipados27.macho.gpuaddon",
+    "trust": "kernel-ipados27.macho.trustcache",
+}
 
 def cmd(args, *, timeout=25, input=None, cwd=None):
     try:
@@ -42,11 +50,34 @@ def adb_path():
                 return str(p)
     return None
 
-def run_adb(adb, *args, timeout=25):
-    return cmd([adb, *args], timeout=timeout)
 
-def scalar(adb, command, max_len=80):
-    r = run_adb(adb, "shell", command, timeout=18)
+def capture_photo(destination, camera=CAMERA):
+    python = camera / ".venv/bin/python"
+    helper = camera / "obs_shot.py"
+    if not python.is_file() or not helper.is_file():
+        return False
+    pending = destination.with_suffix(".pending.png")
+    try:
+        for attempt in range(3):
+            if attempt:
+                time.sleep(2)
+            pending.unlink(missing_ok=True)
+            result = cmd([str(python), str(helper), str(pending)], cwd=camera, timeout=6)
+            if result is None or result.returncode or not pending.is_file():
+                continue
+            with pending.open("rb") as file:
+                header = file.read(24)
+            if (len(header) == 24 and header[:16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+                    and int.from_bytes(header[16:20], "big") >= 320
+                    and int.from_bytes(header[20:24], "big") >= 240):
+                pending.replace(destination)
+                return True
+        return False
+    finally:
+        pending.unlink(missing_ok=True)
+
+def scalar(target, command, max_len=80):
+    r = cmd([*target, "shell", command], timeout=18)
     if r is None or r.returncode:
         return None
     s = r.stdout.decode(errors="replace").strip()
@@ -54,34 +85,45 @@ def scalar(adb, command, max_len=80):
 
 def recovery_details(adb):
     report = {"contacted": False, "state": "unknown"}
-    r = run_adb(adb, "devices", timeout=15)
+    r = cmd([adb, "devices"], timeout=15)
     if r is None or r.returncode:
         report["error"] = "adb devices failed"
         return report
     raw = r.stdout.decode(errors="replace")
-    states = []
+    devices = []
     for ln in raw.splitlines()[1:]:
         parts = ln.split()
         if len(parts) >= 2 and parts[1] in {"device", "recovery", "offline", "unauthorized", "sideload"}:
-            states.append(parts[1])
+            devices.append((parts[0], parts[1]))
+    states = [state for _, state in devices]
     report["connected_count"] = len(states)
     report["states"] = states
     if len(states) != 1 or states[0] != "recovery":
         report["state"] = "no_single_recovery_device"
         return report
-    report["state"] = "recovery"
+    target = [adb, "-s", devices[0][0]]
     report["contacted"] = True
-    report["twrp_version"] = scalar(adb, "getprop ro.twrp.version")
-    report["device_codename"] = scalar(adb, "getprop ro.product.device")
-    report["battery_percent"] = scalar(adb, "cat /sys/class/power_supply/battery/capacity")
+    # ro.product.model belongs to the recovery image and can report SM-X710.
+    report["boot_model"] = scalar(target, "getprop ro.boot.em.model")
+    if report["boot_model"] != "SM-X910":
+        report["state"] = "unexpected_recovery_device"
+        return report
+    report["state"] = "recovery"
+    report["twrp_version"] = scalar(target, "getprop ro.twrp.version")
+    report["device_codename"] = scalar(target, "getprop ro.product.device")
+    report["battery_percent"] = scalar(target, "cat /sys/class/power_supply/battery/capacity")
     # Size checks only; never touch a whole image, userdata, or another OS.
     for key, device in (("esp", "/dev/block/sda36"), ("ipadosroot", "/dev/block/sda37")):
-        size = scalar(adb, "blockdev --getsize64 " + device)
+        part = "unixnuesp" if key == "esp" else key
+        size = scalar(target, f'test "$(readlink -f /dev/block/by-name/{part})" = {device}'
+                              f' && blockdev --getsize64 {device}')
         report[key + "_bytes"] = int(size) if size and size.isdecimal() else None
 
     # Use a read-only mount and record SHA256 of fixed, known ESP files.
     # The mount directory is in TWRP's RAM tmpfs, never on the tablet disk.
     script = """set -eu
+test "$(getprop ro.boot.em.model)" = SM-X910
+test "$(readlink -f /dev/block/by-name/unixnuesp)" = /dev/block/sda36
 test -b /dev/block/sda36
 P=/tmp/x910-github-preflight
 mkdir -p "$P"
@@ -108,7 +150,8 @@ cd /
 umount "$P"
 trap - EXIT
 """
-    r = run_adb(adb, "shell", "sh", "-c", script, timeout=100)
+    # ADB joins shell arguments. Pass the multiline program on stdin intact.
+    r = cmd([*target, "shell", "-T", "sh", "-s"], input=script.encode(), timeout=100)
     if r is None:
         report["esp_probe"] = "error_or_timeout"
     elif r.returncode:
@@ -120,7 +163,7 @@ trap - EXIT
             if len(parts) == 2 and parts[0].startswith("EFI/UniXNU/") and (
                     re.fullmatch("[0-9a-f]{64}", parts[1]) or parts[1] == "MISSING"):
                 hashes[parts[0].split("/")[-1]] = parts[1]
-        report["esp_probe"] = "ok" if len(hashes) == 5 else "incomplete"
+        report["esp_probe"] = "ok" if hashes.keys() == set(ESP_FILENAMES.values()) else "incomplete"
         report["esp_hashes"] = hashes
     return report
 
@@ -152,16 +195,7 @@ def main():
     du = shutil.disk_usage(str(HOME))
     info["local_checks"]["home_free_gb"] = round(du.free / 1e9, 2)
     # Snapshot of the recovery UI, only if the known OBS integration is present.
-    obs_python = CAMERA / ".venv/bin/python"
-    if paths["obs_helper"].is_file() and obs_python.is_file():
-        photo = a.out / "recovery-photo.png"
-        shot = cmd([str(obs_python), str(paths["obs_helper"]), str(photo)],
-                   cwd=CAMERA, timeout=25)
-        info["camera"] = {"capture_ok": bool(
-            shot is not None and shot.returncode == 0 and photo.is_file()
-            and photo.stat().st_size > 200)}
-    else:
-        info["camera"] = {"capture_ok": False, "reason": "OBS helper missing"}
+    info["camera"] = {"capture_ok": capture_photo(a.out / "recovery-photo.png")}
     adb = adb_path()
     if adb:
         info["adb"] = recovery_details(adb)

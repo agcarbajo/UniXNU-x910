@@ -2,6 +2,51 @@
 
 > How extra apps (TrollStore, iPadn) are installed on the X910 iPadOS 27 port, and why TrollStore's own installs cannot run yet
 
+## YouTube crash comparison (2026-12-12)
+
+The three archived reports from 12 November cover two distinct incidents
+on 24A446. In the first, dyld reported that it could not load
+CydiaSubstrate. The other 23 app-local images matched the local staging
+bundle by Mach-O UUID. The later two files share one incident identifier.
+All 24 app-local UUIDs matched in that incident, including CydiaSubstrate.
+The termination was `EXC_GUARD`, subtype `GUARD_TYPE_MACH_PORT`, violation
+`SET_EXCEPTION_BEHAVIOR`. The caller immediately above
+`task_set_exception_ports` was in the YouTube image. Among the 24 local
+images only the main executable directly imports this function. That
+does not identify the source library linked into the executable.
+
+[Apple documents the violation](https://developer.apple.com/documentation/xcode/conforming-to-mach-ipc-security-restrictions)
+as a rejected exception behavior. Leave the kernel protection intact.
+This identifies one historical launch failure in the modified 19.49.7
+package. No December incident has been matched. The signed-out catalog
+add-on has no YouTube entry. Neither volatile trial accessed the installed
+user copy. A fresh report matching a new launch or a comparison with an
+original, legitimately installed build is still needed.
+
+## YouTube launch retest (2026-12-10)
+
+On the installed 24A446 catalog-test set, FrontBoard accepted repeated
+`com.google.ios.youtube` launches, then the YouTube process was absent at
+the two- and three-second checks. The attempt was made after HTTPS had
+recovered. The latest readable YouTube crash report was from November 12
+and showed `EXC_GUARD` in `task_set_exception_ports`. An earlier report from
+that date showed a DYLD missing-library failure. Today's launch exit has
+no matching crash report in the captured set. Its cause and any relation
+to the native Apple catalogs are unconfirmed.
+
+The on-device bundle reports YouTube 19.49.7 with 20 standalone dynamic
+libraries, including uYouEnhanced, uYou, iSponsorBlock and libFLEX. The
+local staging bundle has the same version and library markers. Its load
+commands resolve the app-local libraries. Alderis also imports Swift
+runtime libraries through `/usr/lib/swift`. A launch test with a stock
+build would isolate the custom package from the port's launch path.
+
+The helper's bounded `appcrash YouTube` command now accepts the app and
+preserves the `GUARD` termination namespace in summaries. The arm64e helper
+built, signed and passed the host loader simulation. Hardware validation is
+pending. Use a short live
+stream for the next launch, since the archive query can hang the helper.
+
 2026-11-11: the owner asked for TrollStore and iPadn (github.com/mengangs/ipadn v1.9.2 unsigned IPA) to be installed.
 
 - **How an app is installed here**: put `NAME.app` in the addon's `apps` pair dir (now `x910-payload/apps3-stage` = GeometryJump + iPadn + TrollStore), ad hoc signed with entitlements (every Mach-O of the addon joins the owner trust cache; AMFI is real and only trust-cached binaries run). The helper's `syncOwnerApps()` (apps53-user+, runs at start; command `syncapps`) copies every app other than Geometry Dash from `/private/var/ngpu/apps` to `/private/var/ngpu/apps4` (the kernel's union over /Applications; the kernel itself only copies GeometryJump.app) and registers `/Applications/NAME.app` with LaunchServices. Verified round apps5a: both open (`open-fbs app.local.iPadn`, `com.opa334.TrollStore`).

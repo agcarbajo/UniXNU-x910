@@ -18,23 +18,39 @@ static const char policy_watchdogd[]="<key>com.apple.watchdogd</key><true/>";
 // cycle of synchronous XPC waits. A disabled job makes its Mach service lookups fail instead of hang.
 // sheng-disable-jobs=<label>[,<label>...] (restricted label characters, bounded length).
 static const char policy_tail[]="</dict></plist>\n";
-// sheng-lite=1: jobs that only reach for the network, iCloud or the photo library and have nothing to do on this tablet (no radios, no accounts),
-// all of which start at the first boot of a fresh Data and compete with SpringBoard for the CPU and for memory. The first four are the
-// cycle of synchronous XPC waits the isolation work found. Labels are the ones in the target's own LaunchDaemons.
+// sheng-lite=1 limits startup work on a fresh Data volume. Keep the original
+// media services available even before sign-in. A new Data volume has no
+// previous launchd overrides to restore them after the policy runs.
 static const char lite_jobs[]=
- "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,com.apple.bluetoothd,"
+ "com.apple.identityservicesd,com.apple.CommCenter,com.apple.bluetoothd,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
- "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
- // Crash or respawn loops seen on hardware (int-176): fairplayd.A2 is KeepAlive and exits at once (22 launches in 6 minutes), passd crashes,
- // obliteration is a data-wipe daemon with nothing to do here. iconservicesagent also dies in CI::GLContext::init, but disabling it leaves
- // the icons missing (seen on hardware), so it stays enabled. coreduetd keeps one thread above 50 % of a core for the whole boot
- // (the kernel's "burning CPU" report in i480 to i556), holding a big core and the P domain at its top clock.
- "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
- // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
- // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
+ "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
+ // Crash or respawn loops seen on hardware (int-176 + untagged-31535721): passd crashes,
+ // obliteration is a data-wipe daemon, fskitd/aonsensed/prngseedd respawn every 3-10 s triggering
+ // permanent DYLD shared-region unnests, airplayd/atc have no hardware targets here.
+ "com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+ "com.apple.filesystems.fskitd,com.apple.aonsensed,com.apple.prngseedd,com.apple.airplayd,com.apple.atc,"
+ // Advice, ML, speech, OTA asset and analytics services that thrash CPU/RAM after Apple ID sign-in
+ // (untagged-31535721 memorystatus kills; none are required by App Store, Apple Music, AuthKit, or rotation).
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd";
+ "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd,"
+ "com.apple.dmd,com.apple.mobileassetd,com.apple.deviceaccessd,com.apple.aned,com.apple.modelmanagerd,"
+ "com.apple.intelligenceflowd,com.apple.corespeechd,com.apple.voiced,com.apple.speechmaintenanced,"
+ "com.apple.finhealthd,com.apple.ecosystemanalyticsd,com.apple.betaenrollmentd,"
+ // Round 4B: top CPU hogs caught by XNU "burning CPU" (>50% over 180s) & top 5s in Round 4A
+ "com.apple.ScreenTimeAgent,com.apple.ScreenTimeSettingsAgent,com.apple.asktod,com.apple.cloudpaird,"
+ "com.apple.intelligenceplatformd,com.apple.knowledgeconstructiond,com.apple.translationd,com.apple.ctkd";
+// Explicit migration entries (<false/>) so persistent Data roots clear stale disabled overrides
+// for Rotation (locationd, verified deadlock-free with xclq=1), App Store, Apple Music, FairPlay,
+// AuthKit, Accounts, and Push daemons (iDroid #1192/#1627).
+static const char enable_jobs[]=
+ "com.apple.locationd,com.apple.fairplayd.A2,com.apple.fairplaydeviceidentityd,com.apple.adid,"
+ "com.apple.amsaccountsd,com.apple.amsengagementd,com.apple.appstored,"
+ "com.apple.itunesstored,com.apple.itunescloudd,com.apple.storekitd,"
+ "com.apple.jetpackassetd,com.apple.akd,com.apple.accountsd,"
+ "com.apple.appleaccountd,com.apple.appleidsetupd,com.apple.apsd,"
+ "com.apple.cdpd,com.apple.followupd";
 // X910 cc1: siriactionsd stays enabled. It serves com.apple.siri.VoiceShortcuts.xpc, which INAppIntent needs to serialize a control's
 // App Intent; without it the Timer, Camera and Calculator controls crashed in WidgetKit at every boot ("Can't create CHSIntentReference",
 // 30 .ips each in Data) and Control Center showed them without icons.
@@ -45,7 +61,7 @@ static const char lite_jobs[]=
 // of panicking, as a shipping (release) kernel has none: an interrupts-off window of 786 us in a work queue thread's priority change
 // panicked the board (untagged-203fd45bf).
 char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1";
-static char policy[2048],jobs[200];
+static char policy[4096],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
 // sheng-setup=1 or sheng-data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
@@ -65,20 +81,26 @@ static int sheng_boot_setup_reset(proc_t p,uint64_t scratch) {
  return 0;
 }
 
-// One comma-separated label at *c into the policy as a disabled key; advances *c past it.
-static int append_job(const char **cursor) {
+// One comma-separated label at *c into the policy with value tag ("<true/>" or "<false/>"); advances *c past it.
+static int append_job_val(const char **cursor, const char *val) {
  const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
  if(e>c) {
   if(strlcat(policy,"<key>",sizeof(policy))>=sizeof(policy))return EINVAL;
   size_t at=strlen(policy);if(at+(size_t)(e-c)+1>=sizeof(policy))return EINVAL;
   memcpy(policy+at,c,(size_t)(e-c));policy[at+(size_t)(e-c)]=0;
-  if(strlcat(policy,"</key><true/>",sizeof(policy))>=sizeof(policy))return EINVAL;
+  if(strlcat(policy,"</key>",sizeof(policy))>=sizeof(policy))return EINVAL;
+  if(strlcat(policy,val,sizeof(policy))>=sizeof(policy))return EINVAL;
  }
  *cursor=*e?e+1:e;return 0;
 }
+static int append_job(const char **cursor) { return append_job_val(cursor,"<true/>"); }
+
+#include <sys/sysctl.h>
+#include "X910SeedOwners.h"
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p=process;
+ x910_seed_owners(p,scratch);
  int enabled=0,error=0,fd=-1;int32_t result=0;
  PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
@@ -98,7 +120,10 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!enabled && !jobs[0] && !lite)return 0;
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
- if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+ if(lite) {
+  for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+  for(const char *c=enable_jobs;*c;) {if((error=append_job_val(&c,"<false/>")))return error;}
+ }
  for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}
  strlcat(policy,policy_tail,sizeof(policy));
  const char *directory="/private/var/db/com.apple.xpc.launchd";
@@ -108,6 +133,10 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  error=mkdir(p,&md,&result);
  if(error && error!=EEXIST)goto done;
  if((error=copyout(path,scratch,strlen(path)+1)))goto done;
+ // Clear any prior UF_IMMUTABLE flag (e.g. from older x910-helper gest27) so persistent Data policy updates never fail with EPERM.
+ {struct chflags_args cf={.path=scratch,.flags=0};
+  int cf_err=chflags(p,&cf,&result);
+  (void)cf_err;}
  // With persistent Data the previous boot's file is there: this policy is rewritten in place on every boot (it must follow the
  // boot arguments). Symlinks are still refused (O_NOFOLLOW) and the fstat check below insists on a root-owned regular file.
  struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};

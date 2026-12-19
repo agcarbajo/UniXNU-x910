@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile copies of kernel boundary units. No message payloads are traced."""
+"""Compile isolated boundary observers that export fixed diagnostic metadata."""
 import argparse
 import hashlib
 import json
@@ -23,6 +23,7 @@ def instrument(name, text):
     elif name == 'kern_exit.c':
         text = one(text, '\nint\nexit1(proc_t p, int rv, int *retval)\n{', DECL+'\nint\nexit1(proc_t p, int rv, int *retval)\n{\n\tx910_post_event(5, 9, 1, (unsigned int)rv);')
     elif name == 'mach_msg.c':
+        text = '#include <mach/mig_errors.h>\n' + text
         send = '\tmr = ipc_kmsg_send(kmsg, options, msg_timeout);'
         text = one(text, send, '''	extern bool x910_mescal_trace_active(void);
 	extern void x910_mescal_trace_receiver(int receiver);
@@ -49,6 +50,29 @@ def instrument(name, text):
 				diagnostic_envelope = 2;
 			} else {
 				diagnostic_envelope = 3;
+			}
+			/* The exact simple MIG error form is the only one with a status field.
+			 * Export a fixed category, never the message ID, ports or payload bytes. */
+			if (diagnostic_delivery == 2 && !(header->msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
+			    header->msgh_size == sizeof(mig_reply_error_t)) {
+				const uint8_t *user_data = ikm_udata(kmsg, 0, false);
+				if (user_data && !memcmp(user_data, &NDR_record, sizeof(NDR_record))) {
+					kern_return_t reply_status;
+					uint32_t category;
+					memcpy(&reply_status, user_data + sizeof(NDR_record), sizeof(reply_status));
+					switch (reply_status) {
+					case KERN_SUCCESS: category = 1; break;
+					case MIG_BAD_ID: category = 2; break;
+					case MIG_BAD_ARGUMENTS: category = 3; break;
+					case KERN_INVALID_ARGUMENT: category = 4; break;
+					case KERN_FAILURE: category = 5; break;
+					case KERN_NOT_SUPPORTED: category = 6; break;
+					case MIG_TYPE_ERROR: category = 7; break;
+					case MIG_REMOTE_ERROR: category = 8; break;
+					default: category = 9; break;
+					}
+					diagnostic_envelope |= category << 8;
+				}
 			}
 		}
 	}

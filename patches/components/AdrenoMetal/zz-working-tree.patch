@@ -1,5 +1,5 @@
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index cce2170..3448196 100644
+index cce2170..6c413f3 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
 @@ -340,8 +340,10 @@ static bool nbForwardPriority(uint32_t foreground,uint32_t background) {
@@ -186,7 +186,7 @@ index cce2170..3448196 100644
 +// the place of the twin's copy in.
 +- (void)noteProxyWrite:(id)texture {
 + if(NBTexture *root=proxyRootOf(texture)){[self.commandBuffer.proxyWrites addObject:root];[self.commandBuffer.resourceOwners addObject:root];(void)takeProxyCopyIn(root);
-+  self.commandBuffer->proxyDamage[(__bridge void *)root].full=true;}
++  if(proxyDamageOn())self.commandBuffer->proxyDamage[(__bridge void *)root].full=true;}
 +}
  // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
  - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
@@ -332,11 +332,11 @@ index cce2170..3448196 100644
 +  // pass that loads it takes the surface's texels into the twin first.
 +  if(NBTexture *root=proxyRootOf(texture)) {
 +   [_resourceOwners addObject:root];
-+   // X910 night11: one twin drawn through its level 0 with its contents loaded is tracked by scissor; anything else is the whole twin.
-+   ProxyDamage &damage=proxyDamage[(__bridge void *)root];
-+   if(a.loadAction!=MTLLoadActionLoad || a.level || a.slice || damageRoots++)damage.full=true;
-+   else damageRoot=(__bridge void *)root;
-+   if(damageRoots>1 && damageRoot){proxyDamage[damageRoot].full=true;damageRoot=nullptr;}
++   if(proxyDamageOn()) { // Only track scissors when submit may use a partial copy.
++    ProxyDamage &damage=proxyDamage[(__bridge void *)root];
++    if(a.loadAction!=MTLLoadActionLoad || a.level || a.slice || damageRoots++)damage.full=true;
++    else damageRoot=(__bridge void *)root;
++    if(damageRoots>1 && damageRoot){proxyDamage[damageRoot].full=true;damageRoot=nullptr;} }
 +   if(a.storeAction!=MTLStoreActionDontCare)[_proxyWrites addObject:root];
 +   if(takeProxyCopyIn(root) && a.loadAction==MTLLoadActionLoad)proxyCopyIns.push_back({root.surfaceHandle,root.handle,root.width,root.height});
 +  }

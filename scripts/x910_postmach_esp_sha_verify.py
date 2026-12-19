@@ -10,16 +10,8 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 
-from x910_services_preflight import adb_path, recovery_details
+from x910_services_preflight import ESP_FILENAMES as MAP, adb_path, recovery_details
 from x910_services_live import EXPECTED, local_matches
-
-MAP = {
-    "kernel": "kernel-ipados27.macho",
-    "adt": "kernel-ipados27.macho.adt",
-    "menu": "unixnu.toml",
-    "addon": "kernel-ipados27.macho.gpuaddon",
-    "trust": "kernel-ipados27.macho.trustcache",
-}
 
 def assess(device, local):
     result = {

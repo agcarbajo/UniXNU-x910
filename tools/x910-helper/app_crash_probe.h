@@ -1,6 +1,6 @@
-/* Read existing OS crash metadata for two fixed test apps. No raw reports. */
+/* Read existing OS crash metadata for the fixed test apps. No raw reports. */
 static void appCrashBrief(NSString *app) {
-    if(![app isEqualToString:@"Music"] && ![app isEqualToString:@"AppStore"])return;
+    if (![@[@"Music", @"AppStore", @"YouTube"] containsObject:app]) return;
     NSFileManager *fm=[NSFileManager defaultManager];NSMutableArray *files=[NSMutableArray array];
     for(NSString *root in @[@"/private/var/mobile/Library/Logs/CrashReporter",@"/private/var/mobile/Library/Logs/CrashReporter/Retired",@"/private/var/root/Library/Logs/CrashReporter"]) {
         for(NSString *name in [fm contentsOfDirectoryAtPath:root error:nil]) {
@@ -24,7 +24,7 @@ static void appCrashBrief(NSString *app) {
         NSDictionary *term=[obj[@"termination"] isKindOfClass:[NSDictionary class]]?obj[@"termination"]:@{};
         NSDictionary *exception=[obj[@"exception"] isKindOfClass:[NSDictionary class]]?obj[@"exception"]:@{};
         NSString *ns=term[@"namespace"];
-        if(![@[@"FRONTBOARD",@"RUNNINGBOARD",@"SPRINGBOARD",@"DYLD",@"CODESIGNING",@"SIGNAL",@"RESOURCE",@"JETSAM",@"WATCHDOG"] containsObject:ns])ns=@"other";
+        if(![@[@"FRONTBOARD",@"RUNNINGBOARD",@"SPRINGBOARD",@"DYLD",@"CODESIGNING",@"SIGNAL",@"RESOURCE",@"JETSAM",@"WATCHDOG",@"GUARD"] containsObject:ns])ns=@"other";
         NSString *type=exception[@"type"];
         if(![type isKindOfClass:[NSString class]]||![type hasPrefix:@"EXC_"]||type.length>40)type=@"other";
         unsigned long long code=[term[@"code"] respondsToSelector:@selector(unsignedLongLongValue)]?[term[@"code"] unsignedLongLongValue]:0;

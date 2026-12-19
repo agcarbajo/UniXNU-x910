@@ -18,11 +18,13 @@ class MachLookupSourceTests(unittest.TestCase):
         cls.source=all_text
 
     def test_fixed_original_machservice_allowlist(self):
-        names=set(re.findall(r'@"(com\.apple\.[a-z.]+)"',self.block))
+        names=set(re.findall(r'@"(com\.apple\.[A-Za-z0-9._-]+)"',self.block))
         self.assertEqual(names,{
             "com.apple.fairplayd", "com.apple.fairplayd.xpc",
             "com.apple.fairplayd.versioned", "com.apple.unfreed",
             "com.apple.xpc.amsengagementd", "com.apple.fairplaydeviceidentityd",
+            "com.apple.AppSSO.service-xpc", "com.apple.cfnetwork.AuthBrokerAgent",
+            "com.apple.jetpackassetd.xpc", "com.apple.storekit.configuration.xpc",
         })
         self.assertIn("containsObject:name",self.block)
         self.assertIn("disallowed service",self.block)
